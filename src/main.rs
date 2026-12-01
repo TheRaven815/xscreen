@@ -9,6 +9,7 @@ mod capture;
 mod config;
 mod edit;
 mod i18n;
+mod icons;
 mod native;
 mod startup;
 mod studio;

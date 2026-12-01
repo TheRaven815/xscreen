@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     edit::{self, BlurKind, Editor, Shape, Tool},
     i18n::Strings,
+    icons::{self, Glyph},
     native::{Event, Hotkey, Native},
     studio::{self, ImageStudio, ShapeDrag},
 };
@@ -29,7 +30,7 @@ const CAPTURE_RADIUS: u8 = 4;
 const CAPTURE_ROW_H: f32 = 26.0;
 const TOOLBAR_RADIUS: u8 = 5;
 const TOOL_RADIUS: f32 = 3.5;
-const TOOL_SIZE: f32 = 25.0;
+const TOOL_SIZE: f32 = 26.0;
 const TOOLBAR_PAD: f32 = 3.0;
 const SEP_W: f32 = 7.0;
 const TOOLBAR_H: f32 = TOOL_SIZE + TOOLBAR_PAD * 2.0 + 2.0;
@@ -2566,6 +2567,19 @@ fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
+fn paint_submenu_caret(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let tip = egui::pos2(rect.right() - 2.6, rect.bottom() - 2.6);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            tip + egui::vec2(-3.0, 0.0),
+            tip + egui::vec2(0.0, -3.0),
+            tip,
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
 fn tool_icon(
     ui: &mut egui::Ui,
     tool: Tool,
@@ -2585,20 +2599,11 @@ fn tool_icon(
             draw_tool(paint, r, tool, ink);
             if submenu {
                 let cue = if on {
-                    Color32::WHITE
+                    with_alpha(Color32::WHITE, 220)
                 } else {
-                    with_alpha(p.muted, 190)
+                    with_alpha(p.muted, 195)
                 };
-                let tip_pt = egui::pos2(r.right() - 3.2, r.bottom() - 3.0);
-                paint.add(egui::Shape::convex_polygon(
-                    vec![
-                        tip_pt + egui::vec2(-2.5, 0.4),
-                        tip_pt + egui::vec2(0.4, -2.5),
-                        tip_pt + egui::vec2(0.4, 0.4),
-                    ],
-                    cue,
-                    egui::Stroke::NONE,
-                ));
+                paint_submenu_caret(paint, r, cue);
             }
         },
     )
@@ -2702,203 +2707,26 @@ fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-fn icon_pt(c: egui::Pos2, x: f32, y: f32) -> egui::Pos2 {
-    c + egui::vec2(x, y)
-}
-
-fn icon_line(painter: &egui::Painter, points: &[egui::Pos2], stroke: egui::Stroke) {
-    if points.len() < 2 {
-        return;
-    }
-    painter.add(egui::Shape::line(points.to_vec(), stroke));
-    let cap = stroke.width * 0.5;
-    painter.circle_filled(points[0], cap, stroke.color);
-    painter.circle_filled(*points.last().unwrap(), cap, stroke.color);
-}
-
 pub(super) fn draw_tool(painter: &egui::Painter, rect: egui::Rect, tool: Tool, ink: Color32) {
-    let c = rect.center();
-    let stroke = egui::Stroke::new(1.5_f32, ink);
-    match tool {
-        Tool::Select => {
-            // Crisp ShareX-style pointer cursor glyph
-            let tip = icon_pt(c, -4.2, -5.6);
-            let pts = vec![
-                tip,
-                icon_pt(c, -4.2, 4.4),
-                icon_pt(c, -1.3, 1.8),
-                icon_pt(c, 1.0, 5.6),
-                icon_pt(c, 2.5, 4.8),
-                icon_pt(c, 0.2, 1.0),
-                icon_pt(c, 3.8, 1.0),
-            ];
-            painter.add(egui::Shape::closed_line(pts, stroke));
-        }
-        Tool::Arrow => {
-            icon_line(
-                painter,
-                &[icon_pt(c, -4.8, 4.8), icon_pt(c, 4.8, -4.8)],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -0.2, -4.8),
-                    icon_pt(c, 4.8, -4.8),
-                    icon_pt(c, 4.8, 0.2),
-                ],
-                stroke,
-            );
-        }
-        Tool::Line => {
-            let a = icon_pt(c, -4.6, 3.8);
-            let b = icon_pt(c, 4.6, -3.8);
-            icon_line(painter, &[a, b], stroke);
-            painter.circle_filled(a, 1.65, ink);
-            painter.circle_filled(b, 1.65, ink);
-        }
-        Tool::Rect => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(11.6, 9.4)),
-                1.4,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
-        Tool::Ellipse => {
-            painter.circle_stroke(c, 5.2, stroke);
-        }
-        Tool::Triangle => {
-            let top = icon_pt(c, 0.0, -4.8);
-            icon_line(
-                painter,
-                &[top, icon_pt(c, 5.2, 4.4), icon_pt(c, -5.2, 4.4), top],
-                stroke,
-            );
-        }
-        Tool::Pen => {
-            let along = egui::vec2(
-                std::f32::consts::FRAC_1_SQRT_2,
-                -std::f32::consts::FRAC_1_SQRT_2,
-            );
-            let across = egui::vec2(
-                std::f32::consts::FRAC_1_SQRT_2,
-                std::f32::consts::FRAC_1_SQRT_2,
-            );
-            let at = |t: f32, w: f32| c + along * t + across * w;
-            let half = 1.85;
-            let shoulder = -3.8;
-            let butt = 5.4;
-            painter.add(egui::Shape::convex_polygon(
-                vec![at(-6.2, 0.0), at(shoulder, half), at(shoulder, -half)],
-                ink,
-                egui::Stroke::NONE,
-            ));
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    at(shoulder, -half),
-                    at(butt, -half),
-                    at(butt, half),
-                    at(shoulder, half),
-                ],
-                stroke,
-            ));
-            icon_line(
-                painter,
-                &[at(3.6, -half), at(3.6, half)],
-                egui::Stroke::new(1.2_f32, ink),
-            );
-        }
-        Tool::Marker => {
-            let along = egui::vec2(
-                std::f32::consts::FRAC_1_SQRT_2,
-                -std::f32::consts::FRAC_1_SQRT_2,
-            );
-            let across = egui::vec2(
-                std::f32::consts::FRAC_1_SQRT_2,
-                std::f32::consts::FRAC_1_SQRT_2,
-            );
-            let at = |t: f32, w: f32| c + along * t + across * w;
-            icon_line(
-                painter,
-                &[at(-7.2, 0.0), at(-4.8, 0.0)],
-                egui::Stroke::new(3.8_f32, with_alpha(ink, 74)),
-            );
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    at(-5.0, -1.8),
-                    at(-3.2, -2.3),
-                    at(5.0, -2.3),
-                    at(5.0, 2.3),
-                    at(-3.2, 2.3),
-                    at(-5.0, 1.8),
-                ],
-                stroke,
-            ));
-            icon_line(
-                painter,
-                &[at(3.5, -2.3), at(3.5, 2.3)],
-                egui::Stroke::new(1.2_f32, ink),
-            );
-        }
-        Tool::Text => {
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -4.6, -3.2),
-                    icon_pt(c, -4.6, -4.6),
-                    icon_pt(c, 4.6, -4.6),
-                    icon_pt(c, 4.6, -3.2),
-                ],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[icon_pt(c, 0.0, -4.6), icon_pt(c, 0.0, 4.8)],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[icon_pt(c, -2.0, 4.8), icon_pt(c, 2.0, 4.8)],
-                egui::Stroke::new(1.3_f32, ink),
-            );
-        }
-        Tool::Number => {
-            painter.circle_stroke(c, 5.8, stroke);
-            let numeral = egui::Stroke::new(1.35_f32, ink);
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -1.4, -1.4),
-                    icon_pt(c, 0.3, -2.9),
-                    icon_pt(c, 0.3, 2.9),
-                ],
-                numeral,
-            );
-            icon_line(
-                painter,
-                &[icon_pt(c, -1.6, 2.9), icon_pt(c, 2.0, 2.9)],
-                numeral,
-            );
-        }
-        Tool::Blur => {
-            for gy in -1i32..=1 {
-                for gx in -1i32..=1 {
-                    let falloff = match (gx.abs(), gy.abs()) {
-                        (0, 0) => 1.0,
-                        (0, 1) | (1, 0) => 0.56,
-                        _ => 0.28,
-                    };
-                    let center = c + egui::vec2(gx as f32 * 3.5, gy as f32 * 3.5);
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(center, egui::vec2(2.6, 2.6)),
-                        0.6,
-                        with_alpha(ink, (falloff * 255.0) as u8),
-                    );
-                }
-            }
-        }
-    }
+    let glyph = match tool {
+        Tool::Select => Glyph::Select,
+        Tool::Arrow => Glyph::Arrow,
+        Tool::Line => Glyph::Line,
+        Tool::Rect => Glyph::Rect,
+        Tool::Ellipse => Glyph::Ellipse,
+        Tool::Triangle => Glyph::Triangle,
+        Tool::Pen => Glyph::Pen,
+        Tool::Marker => Glyph::Marker,
+        Tool::Text => Glyph::Text,
+        Tool::Number => Glyph::Number,
+        Tool::Blur => Glyph::Blur,
+    };
+    let size = if rect.width().min(rect.height()) <= 20.0 {
+        15.0
+    } else {
+        16.0
+    };
+    icons::paint_glyph(painter, rect, size, glyph, ink);
 }
 
 fn popup_option_row(
@@ -2984,59 +2812,18 @@ fn blur_option(
 }
 
 fn blur_kind_icon(painter: &egui::Painter, c: egui::Pos2, kind: BlurKind, ink: Color32) {
-    match kind {
-        BlurKind::Soft => {
-            painter.circle_filled(c, 6.0, with_alpha(ink, 42));
-            painter.circle_filled(c, 4.0, with_alpha(ink, 96));
-            painter.circle_filled(c, 2.0, ink);
-        }
-        BlurKind::Mosaic => {
-            for gy in -1..=1 {
-                for gx in -1..=1 {
-                    let tone = match (gx, gy) {
-                        (0, 0) => 235,
-                        (0, _) | (_, 0) => 148,
-                        _ => 76,
-                    };
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(
-                            c + egui::vec2(gx as f32 * 3.8, gy as f32 * 3.8),
-                            egui::vec2(3.0, 3.0),
-                        ),
-                        0.6,
-                        with_alpha(ink, tone),
-                    );
-                }
-            }
-        }
-        BlurKind::Heavy => {
-            for gy in -1..=1 {
-                for gx in -1..=1 {
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(
-                            c + egui::vec2(gx as f32 * 3.6, gy as f32 * 3.6),
-                            egui::vec2(3.2, 3.2),
-                        ),
-                        0.6,
-                        with_alpha(ink, 210),
-                    );
-                }
-            }
-        }
-    }
+    let glyph = match kind {
+        BlurKind::Soft => Glyph::BlurSoft,
+        BlurKind::Mosaic => Glyph::BlurMosaic,
+        BlurKind::Heavy => Glyph::BlurHeavy,
+    };
+    let rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
+    icons::paint_glyph(painter, rect, 15.0, glyph, ink);
 }
 
 fn check_mark(painter: &egui::Painter, c: egui::Pos2, ink: Color32) {
-    let stroke = egui::Stroke::new(1.5_f32, ink);
-    icon_line(
-        painter,
-        &[
-            c + egui::vec2(-3.8, 0.0),
-            c + egui::vec2(-1.0, 3.0),
-            c + egui::vec2(4.2, -3.2),
-        ],
-        stroke,
-    );
+    let rect = egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0));
+    icons::paint_glyph(painter, rect, 13.0, Glyph::Check, ink);
 }
 
 fn draw_icon(
@@ -3046,99 +2833,22 @@ fn draw_icon(
     ink: Color32,
     _backdrop: Color32,
 ) {
-    let c = rect.center();
-    let stroke = egui::Stroke::new(1.5_f32, ink);
-    match icon {
-        Icon::Undo => return_arrow(painter, c, true, ink),
-        Icon::Redo => return_arrow(painter, c, false, ink),
-        Icon::Delete => ui::draw_ui_icon(painter, rect.shrink(4.0), ui::UiIcon::Delete, ink),
-        Icon::Studio => ui::draw_ui_icon(painter, rect.shrink(4.0), ui::UiIcon::Editor, ink),
-        Icon::Copy => {
-            let front = egui::Rect::from_min_max(icon_pt(c, -4.8, -1.6), icon_pt(c, 2.2, 5.4));
-            painter.rect_stroke(front, 1.4, stroke, egui::StrokeKind::Inside);
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -1.8, -1.6),
-                    icon_pt(c, -1.8, -4.2),
-                    icon_pt(c, -1.0, -5.0),
-                    icon_pt(c, 4.0, -5.0),
-                    icon_pt(c, 4.8, -4.2),
-                    icon_pt(c, 4.8, 1.0),
-                    icon_pt(c, 4.0, 1.8),
-                    icon_pt(c, 2.2, 1.8),
-                ],
-                stroke,
-            );
-        }
-        Icon::Save => {
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -5.0, 1.6),
-                    icon_pt(c, -5.0, 4.0),
-                    icon_pt(c, -4.2, 4.8),
-                    icon_pt(c, 4.2, 4.8),
-                    icon_pt(c, 5.0, 4.0),
-                    icon_pt(c, 5.0, 1.6),
-                ],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[icon_pt(c, 0.0, -5.0), icon_pt(c, 0.0, 1.8)],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[
-                    icon_pt(c, -3.2, -1.0),
-                    icon_pt(c, 0.0, 2.2),
-                    icon_pt(c, 3.2, -1.0),
-                ],
-                stroke,
-            );
-        }
-        Icon::Close => {
-            icon_line(
-                painter,
-                &[icon_pt(c, -4.0, -4.0), icon_pt(c, 4.0, 4.0)],
-                stroke,
-            );
-            icon_line(
-                painter,
-                &[icon_pt(c, 4.0, -4.0), icon_pt(c, -4.0, 4.0)],
-                stroke,
-            );
-        }
-    }
+    let glyph = match icon {
+        Icon::Undo => Glyph::Undo,
+        Icon::Redo => Glyph::Redo,
+        Icon::Delete => Glyph::Delete,
+        Icon::Studio => Glyph::Studio,
+        Icon::Copy => Glyph::Copy,
+        Icon::Save => Glyph::Save,
+        Icon::Close => Glyph::Close,
+    };
+    icons::paint_glyph(painter, rect, 16.0, glyph, ink);
 }
 
 pub(super) fn return_arrow(painter: &egui::Painter, c: egui::Pos2, undo: bool, ink: Color32) {
-    let stroke = egui::Stroke::new(1.5_f32, ink);
-    let dir = if undo { 1.0 } else { -1.0 };
-    let x = |v: f32| c.x + v * dir;
-    let y = |v: f32| c.y + v;
-    let tip = egui::pos2(x(-4.8), y(-1.6));
-    icon_line(
-        painter,
-        &[
-            egui::pos2(x(-1.8), y(-4.4)),
-            tip,
-            egui::pos2(x(-1.8), y(1.2)),
-        ],
-        stroke,
-    );
-    let mut points = vec![tip, egui::pos2(x(1.6), y(-1.6))];
-    for step in 1..=16 {
-        let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 16.0;
-        points.push(egui::pos2(
-            x(1.6) + dir * angle.cos() * 3.3,
-            y(1.7) + angle.sin() * 3.3,
-        ));
-    }
-    points.push(egui::pos2(x(-0.6), y(5.0)));
-    icon_line(painter, &points, stroke);
+    let glyph = if undo { Glyph::Undo } else { Glyph::Redo };
+    let rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
+    icons::paint_glyph(painter, rect, 14.0, glyph, ink);
 }
 
 fn bar_sep(ui: &mut egui::Ui, p: CapturePalette) {
@@ -3200,32 +2910,25 @@ pub(super) fn color_chip(
         );
     }
 
-    let swatch_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x - 1.0, rect.center().y),
-        egui::vec2(14.0, 14.0),
-    );
+    let swatch_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0));
     ui.painter().rect_filled(
         swatch_rect,
-        3.0,
+        3.5,
         Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
     );
     ui.painter().rect_stroke(
         swatch_rect,
-        3.0,
+        3.5,
         egui::Stroke::new(1.0_f32, p.swatch_edge),
         egui::StrokeKind::Inside,
     );
-    // Subtle corner dropdown caret cue
-    let corner = egui::pos2(rect.right() - 2.5, rect.bottom() - 2.5);
-    ui.painter().add(egui::Shape::convex_polygon(
-        vec![
-            corner,
-            egui::pos2(corner.x - 4.0, corner.y),
-            egui::pos2(corner.x, corner.y - 4.0),
-        ],
-        p.muted,
-        egui::Stroke::NONE,
-    ));
+    // Unified corner dropdown caret matching Shapes and Blur
+    let caret_col = if open {
+        p.accent
+    } else {
+        with_alpha(p.muted, 195)
+    };
+    paint_submenu_caret(ui.painter(), rect, caret_col);
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);

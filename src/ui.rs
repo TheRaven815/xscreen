@@ -230,11 +230,13 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             }
         }
         UiIcon::Editor => {
-            // Frame + pen nib
-            let box_r = Rect::from_min_max(pt(-5.5, -5.0), pt(3.5, 4.5));
-            painter.rect_stroke(box_r, 1.2 * s, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([pt(0.5, 1.5), pt(5.8, -3.8)], Stroke::new(1.8 * s, color));
-            painter.circle_filled(pt(-0.2, 2.2), 1.0 * s, color);
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Studio,
+                color,
+            );
         }
         UiIcon::Settings => {
             for (y, kx) in [(-4.0, -2.0), (0.0, 2.4), (4.0, -1.0)] {
@@ -278,19 +280,22 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             );
         }
         UiIcon::Copy => {
-            let front = Rect::from_min_size(pt(-4.8, -2.2), egui::vec2(7.4 * s, 7.6 * s));
-            painter.rect_stroke(front, 1.2 * s, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([pt(-2.2, -4.8), pt(4.8, -4.8)], stroke);
-            painter.line_segment([pt(4.8, -4.8), pt(4.8, 2.6)], stroke);
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Copy,
+                color,
+            );
         }
         UiIcon::Save => {
-            // Floppy / diskette crisp icon
-            let outer = Rect::from_center_size(c, egui::vec2(10.6 * s, 10.6 * s));
-            painter.rect_stroke(outer, 1.3 * s, stroke, egui::StrokeKind::Middle);
-            let shutter = Rect::from_min_max(pt(-3.0, -5.2), pt(2.6, -1.4));
-            painter.rect_stroke(shutter, 0.6 * s, stroke, egui::StrokeKind::Middle);
-            let label = Rect::from_min_max(pt(-3.4, 0.8), pt(3.4, 5.2));
-            painter.rect_stroke(label, 0.6 * s, stroke, egui::StrokeKind::Middle);
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Save,
+                color,
+            );
         }
         UiIcon::SaveCopy => {
             let outer = Rect::from_min_size(pt(-5.4, -3.6), egui::vec2(8.8 * s, 8.8 * s));
@@ -316,12 +321,13 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             painter.line_segment([pt(5.0, -5.0), pt(5.0, -1.2)], stroke);
         }
         UiIcon::Delete => {
-            painter.line_segment([pt(-5.0, -3.5), pt(5.0, -3.5)], stroke);
-            painter.line_segment([pt(-2.0, -5.2), pt(2.0, -5.2)], stroke);
-            let body = Rect::from_min_max(pt(-3.8, -3.5), pt(3.8, 5.2));
-            painter.rect_stroke(body, 1.1 * s, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([pt(-1.3, -1.2), pt(-1.3, 3.0)], stroke);
-            painter.line_segment([pt(1.3, -1.2), pt(1.3, 3.0)], stroke);
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Delete,
+                color,
+            );
         }
         UiIcon::Sun => {
             painter.circle_stroke(c, 2.7 * s, stroke);
@@ -376,10 +382,13 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
         UiIcon::Undo => super::return_arrow(painter, c, true, color),
         UiIcon::Redo => super::return_arrow(painter, c, false, color),
         UiIcon::Check => {
-            painter.add(egui::Shape::line(
-                vec![pt(-4.2, 0.2), pt(-1.2, 3.2), pt(4.6, -3.2)],
-                Stroke::new(1.7 * s, color),
-            ));
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Check,
+                color,
+            );
         }
         UiIcon::Duplicate => {
             let a = Rect::from_min_max(pt(-5.2, -5.2), pt(1.8, 1.8));
