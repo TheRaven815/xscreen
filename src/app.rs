@@ -4120,7 +4120,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_escape_returns_to_album_without_prompt_when_clean() {
+    fn editor_escape_closes_clean_image_and_returns_to_album_without_prompt() {
         let ctx = egui::Context::default();
         let mut app = stub_app();
         let _ = ctx.run(studio_raw_input(), |ctx| {
@@ -4136,7 +4136,10 @@ mod tests {
         studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
         assert!(app.page == Page::Album);
         assert!(app.editor_discard.is_none());
-        assert!(app.studio.has_image());
+        assert!(
+            !app.studio.has_image(),
+            "closing a clean image from Editor must clear it so reopening Editor tab starts clean"
+        );
     }
 
     #[test]

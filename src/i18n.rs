@@ -193,8 +193,17 @@ impl Strings {
     }
     pub fn discard_tip(&self) -> &'static str {
         self.pick(
-            "Discard changes and return to Album (Esc)",
-            "Değişiklikleri at ve Albüm'e dön (Esc)",
+            "Discard unsaved changes and close image (Esc)",
+            "Kaydedilmemiş değişiklikleri at ve görseli kapat (Esc)",
+        )
+    }
+    pub fn close_image(&self) -> &'static str {
+        self.pick("Close", "Kapat")
+    }
+    pub fn close_image_tip(&self) -> &'static str {
+        self.pick(
+            "Close image and return to Album (Esc)",
+            "Görseli kapat ve Albüm'e dön (Esc)",
         )
     }
     pub fn save_tip(&self) -> &'static str {

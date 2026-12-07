@@ -693,6 +693,7 @@ pub(super) enum EditorDiscardAction {
 fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Context) {
     match action {
         EditorDiscardAction::ReturnToAlbum => {
+            app.studio.discard_image();
             app.page = Page::Album;
             app.album.refresh(app.config.save_folder(), ctx, false);
         }
@@ -781,6 +782,7 @@ fn render_editor_discard(
             }
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let no = compact_btn(
                     ui,
                     None,
@@ -816,9 +818,6 @@ fn render_editor_discard(
     if cancel_key || no {
         app.editor_discard = None;
     } else if yes && let Some(action) = app.editor_discard.take() {
-        if matches!(action, EditorDiscardAction::ReturnToAlbum) && app.studio.is_modified() {
-            app.studio.discard_image();
-        }
         run_editor_action(app, action, ctx);
     }
 }
@@ -1424,6 +1423,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 let total_w = compact_btn_width(ui, true, Some(s.new_capture()))
                     + ui.spacing().item_spacing.x
                     + compact_btn_width(ui, true, Some(s.paste_short()));
@@ -2429,7 +2429,77 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 app.studio.crop_mode = !app.studio.crop_mode;
                 app.studio.crop_rect = None;
             }
+        } else if !app.studio.loading && fresh_escape(&ctx) {
+            app.page = Page::Album;
+            app.album.refresh(app.config.save_folder(), &ctx, false);
         }
+    }
+
+    if app.studio.loading {
+        ui.centered_and_justified(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spinner();
+                ui.label(RichText::new(s.loading_thumb()).color(p.muted));
+            });
+        });
+        return;
+    }
+
+    if !app.studio.has_image() {
+        ui.add_space((ui.available_height() * 0.28).max(28.0));
+        ui.vertical_centered(|ui| {
+            let (ic_r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+            draw_ui_icon(ui.painter(), ic_r, UiIcon::Editor, p.muted);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(s.editor_empty_title())
+                    .size(15.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(s.editor_empty_sub())
+                    .size(LABEL_SIZE)
+                    .color(p.muted),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let row_w = compact_btn_width(ui, true, Some(s.browse_album()))
+                    + ui.spacing().item_spacing.x
+                    + compact_btn_width(ui, true, Some(s.paste_clipboard()));
+                ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Album),
+                    Some(s.browse_album()),
+                    s.browse_album(),
+                    true,
+                    BtnKind::SolidAccent,
+                    p,
+                )
+                .clicked()
+                {
+                    app.page = Page::Album;
+                }
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Paste),
+                    Some(s.paste_clipboard()),
+                    s.paste_clipboard(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    request_editor_action(app, EditorDiscardAction::Paste, &ctx);
+                }
+            });
+        });
+        return;
     }
 
     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -2624,20 +2694,27 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 &ctx,
                             );
                         }
+                        let is_dirty = app.studio.is_modified();
+                        let close_lbl = if is_dirty { s.discard() } else { s.close_image() };
+                        let close_tip = if is_dirty {
+                            s.discard_tip()
+                        } else {
+                            s.close_image_tip()
+                        };
                         if compact_btn(
                             ui,
                             Some(UiIcon::Clear),
-                            (!compact_row1).then_some(s.discard()),
-                            s.discard(),
+                            (!compact_row1).then_some(close_lbl),
+                            close_lbl,
                             has_img && !app.studio.saving,
-                            if app.studio.is_modified() {
+                            if is_dirty {
                                 BtnKind::Danger
                             } else {
                                 BtnKind::Subtle
                             },
                             p,
                         )
-                        .on_hover_text(s.discard_tip())
+                        .on_hover_text(close_tip)
                         .clicked()
                         {
                             request_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
@@ -2653,71 +2730,6 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         ],
         Stroke::new(1.0_f32, p.line),
     );
-
-    if app.studio.loading {
-        ui.centered_and_justified(|ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(s.loading_thumb()).color(p.muted));
-            });
-        });
-        return;
-    }
-
-    if !app.studio.has_image() {
-        ui.add_space((ui.available_height() * 0.25).max(20.0));
-        ui.vertical_centered(|ui| {
-            let (ic_r, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-            draw_ui_icon(ui.painter(), ic_r, UiIcon::Editor, p.muted);
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(s.editor_empty_title())
-                    .size(15.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(s.editor_empty_sub())
-                    .size(LABEL_SIZE)
-                    .color(p.muted),
-            );
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                let row_w = compact_btn_width(ui, true, Some(s.browse_album()))
-                    + ui.spacing().item_spacing.x
-                    + compact_btn_width(ui, true, Some(s.paste_clipboard()));
-                ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
-                if compact_btn(
-                    ui,
-                    Some(UiIcon::Album),
-                    Some(s.browse_album()),
-                    s.browse_album(),
-                    true,
-                    BtnKind::SolidAccent,
-                    p,
-                )
-                .clicked()
-                {
-                    app.page = Page::Album;
-                }
-                if compact_btn(
-                    ui,
-                    Some(UiIcon::Paste),
-                    Some(s.paste_clipboard()),
-                    s.paste_clipboard(),
-                    true,
-                    BtnKind::Subtle,
-                    p,
-                )
-                .clicked()
-                {
-                    request_editor_action(app, EditorDiscardAction::Paste, &ctx);
-                }
-            });
-        });
-        return;
-    }
 
     // ShareX-style Contextual Sub-Bar Row 2 (adapts to Crop, Selected Shape, or Active Tool) — exact fixed height!
     let row2 = egui::Frame::NONE
