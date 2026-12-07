@@ -34,7 +34,7 @@ jobs:
           $target = 'x86_64-pc-windows-msvc'
           $env:CARGO_ENCODED_RUSTFLAGS = @(
             '-C', 'target-feature=+crt-static',
-            '-C', 'strip=debuginfo',
+            '-C', 'strip=symbols',
             "--remap-path-prefix=$env:USERPROFILE=/build/user",
             "--remap-path-prefix=$env:GITHUB_WORKSPACE=/build/xscreen"
           ) -join [char]31

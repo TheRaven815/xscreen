@@ -88,27 +88,52 @@ pub(super) fn palette(light: bool) -> Palette {
     }
 }
 
+fn consolas_bytes() -> Option<&'static [u8]> {
+    static BYTES: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            [
+                r"C:\Windows\Fonts\consola.ttf",
+                r"C:\Windows\Fonts\cour.ttf",
+                r"C:\Windows\Fonts\lucon.ttf",
+            ]
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok())
+        })
+        .as_deref()
+}
+
 pub(super) fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+    let mut fonts = egui::FontDefinitions::empty();
+    let has_segoe = if let Some(bytes) = crate::edit::segoe_ui_bytes() {
         fonts
             .font_data
-            .insert("Segoe UI".into(), egui::FontData::from_owned(bytes).into());
+            .insert("Segoe UI".into(), egui::FontData::from_static(bytes).into());
         fonts
             .families
             .entry(egui::FontFamily::Proportional)
             .or_default()
-            .insert(0, "Segoe UI".into());
-    }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+            .push("Segoe UI".into());
+        true
+    } else {
+        false
+    };
+    if let Some(bytes) = consolas_bytes() {
         fonts
             .font_data
-            .insert("Consolas".into(), egui::FontData::from_owned(bytes).into());
+            .insert("Consolas".into(), egui::FontData::from_static(bytes).into());
         fonts
             .families
             .entry(egui::FontFamily::Monospace)
             .or_default()
-            .insert(0, "Consolas".into());
+            .push("Consolas".into());
+    }
+    if has_segoe {
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("Segoe UI".into());
     }
     ctx.set_fonts(fonts);
 }
@@ -823,7 +848,10 @@ fn render_editor_discard(
 }
 
 pub(super) fn show(app: &mut App, ctx: &egui::Context) {
-    style(ctx, app.config.light_theme);
+    if app.applied_ui_theme != Some(app.config.light_theme) {
+        style(ctx, app.config.light_theme);
+        app.applied_ui_theme = Some(app.config.light_theme);
+    }
     let p = palette(app.config.light_theme);
     let s = Strings::new(app.config.lang);
     let confirmation_was_open = app.editor_discard.is_some();
@@ -831,6 +859,9 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     app.album.poll(ctx, &s);
     if app.page == Page::Album && app.album.entries.is_empty() && !app.album.loading {
         app.album.refresh(app.config.save_folder(), ctx, false);
+    }
+    if app.page == Page::Editor {
+        app.studio.ensure_ready(ctx);
     }
 
     let studio_out = app.studio.poll(ctx, &s);
@@ -1167,11 +1198,16 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                                     );
                                 } else if app.studio.recently_saved().is_some() {
                                     ui.label(
-                                        RichText::new(format!("· {} ✓", s.saved_short()))
+                                        RichText::new(format!("· {}", s.saved_short()))
                                             .size(CAPTION_SIZE)
                                             .strong()
                                             .color(p.success),
                                     );
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    draw_ui_icon(ui.painter(), icon_rect, UiIcon::Check, p.success);
                                 }
                             },
                         );
@@ -1358,6 +1394,54 @@ fn render_status_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings
     let r = resp.response.rect;
     ctx.layer_painter(resp.response.layer_id)
         .line_segment([r.left_top(), r.right_top()], Stroke::new(1.0_f32, p.line));
+}
+
+fn status_chip_with_icon(
+    ui: &mut egui::Ui,
+    text: &str,
+    icon: UiIcon,
+    active: bool,
+    p: Palette,
+) -> egui::Response {
+    let font = egui::FontId::proportional(10.5);
+    let fg = if active { p.accent_fg } else { p.text };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let galley_size = galley.size();
+    let icon_sz = 11.0;
+    let gap = 4.0;
+    let w = (galley_size.x + gap + icon_sz + 12.0).max(28.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::click());
+    let fill = if active {
+        p.accent
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.panel
+    };
+    let border = if active { p.accent_bright } else { p.line };
+    ui.painter().rect_filled(rect, 2.5, fill);
+    ui.painter().rect_stroke(
+        rect,
+        2.5,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let content_w = galley_size.x + gap + icon_sz;
+    let start_x = rect.center().x - content_w * 0.5;
+    ui.painter().galley(
+        egui::pos2(start_x, rect.center().y - galley_size.y * 0.5),
+        galley,
+        fg,
+    );
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(start_x + galley_size.x + gap + icon_sz * 0.5, rect.center().y),
+        egui::vec2(icon_sz, icon_sz),
+    );
+    draw_ui_icon(ui.painter(), icon_rect, icon, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn status_chip(ui: &mut egui::Ui, text: &str, active: bool, p: Palette) -> egui::Response {
@@ -3087,7 +3171,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                     {
                         bar_divider(ui, 22.0, p);
                         let deg = angle.to_degrees().round() as i32;
-                        if status_chip(ui, &format!("{deg}° ↺"), false, p)
+                        if status_chip_with_icon(ui, &format!("{deg}°"), UiIcon::Refresh, false, p)
                             .on_hover_text(s.prop_rotate_reset_tip())
                             .clicked()
                         {

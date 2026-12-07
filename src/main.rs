@@ -43,10 +43,12 @@ fn main() {
     let log = std::env::var_os("APPDATA").and_then(|dir| {
         let dir = std::path::PathBuf::from(dir).join("xscreen");
         std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("error.log");
+        cap_log_file(&path, 128 * 1024, 64 * 1024);
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("error.log"))
+            .open(path)
             .ok()
     });
     if let Some(log) = log {
@@ -87,6 +89,25 @@ fn main() {
     drop(single_instance);
     if let Ok((staged, lang)) = pending_install.try_recv() {
         update::install_after_exit(staged, lang);
+    }
+}
+
+fn cap_log_file(path: &std::path::Path, max_bytes: u64, keep_bytes: usize) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    if let Ok(bytes) = std::fs::read(path)
+        && bytes.len() > keep_bytes
+    {
+        let start = bytes.len() - keep_bytes;
+        let slice = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(offset) => &bytes[start + offset + 1..],
+            None => &bytes[start..],
+        };
+        let _ = std::fs::write(path, slice);
     }
 }
 
@@ -138,7 +159,7 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
-    use super::crash_text;
+    use super::{cap_log_file, crash_text};
 
     #[test]
     fn crash_log_keeps_last_20() {
@@ -151,5 +172,20 @@ mod tests {
         assert_eq!(lines.len(), 20);
         assert_eq!(lines[0], "2 a");
         assert_eq!(lines[19], "21 boom");
+    }
+
+    #[test]
+    fn cap_log_file_trims_oversized_log_at_line_boundary() {
+        let path = std::env::temp_dir().join(format!("xscreen-log-cap-{}.log", std::process::id()));
+        let content = (1..=50)
+            .map(|i| format!("line-{i:03}-payload\n"))
+            .collect::<String>();
+        std::fs::write(&path, &content).unwrap();
+        cap_log_file(&path, 200, 100);
+        let trimmed = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(trimmed.len() <= 100);
+        assert!(trimmed.starts_with("line-"));
+        assert!(trimmed.ends_with("line-050-payload\n"));
     }
 }

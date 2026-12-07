@@ -54,11 +54,14 @@ pub enum CropDrag {
     },
 }
 
-struct CanvasBackup {
+struct CropRoot {
     bgra: Vec<u8>,
     width: u32,
     height: u32,
-    offset: (i32, i32),
+}
+
+struct CanvasBackup {
+    region: Region,
     shapes: Vec<Shape>,
     next_number: u32,
 }
@@ -92,9 +95,11 @@ pub struct ImageStudio {
     pub crop_mode: bool,
     pub crop_rect: Option<Region>,
     pub crop_drag: Option<CropDrag>,
+    crop_root: Option<CropRoot>,
     crop_undo: Vec<CanvasBackup>,
     crop_redo: Vec<CanvasBackup>,
     canvas_offset: (i32, i32),
+    dormant_reload: bool,
     pub zoom: f32,
     pub fit_mode: bool,
     pub pan: Vec2,
@@ -134,9 +139,11 @@ impl Default for ImageStudio {
             crop_mode: false,
             crop_rect: None,
             crop_drag: None,
+            crop_root: None,
             crop_undo: Vec::new(),
             crop_redo: Vec::new(),
             canvas_offset: (0, 0),
+            dormant_reload: false,
             zoom: 1.0,
             fit_mode: true,
             pan: Vec2::ZERO,
@@ -202,7 +209,54 @@ impl ImageStudio {
         h.finish()
     }
 
+    /// Release GPU textures and evictable buffers when the Studio window is closed.
+    /// Unsaved edits stay intact in `base_bgra`; unmodified disk-backed images also
+    /// release `base_bgra` and reload seamlessly when the Editor is reopened.
+    pub fn release_idle_memory(&mut self) {
+        self.texture = None;
+        self.committed_bgra = Vec::new();
+        self.blur_patches.clear();
+        self.blur_patches.shrink_to_fit();
+        self.draft_blur = None;
+        self.shapes_hash = 0;
+
+        if !self.is_modified()
+            && !self.saving
+            && !self.loading
+            && !self.origin_saving
+            && self.source_path.is_some()
+        {
+            self.base_bgra = Vec::new();
+            self.width = 0;
+            self.height = 0;
+            self.crop_root = None;
+            self.crop_undo.clear();
+            self.crop_undo.shrink_to_fit();
+            self.crop_redo.clear();
+            self.crop_redo.shrink_to_fit();
+            self.dormant_reload = true;
+        }
+    }
+
+    /// Ensure GPU texture / dormant file image is ready before rendering the Editor view.
+    pub fn ensure_ready(&mut self, ctx: &egui::Context) {
+        if self.dormant_reload {
+            self.dormant_reload = false;
+            if let Some(path) = self.source_path.clone()
+                && !self.loading
+            {
+                self.open_file(path, ctx);
+            }
+            return;
+        }
+        if self.has_image() && self.texture.is_none() {
+            self.rebuild_base_texture(ctx);
+            self.sync_blurs(ctx, true);
+        }
+    }
+
     pub fn open_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.dormant_reload = false;
         self.generation = self.generation.wrapping_add(1);
         let seq = self.generation;
         self.loading = true;
@@ -220,6 +274,7 @@ impl ImageStudio {
     }
 
     pub fn paste_from_clipboard(&mut self, lang: Lang, ctx: &egui::Context) {
+        self.dormant_reload = false;
         self.generation = self.generation.wrapping_add(1);
         let seq = self.generation;
         self.loading = true;
@@ -266,7 +321,7 @@ impl ImageStudio {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let s = Strings::new(lang);
-            let res = native::encode_png(size[0], size[1], &raw_for_disk)
+            let res = native::encode_png_for_disk(size[0], size[1], &raw_for_disk)
                 .and_then(|bytes| native::save_png(&bytes, save_folder.as_deref()))
                 .map_err(|e| s.err_save_file(&e));
             let _ = tx.send(StudioMsg::OriginSaved(seq, res));
@@ -281,12 +336,13 @@ impl ImageStudio {
         size: [u32; 2],
         ctx: &egui::Context,
     ) {
+        self.dormant_reload = false;
         self.source_path = source_path.clone();
         self.from_capture = false;
         self.width = size[0];
         self.height = size[1];
         self.base_bgra = bgra;
-        self.committed_bgra.clear();
+        self.committed_bgra = Vec::new();
         self.blur_patches.clear();
         self.draft_blur = None;
         let prev_color = self.editor.color;
@@ -304,6 +360,7 @@ impl ImageStudio {
         self.crop_mode = false;
         self.crop_rect = None;
         self.crop_drag = None;
+        self.crop_root = None;
         self.crop_undo.clear();
         self.crop_redo.clear();
         self.canvas_offset = (0, 0);
@@ -428,25 +485,56 @@ impl ImageStudio {
         self.editor.can_redo() || !self.crop_redo.is_empty()
     }
 
+    fn restore_crop_region(&mut self, region: Region) -> bool {
+        let Some(root) = &self.crop_root else {
+            return false;
+        };
+        let bgra = if region.x == 0
+            && region.y == 0
+            && region.width == root.width
+            && region.height == root.height
+        {
+            root.bgra.clone()
+        } else if let Some((cropped, [w, h])) =
+            edit::crop_bgra(&root.bgra, root.width, root.height, region)
+            && w == region.width
+            && h == region.height
+        {
+            cropped
+        } else {
+            return false;
+        };
+        self.base_bgra = bgra;
+        self.width = region.width;
+        self.height = region.height;
+        self.canvas_offset = (region.x, region.y);
+        true
+    }
+
     pub fn undo(&mut self, ctx: &egui::Context) {
         self.editor.commit_text();
         if self.editor.can_undo() {
             self.editor.undo();
             self.sync_blurs(ctx, true);
         } else if let Some(prev) = self.crop_undo.pop() {
-            let cur = CanvasBackup {
-                bgra: std::mem::replace(&mut self.base_bgra, prev.bgra),
-                width: std::mem::replace(&mut self.width, prev.width),
-                height: std::mem::replace(&mut self.height, prev.height),
-                offset: std::mem::replace(&mut self.canvas_offset, prev.offset),
-                shapes: std::mem::replace(&mut self.editor.shapes, prev.shapes),
-                next_number: std::mem::replace(&mut self.editor.next_number, prev.next_number),
+            let cur_region = Region {
+                x: self.canvas_offset.0,
+                y: self.canvas_offset.1,
+                width: self.width,
+                height: self.height,
             };
-            self.crop_redo.push(cur);
-            self.editor.selected = None;
-            self.rebuild_base_texture(ctx);
-            self.shapes_hash = 0;
-            self.sync_blurs(ctx, true);
+            if self.restore_crop_region(prev.region) {
+                let cur = CanvasBackup {
+                    region: cur_region,
+                    shapes: std::mem::replace(&mut self.editor.shapes, prev.shapes),
+                    next_number: std::mem::replace(&mut self.editor.next_number, prev.next_number),
+                };
+                self.crop_redo.push(cur);
+                self.editor.selected = None;
+                self.rebuild_base_texture(ctx);
+                self.shapes_hash = 0;
+                self.sync_blurs(ctx, true);
+            }
         }
     }
 
@@ -456,19 +544,24 @@ impl ImageStudio {
             self.editor.redo();
             self.sync_blurs(ctx, true);
         } else if let Some(next) = self.crop_redo.pop() {
-            let cur = CanvasBackup {
-                bgra: std::mem::replace(&mut self.base_bgra, next.bgra),
-                width: std::mem::replace(&mut self.width, next.width),
-                height: std::mem::replace(&mut self.height, next.height),
-                offset: std::mem::replace(&mut self.canvas_offset, next.offset),
-                shapes: std::mem::replace(&mut self.editor.shapes, next.shapes),
-                next_number: std::mem::replace(&mut self.editor.next_number, next.next_number),
+            let cur_region = Region {
+                x: self.canvas_offset.0,
+                y: self.canvas_offset.1,
+                width: self.width,
+                height: self.height,
             };
-            self.crop_undo.push(cur);
-            self.editor.selected = None;
-            self.rebuild_base_texture(ctx);
-            self.shapes_hash = 0;
-            self.sync_blurs(ctx, true);
+            if self.restore_crop_region(next.region) {
+                let cur = CanvasBackup {
+                    region: cur_region,
+                    shapes: std::mem::replace(&mut self.editor.shapes, next.shapes),
+                    next_number: std::mem::replace(&mut self.editor.next_number, next.next_number),
+                };
+                self.crop_undo.push(cur);
+                self.editor.selected = None;
+                self.rebuild_base_texture(ctx);
+                self.shapes_hash = 0;
+                self.sync_blurs(ctx, true);
+            }
         }
     }
 
@@ -494,11 +587,25 @@ impl ImageStudio {
         let x = crop.x.max(0);
         let y = crop.y.max(0);
         let (ox, oy) = self.canvas_offset;
+        let prev_region = Region {
+            x: ox,
+            y: oy,
+            width: self.width,
+            height: self.height,
+        };
+        let old_bgra = std::mem::replace(&mut self.base_bgra, cropped_bgra);
+        if self.crop_root.is_none() {
+            self.crop_root = Some(CropRoot {
+                bgra: old_bgra,
+                width: self.width,
+                height: self.height,
+            });
+        }
+        self.width = nw;
+        self.height = nh;
+        self.canvas_offset = (ox + x, oy + y);
         let backup = CanvasBackup {
-            bgra: std::mem::replace(&mut self.base_bgra, cropped_bgra),
-            width: std::mem::replace(&mut self.width, nw),
-            height: std::mem::replace(&mut self.height, nh),
-            offset: std::mem::replace(&mut self.canvas_offset, (ox + x, oy + y)),
+            region: prev_region,
             shapes: self.editor.shapes.clone(),
             next_number: self.editor.next_number,
         };
@@ -576,8 +683,9 @@ impl ImageStudio {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let s = Strings::new(lang);
-            let encoded = native::encode_png(frame.bounds.width, frame.bounds.height, &frame.bgra)
-                .map_err(|e| s.err_save_file(&e));
+            let encoded =
+                native::encode_png_for_disk(frame.bounds.width, frame.bounds.height, &frame.bgra)
+                    .map_err(|e| s.err_save_file(&e));
             match encoded {
                 Ok(bytes) => {
                     if let Some(target) = overwrite_target {
@@ -640,6 +748,9 @@ impl ImageStudio {
         let has_draft_blur = matches!(self.editor.draft, Some(Shape::Blur { .. }));
 
         if !has_committed_blur && !has_draft_blur {
+            if !self.committed_bgra.is_empty() {
+                self.committed_bgra = Vec::new();
+            }
             self.blur_patches.clear();
             self.draft_blur = None;
             self.shapes_hash = shapes_hash_value(&self.editor.shapes);
@@ -1289,6 +1400,7 @@ mod tests {
     fn live_text_stays_at_click_and_grows_with_typing_and_font_size() {
         for scale in [0.5, 1.0, 2.0] {
             let ctx = egui::Context::default();
+            crate::app::install_fonts(&ctx);
             let origin = egui::pos2(240.0, 180.0);
             let mut text = String::new();
             for _ in 0..2 {
@@ -1338,6 +1450,7 @@ mod tests {
     #[test]
     fn live_text_near_screen_edge_does_not_relocate_or_cap_box_width() {
         let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
         let origin = egui::pos2(780.0, 580.0);
         let mut text = "Long annotation near screen edge".to_owned();
         for size in [24.0, 48.0, 96.0] {
@@ -1516,5 +1629,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_crop_undo_redo_and_idle_memory_preserve_exact_pixels() {
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        // Create 20x20 image where each pixel encodes (x, y) in B, G channels.
+        let mut bgra = Vec::with_capacity(20 * 20 * 4);
+        for y in 0u8..20 {
+            for x in 0u8..20 {
+                bgra.extend_from_slice(&[x, y, 200, 255]);
+            }
+        }
+        studio.load_raw_bgra(None, bgra.clone(), [20, 20], &ctx);
+
+        // Crop 1: (2, 3, 14x12)
+        studio.crop_rect = Some(Region {
+            x: 2,
+            y: 3,
+            width: 14,
+            height: 12,
+        });
+        assert!(studio.apply_crop(&ctx));
+        assert_eq!((studio.width, studio.height), (14, 12));
+        assert_eq!(&studio.base_bgra[..4], &[2, 3, 200, 255]);
+
+        // Crop 2: (4, 2, 6x6) relative to Crop 1 -> (6, 5) in original
+        studio.crop_rect = Some(Region {
+            x: 4,
+            y: 2,
+            width: 6,
+            height: 6,
+        });
+        assert!(studio.apply_crop(&ctx));
+        assert_eq!((studio.width, studio.height), (6, 6));
+        assert_eq!(&studio.base_bgra[..4], &[6, 5, 200, 255]);
+
+        // Release idle GPU memory while modified: base_bgra and undo must stay intact!
+        studio.release_idle_memory();
+        assert!(studio.texture.is_none());
+        assert!(studio.has_image());
+        studio.ensure_ready(&ctx);
+        assert!(studio.texture.is_some());
+
+        // Undo Crop 2 -> back to (2, 3, 14x12)
+        studio.undo(&ctx);
+        assert_eq!((studio.width, studio.height), (14, 12));
+        assert_eq!(&studio.base_bgra[..4], &[2, 3, 200, 255]);
+
+        // Undo Crop 1 -> back to full original 20x20
+        studio.undo(&ctx);
+        assert_eq!((studio.width, studio.height), (20, 20));
+        assert_eq!(studio.base_bgra, bgra);
+
+        // Redo Crop 1 & Crop 2
+        studio.redo(&ctx);
+        assert_eq!((studio.width, studio.height), (14, 12));
+        assert_eq!(&studio.base_bgra[..4], &[2, 3, 200, 255]);
+        studio.redo(&ctx);
+        assert_eq!((studio.width, studio.height), (6, 6));
+        assert_eq!(&studio.base_bgra[..4], &[6, 5, 200, 255]);
     }
 }

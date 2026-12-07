@@ -1,5 +1,5 @@
 use crate::{capture::Region, i18n::Strings};
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use eframe::egui;
 use std::sync::{Arc, OnceLock};
 
@@ -2023,7 +2023,7 @@ fn apply_shapes(
                 color,
                 size,
             } => {
-                if let Some(font) = font {
+                if let Some(ref font) = font {
                     let size = if scale == 1 {
                         *size
                     } else {
@@ -2129,14 +2129,25 @@ fn copy_patch(bgra: &[u8], width: i32, height: i32, r: Region) -> BlurPatch {
     }
 }
 
-fn ui_font() -> Option<&'static FontArc> {
-    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
-            .ok()
-            .and_then(|data| FontArc::try_from_vec(data).ok())
-    })
-    .as_ref()
+/// Read and cache the Windows UI font (`Segoe UI`, with system fallbacks) once per process
+/// so both `egui` UI rendering and `ab_glyph` text baking share the exact same static bytes.
+pub fn segoe_ui_bytes() -> Option<&'static [u8]> {
+    static BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            [
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+                r"C:\Windows\Fonts\tahoma.ttf",
+            ]
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok())
+        })
+        .as_deref()
+}
+
+fn ui_font() -> Option<FontRef<'static>> {
+    segoe_ui_bytes().and_then(|bytes| FontRef::try_from_slice(bytes).ok())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2148,7 +2159,7 @@ fn bake_text(
     text: &str,
     color: Rgba,
     size: f32,
-    font: &FontArc,
+    font: &FontRef<'_>,
 ) {
     let scale = PxScale::from(size.max(6.0));
     let scaled = font.as_scaled(scale);
@@ -3268,6 +3279,7 @@ mod tests {
     #[test]
     fn text_bounds_and_handles_follow_the_full_annotation() {
         let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             for px_to_ui in [0.4, 2.0 / 3.0, 1.0, 2.5] {
                 let layout = TextLayout { ctx, px_to_ui };

@@ -202,13 +202,13 @@ fn scrgb_to_bgra(rgb: [f32; 3]) -> [u8; 4] {
 }
 
 fn rotate_bgra(
-    source: &[u8],
+    source: Vec<u8>,
     width: usize,
     height: usize,
     rotation: DXGI_MODE_ROTATION,
 ) -> Vec<u8> {
     if rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION_UNSPECIFIED {
-        return source.to_vec();
+        return source;
     }
     let mut target = vec![0; source.len()];
     for y in 0..height {
@@ -314,9 +314,9 @@ struct DxgiContext {
     context: ID3D11DeviceContext,
 }
 
-static DXGI_CONTEXTS: OnceLock<Mutex<HashMap<(u32, u32), DxgiContext>>> = OnceLock::new();
+static DXGI_CONTEXTS: OnceLock<Mutex<HashMap<u32, DxgiContext>>> = OnceLock::new();
 
-fn dxgi_contexts() -> &'static Mutex<HashMap<(u32, u32), DxgiContext>> {
+fn dxgi_contexts() -> &'static Mutex<HashMap<u32, DxgiContext>> {
     DXGI_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -342,17 +342,12 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<DxgiContext> {
     }
 }
 
-fn cached_context(
-    adapter_index: u32,
-    output_index: u32,
-    adapter: &IDXGIAdapter1,
-) -> Result<DxgiContext> {
-    let key = (adapter_index, output_index);
+fn cached_context(adapter_index: u32, adapter: &IDXGIAdapter1) -> Result<DxgiContext> {
     {
         let guard = dxgi_contexts()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.get(&key) {
+        if let Some(cached) = guard.get(&adapter_index) {
             return Ok(cached.clone());
         }
     }
@@ -360,7 +355,9 @@ fn cached_context(
     let mut guard = dxgi_contexts()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = guard.entry(key).or_insert_with(|| created.clone());
+    let entry = guard
+        .entry(adapter_index)
+        .or_insert_with(|| created.clone());
     Ok(entry.clone())
 }
 
@@ -368,11 +365,28 @@ fn invalidate_context(monitor: &Monitor) {
     dxgi_contexts()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(monitor.adapter, monitor.output));
+        .remove(&monitor.adapter);
+}
+
+pub fn has_cached_contexts() -> bool {
+    DXGI_CONTEXTS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|g| !g.is_empty())
+}
+
+pub fn release_idle_contexts() {
+    if let Some(map) = DXGI_CONTEXTS.get() {
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
 }
 
 /// D3D11CreateDevice can take ~250 ms on some drivers. Warm one device per
-/// attached output in the background so the first screenshot does not pay it.
+/// HDR adapter in the background so the first HDR screenshot does not pay it.
 pub fn prewarm() {
     let Ok(monitors) = DesktopCapture.monitors() else {
         return;
@@ -380,14 +394,16 @@ pub fn prewarm() {
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return;
     };
+    let mut warmed_adapters = Vec::new();
     for monitor in monitors {
-        if !monitor.hdr {
+        if !monitor.hdr || warmed_adapters.contains(&monitor.adapter) {
             continue;
         }
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(monitor.adapter) }) else {
             continue;
         };
-        let _ = cached_context(monitor.adapter, monitor.output, &adapter);
+        let _ = cached_context(monitor.adapter, &adapter);
+        warmed_adapters.push(monitor.adapter);
     }
 }
 
@@ -519,8 +535,7 @@ fn dxgi_frame(monitor: &Monitor) -> Result<Frame> {
         let adapter = factory.EnumAdapters1(monitor.adapter)?;
         let output = adapter.EnumOutputs(monitor.output)?;
         let rotation = output.GetDesc()?.Rotation;
-        let DxgiContext { device, context } =
-            cached_context(monitor.adapter, monitor.output, &adapter)?;
+        let DxgiContext { device, context } = cached_context(monitor.adapter, &adapter)?;
         let duplication = match output.cast::<IDXGIOutput5>() {
             Ok(output) => output.DuplicateOutput1(
                 &device,
@@ -615,7 +630,7 @@ fn dxgi_frame(monitor: &Monitor) -> Result<Frame> {
             context.Unmap(&staging, 0);
             Ok(Frame {
                 bounds: monitor.bounds,
-                bgra: rotate_bgra(&bgra, desc.Width as usize, desc.Height as usize, rotation),
+                bgra: rotate_bgra(bgra, desc.Width as usize, desc.Height as usize, rotation),
             })
         })();
         let release = duplication.ReleaseFrame();
@@ -700,7 +715,7 @@ mod tests {
     fn rotation_keeps_physical_pixels_in_display_order() {
         let pixels: Vec<u8> = (1..=6).flat_map(|n| [n, 0, 0, 255]).collect();
         let ids = |rotation| {
-            rotate_bgra(&pixels, 3, 2, rotation)
+            rotate_bgra(pixels.clone(), 3, 2, rotation)
                 .as_chunks::<4>()
                 .0
                 .iter()

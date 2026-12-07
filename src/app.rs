@@ -18,6 +18,11 @@ use std::{
 #[path = "ui.rs"]
 mod ui;
 
+#[cfg(test)]
+pub(crate) fn install_fonts(ctx: &egui::Context) {
+    ui::install_fonts(ctx);
+}
+
 fn overlay_id(index: usize) -> ViewportId {
     ViewportId::from_hash_of(("capture", index))
 }
@@ -233,6 +238,8 @@ struct Overlay {
     shapes_hash: u64,
     draft_blur: Option<(u64, egui::TextureHandle)>,
     shown: bool,
+    fitted_cursor: Option<bool>,
+    applied_theme: Option<bool>,
 }
 
 type CaptureResult = (u64, Result<(Vec<CapturedScreen>, u128), String>);
@@ -289,6 +296,9 @@ fn sync_overlay_blurs(
     let has_draft_blur = matches!(draft, Some(Shape::Blur { .. }));
 
     if !has_committed_blur && !has_draft_blur {
+        if !committed_bgra.is_empty() {
+            *committed_bgra = Vec::new();
+        }
         blur_patches.clear();
         *draft_blur = None;
         *shapes_hash = studio::shapes_hash_value(shapes);
@@ -398,6 +408,12 @@ pub struct App {
     main_window_pos: Option<egui::Pos2>,
     restore_window_pos: Option<egui::Pos2>,
     applied_window_theme: Option<bool>,
+    pub(crate) applied_ui_theme: Option<bool>,
+    was_settings_open: bool,
+    idle_power_mode: bool,
+    idle_trim_frames: u8,
+    dxgi_idle_evict_at: Option<std::time::Instant>,
+    cached_window_hit: Option<((i32, i32), Option<Region>)>,
 }
 
 impl App {
@@ -455,7 +471,24 @@ impl App {
             main_window_pos: None,
             restore_window_pos: None,
             applied_window_theme: None,
+            applied_ui_theme: None,
+            was_settings_open: false,
+            idle_power_mode: false,
+            idle_trim_frames: 1,
+            dxgi_idle_evict_at: None,
+            cached_window_hit: None,
         })
+    }
+
+    fn window_at_cached(&mut self, pt: (i32, i32)) -> Option<Region> {
+        if let Some((cached_pt, cached_win)) = self.cached_window_hit
+            && cached_pt == pt
+        {
+            return cached_win;
+        }
+        let win = crate::native::window_at(pt);
+        self.cached_window_hit = Some((pt, win));
+        win
     }
 
     fn cancel(&mut self) {
@@ -463,14 +496,21 @@ impl App {
         self.capture_after = None;
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
+        let had_overlay = !self.overlay.is_empty() || !self.raw_frames.is_empty();
         self.overlay.clear();
+        self.overlay.shrink_to_fit();
         self.raw_frames.clear();
+        self.raw_frames.shrink_to_fit();
+        self.cached_window_hit = None;
         self.selection = None;
         self.drag = DragState::Idle;
         self.overlay_shape_drag = None;
         self.editor = Editor::default();
         self.editing = false;
         self.capture_at = None;
+        if had_overlay {
+            self.idle_trim_frames = self.idle_trim_frames.max(2);
+        }
         if std::mem::take(&mut self.restore_main_after_capture) {
             self.settings = true;
             self.focus_main = true;
@@ -521,27 +561,38 @@ impl App {
         let native = self.native.hwnd_bits();
         self.cancel();
         self.capture_exports.push(thread::spawn(move || {
-            if let Err(error) = crate::native::copy_to_clipboard(&composed, copy_png) {
-                tracing::error!(%error, "clipboard copy failed");
-                crate::native::Native::post(native, crate::native::NOTICE);
-                return;
-            }
-            if !also_save {
-                crate::native::Native::post(native, crate::native::COPIED);
-                return;
-            }
-            match crate::native::encode_png(
-                composed.bounds.width,
-                composed.bounds.height,
-                &composed.bgra,
-            )
-            .and_then(|bytes| crate::native::save_png(&bytes, folder.as_deref()))
-            {
-                Ok(_) => crate::native::Native::post(native, crate::native::SAVED),
-                Err(error) => {
-                    tracing::error!(%error, "save failed");
+            if also_save {
+                let encoded = crate::native::encode_png_for_disk(
+                    composed.bounds.width,
+                    composed.bounds.height,
+                    &composed.bgra,
+                );
+                let clipboard_png = if copy_png {
+                    encoded.as_ref().ok().cloned()
+                } else {
+                    None
+                };
+                if let Err(error) =
+                    crate::native::copy_to_clipboard_with_png(&composed, clipboard_png)
+                {
+                    tracing::error!(%error, "clipboard copy failed");
                     crate::native::Native::post(native, crate::native::NOTICE);
+                    return;
                 }
+                match encoded.and_then(|bytes| crate::native::save_png(&bytes, folder.as_deref())) {
+                    Ok(_) => crate::native::Native::post(native, crate::native::SAVED),
+                    Err(error) => {
+                        tracing::error!(%error, "save failed");
+                        crate::native::Native::post(native, crate::native::NOTICE);
+                    }
+                }
+            } else {
+                if let Err(error) = crate::native::copy_to_clipboard(&composed, copy_png) {
+                    tracing::error!(%error, "clipboard copy failed");
+                    crate::native::Native::post(native, crate::native::NOTICE);
+                    return;
+                }
+                crate::native::Native::post(native, crate::native::COPIED);
             }
         }));
     }
@@ -938,10 +989,13 @@ impl eframe::App for App {
                             shapes_hash: initial_hash,
                             draft_blur: None,
                             shown: false,
+                            fitted_cursor: None,
+                            applied_theme: None,
                         });
                     }
                     self.raw_frames = raw_frames;
                     self.overlay = overlays;
+                    self.cached_window_hit = None;
                     self.selection = None;
                     self.drag = DragState::Idle;
                     self.overlay_shape_drag = None;
@@ -964,10 +1018,25 @@ impl eframe::App for App {
             }
         }
         if self.settings {
+            if self.idle_power_mode {
+                self.idle_power_mode = false;
+                crate::native::set_idle_power_mode(false);
+            }
+            self.was_settings_open = true;
             self.settings_ui(ctx);
         } else {
             self.restore_window_pos = self.main_window_pos;
             self.applied_window_theme = None;
+            self.applied_ui_theme = None;
+        }
+        if self.was_settings_open && !self.settings {
+            self.was_settings_open = false;
+            if !self.restore_main_after_capture {
+                self.album.release_idle_memory();
+                self.studio.release_idle_memory();
+                self.idle_trim_frames = self.idle_trim_frames.max(2);
+                ctx.request_repaint();
+            }
         }
         if std::mem::take(&mut self.install_requested)
             && self.can_install_update()
@@ -994,91 +1063,121 @@ impl eframe::App for App {
         let mut open_studio = false;
         let mut edit_action: Option<EditAction> = None;
 
-        let cursor_phys = crate::native::cursor_pos();
-
-        let mut targets_x = Vec::new();
-        let mut targets_y = Vec::new();
-        for ov in &self.overlay {
-            targets_x.push(ov.bounds.x);
-            targets_x.push(ov.bounds.x + ov.bounds.width as i32);
-            targets_y.push(ov.bounds.y);
-            targets_y.push(ov.bounds.y + ov.bounds.height as i32);
-        }
-        if let Some(win) = cursor_phys.and_then(crate::native::window_at) {
-            targets_x.push(win.x);
-            targets_x.push(win.x + win.width as i32);
-            targets_y.push(win.y);
-            targets_y.push(win.y + win.height as i32);
-        }
-
-        let (snapped_x, snapped_y) = if let Some((cx, cy)) = cursor_phys {
-            (
-                crate::native::snap_value(cx, &targets_x, 6),
-                crate::native::snap_value(cy, &targets_y, 6),
-            )
-        } else {
-            (0, 0)
-        };
-
-        if let Some(started) = self.capture_at.take() {
-            let capture_ms = self.capture_ms;
-            let overlay_ms = capture_ms + started.elapsed().as_millis();
-            if overlay_ms > 150 {
-                tracing::error!(
-                    capture_ms,
-                    overlay_ms,
-                    "overlay first frame missed the 150 ms target"
-                );
+        if !self.overlay.is_empty() {
+            if self.idle_power_mode {
+                self.idle_power_mode = false;
+                crate::native::set_idle_power_mode(false);
             }
-        }
+            let cursor_phys = crate::native::cursor_pos();
+            let need_snap_win = !matches!(self.drag, DragState::Idle);
+            let cached_win = if need_snap_win {
+                cursor_phys.and_then(|pt| self.window_at_cached(pt))
+            } else {
+                None
+            };
 
-        let i18n = Strings::new(self.config.lang);
+            let mut targets_x = Vec::with_capacity(self.overlay.len() * 2 + 2);
+            let mut targets_y = Vec::with_capacity(self.overlay.len() * 2 + 2);
+            for ov in &self.overlay {
+                targets_x.push(ov.bounds.x);
+                targets_x.push(ov.bounds.x + ov.bounds.width as i32);
+                targets_y.push(ov.bounds.y);
+                targets_y.push(ov.bounds.y + ov.bounds.height as i32);
+            }
+            if let Some(win) = cached_win {
+                targets_x.push(win.x);
+                targets_x.push(win.x + win.width as i32);
+                targets_y.push(win.y);
+                targets_y.push(win.y + win.height as i32);
+            }
 
-        for (index, overlay) in self.overlay.iter_mut().enumerate() {
-            let Overlay {
-                bounds,
-                texture,
-                committed_bgra,
-                blur_patches,
-                shapes_hash,
-                draft_blur,
-                shown,
-            } = &mut *overlay;
-            let title = format!("xscreen · Display {} · Capture", index + 1);
-            let scale = crate::native::monitor_scale(*bounds);
-            let mut want_precision_cursor = false;
-            ctx.show_viewport_immediate(
-                overlay_id(index),
-                egui::ViewportBuilder::default()
-                    .with_title(&title)
-                    .with_decorations(false)
-                    .with_transparent(false)
-                    .with_resizable(false)
-                    .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale])
-                    .with_inner_size([
-                        (bounds.width as f32 + OVERLAY_BLEED) / scale,
-                        (bounds.height as f32 + OVERLAY_BLEED) / scale,
-                    ])
-                    .with_taskbar(false)
-                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
-                    .with_visible(false),
-                |viewport_ctx, _| {
-                    let text_layout = edit::TextLayout {
-                        ctx: viewport_ctx,
-                        px_to_ui: 1.0 / scale,
-                    };
-                    let popup_was_open = egui::Popup::is_any_open(viewport_ctx);
-                    let focused = viewport_ctx.input(|i| i.focused);
-                    if !focused {
-                        viewport_ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    }
-                    let palette = capture_palette(self.config.light_theme);
-                    viewport_ctx.set_visuals(capture_visuals(palette));
-                    viewport_ctx.style_mut(|style| {
-                        style.spacing.button_padding = egui::vec2(6.0, 3.0);
-                        style.spacing.interact_size.y = CAPTURE_ROW_H;
-                        style.spacing.item_spacing = egui::vec2(4.0, 4.0);
-                    });
+            let (snapped_x, snapped_y) = if let Some((cx, cy)) = cursor_phys {
+                (
+                    crate::native::snap_value(cx, &targets_x, 6),
+                    crate::native::snap_value(cy, &targets_y, 6),
+                )
+            } else {
+                (0, 0)
+            };
+
+            if let Some(started) = self.capture_at.take() {
+                let capture_ms = self.capture_ms;
+                let overlay_ms = capture_ms + started.elapsed().as_millis();
+                if overlay_ms > 150 {
+                    tracing::error!(
+                        capture_ms,
+                        overlay_ms,
+                        "overlay first frame missed the 150 ms target"
+                    );
+                }
+            }
+
+            let i18n = Strings::new(self.config.lang);
+            let mut cached_window_hit = self.cached_window_hit;
+            let mut lookup_window = |pt: (i32, i32)| -> Option<Region> {
+                if let Some((cached_pt, cached_w)) = cached_window_hit
+                    && cached_pt == pt
+                {
+                    return cached_w;
+                }
+                let w = crate::native::window_at(pt);
+                cached_window_hit = Some((pt, w));
+                w
+            };
+
+            for (index, overlay) in self.overlay.iter_mut().enumerate() {
+                let Overlay {
+                    bounds,
+                    texture,
+                    committed_bgra,
+                    blur_patches,
+                    shapes_hash,
+                    draft_blur,
+                    shown,
+                    fitted_cursor,
+                    applied_theme,
+                } = &mut *overlay;
+                let title = format!("xscreen · Display {} · Capture", index + 1);
+                let scale = crate::native::monitor_scale(*bounds);
+                let mut want_precision_cursor = false;
+                ctx.show_viewport_immediate(
+                    overlay_id(index),
+                    egui::ViewportBuilder::default()
+                        .with_title(&title)
+                        .with_decorations(false)
+                        .with_transparent(false)
+                        .with_resizable(false)
+                        .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale])
+                        .with_inner_size([
+                            (bounds.width as f32 + OVERLAY_BLEED) / scale,
+                            (bounds.height as f32 + OVERLAY_BLEED) / scale,
+                        ])
+                        .with_taskbar(false)
+                        .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                        .with_visible(false),
+                    |viewport_ctx, _| {
+                        let text_layout = edit::TextLayout {
+                            ctx: viewport_ctx,
+                            px_to_ui: 1.0 / scale,
+                        };
+                        let popup_was_open = egui::Popup::is_any_open(viewport_ctx);
+                        let focused = viewport_ctx.input(|i| i.focused);
+                        let active_interaction = !matches!(self.drag, DragState::Idle)
+                            || self.editor.draft.is_some()
+                            || self.overlay_shape_drag.is_some();
+                        if !focused && active_interaction {
+                            viewport_ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        }
+                        let palette = capture_palette(self.config.light_theme);
+                        if *applied_theme != Some(self.config.light_theme) {
+                            viewport_ctx.set_visuals(capture_visuals(palette));
+                            viewport_ctx.style_mut(|style| {
+                                style.spacing.button_padding = egui::vec2(6.0, 3.0);
+                                style.spacing.interact_size.y = CAPTURE_ROW_H;
+                                style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+                            });
+                            *applied_theme = Some(self.config.light_theme);
+                        }
                     if viewport_ctx.input(|i| i.viewport().close_requested()) {
                         close = true;
                     }
@@ -1336,7 +1435,7 @@ impl eframe::App for App {
                                     _ => {}
                                 }
                             } else if alt {
-                                if let Some(win) = crate::native::window_at((cx, cy)) {
+                                if let Some(win) = lookup_window((cx, cy)) {
                                     self.selection = Some(win);
                                     self.drag = DragState::Idle;
                                     self.editing = false;
@@ -1612,7 +1711,7 @@ impl eframe::App for App {
 
                     let active_selection =
                         match (alt && matches!(self.drag, DragState::Idle), cursor_phys) {
-                            (true, Some(pt)) => crate::native::window_at(pt).or(self.selection),
+                            (true, Some(pt)) => lookup_window(pt).or(self.selection),
                             _ => self.selection,
                         };
                     let hovered_handle = if !alt
@@ -2471,21 +2570,27 @@ impl eframe::App for App {
                     }
                 },
             );
-            if let Err(error) =
-                crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
-            {
-                tracing::error!(%error, "overlay placement failed");
-                close = true;
-                self.native.error();
-            }
-            if !*shown {
-                *shown = true;
-                ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
-                if index == 0 {
-                    ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Focus);
+                if !*shown || *fitted_cursor != Some(want_precision_cursor) {
+                    if let Err(error) =
+                        crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
+                    {
+                        tracing::error!(%error, "overlay placement failed");
+                        close = true;
+                        self.native.error();
+                    } else {
+                        *fitted_cursor = Some(want_precision_cursor);
+                    }
                 }
-                ctx.request_repaint();
+                if !*shown {
+                    *shown = true;
+                    ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
+                    if index == 0 {
+                        ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Focus);
+                    }
+                    ctx.request_repaint();
+                }
             }
+            self.cached_window_hit = cached_window_hit;
         }
 
         if open_studio {
@@ -2495,6 +2600,7 @@ impl eframe::App for App {
             self.export_selection(save);
         } else if close {
             self.cancel();
+            ctx.request_repaint();
         } else if let Some(action) = edit_action {
             match action {
                 EditAction::Undo => self.editor.undo(),
@@ -2523,6 +2629,63 @@ impl eframe::App for App {
         }
         if self.focus_main {
             ctx.request_repaint();
+        }
+
+        let is_tray_idle = !self.settings
+            && self.overlay.is_empty()
+            && !self.pending
+            && self.capture_after.is_none()
+            && self.capture_exports.is_empty()
+            && !self.studio.saving
+            && !self.studio.loading
+            && !self.album.loading
+            && !self.album.copying
+            && !matches!(
+                self.updater,
+                crate::update::Updater::Checking(_) | crate::update::Updater::Downloading(_, _)
+            );
+
+        if is_tray_idle {
+            if self.idle_trim_frames > 0 {
+                self.idle_trim_frames -= 1;
+                if self.idle_trim_frames > 0 {
+                    // Run one extra frame so egui_glow processes textures_delta.free before trimming.
+                    ctx.request_repaint();
+                } else {
+                    crate::native::trim_working_set();
+                }
+            }
+            if !self.idle_power_mode {
+                self.idle_power_mode = true;
+                crate::native::set_idle_power_mode(true);
+                if self.idle_trim_frames == 0 {
+                    crate::native::trim_working_set();
+                }
+            }
+            if crate::capture::has_cached_contexts() {
+                let now = std::time::Instant::now();
+                if let Some(at) = self.dxgi_idle_evict_at {
+                    if now >= at {
+                        self.dxgi_idle_evict_at = None;
+                        crate::capture::release_idle_contexts();
+                        crate::native::trim_working_set();
+                    } else {
+                        ctx.request_repaint_after(at.saturating_duration_since(now));
+                    }
+                } else {
+                    let wait = std::time::Duration::from_secs(90);
+                    self.dxgi_idle_evict_at = Some(now + wait);
+                    ctx.request_repaint_after(wait);
+                }
+            } else {
+                self.dxgi_idle_evict_at = None;
+            }
+        } else {
+            self.dxgi_idle_evict_at = None;
+            if self.idle_power_mode {
+                self.idle_power_mode = false;
+                crate::native::set_idle_power_mode(false);
+            }
         }
     }
 }
@@ -4152,6 +4315,12 @@ mod tests {
             main_window_pos: None,
             restore_window_pos: None,
             applied_window_theme: None,
+            applied_ui_theme: None,
+            was_settings_open: false,
+            idle_power_mode: false,
+            idle_trim_frames: 0,
+            dxgi_idle_evict_at: None,
+            cached_window_hit: None,
         }
     }
 

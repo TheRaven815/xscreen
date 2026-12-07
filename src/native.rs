@@ -9,7 +9,11 @@ use windows::{
         Foundation::{self, *},
         Graphics::{Dwm::*, Gdi::*},
         System::SystemInformation::{GetLocalTime, GetSystemTime},
-        System::Threading::CreateMutexW,
+        System::Threading::{
+            CreateMutexW, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             DataExchange::{
@@ -17,7 +21,10 @@ use windows::{
                 OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
             },
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{
+                GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+            },
         },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -258,6 +265,40 @@ pub fn monitor_scale(bounds: Region) -> f32 {
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 
+/// Enable or disable Windows Efficiency Mode (EcoQoS) so the tray-idle process
+/// runs on efficiency cores at minimal power without hurting active capture latency.
+pub fn set_idle_power_mode(idle: bool) {
+    unsafe {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if idle {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Ask Windows to trim unused pages from this process's working set when entering tray idle.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
 pub fn copy_to_clipboard(frame: &crate::capture::Frame, png: bool) -> Result<()> {
     let width = frame.bounds.width as usize;
     let height = frame.bounds.height as usize;
@@ -267,6 +308,21 @@ pub fn copy_to_clipboard(frame: &crate::capture::Frame, png: bool) -> Result<()>
     let png = png
         .then(|| encode_png(width as u32, height as u32, &frame.bgra).ok())
         .flatten();
+    let dib = dibv5_bytes(width, height, &frame.bgra);
+    write_clipboard(dib, png)
+}
+
+/// Copy `frame` to the Windows clipboard using already-encoded PNG bytes when available,
+/// avoiding redundant re-encoding during copy+save or Album copy.
+pub fn copy_to_clipboard_with_png(
+    frame: &crate::capture::Frame,
+    png: Option<Vec<u8>>,
+) -> Result<()> {
+    let width = frame.bounds.width as usize;
+    let height = frame.bounds.height as usize;
+    if width == 0 || height == 0 || frame.bgra.len() < width * height * 4 {
+        return Ok(());
+    }
     let dib = dibv5_bytes(width, height, &frame.bgra);
     write_clipboard(dib, png)
 }
@@ -364,8 +420,16 @@ fn decode_png_bytes_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
     }
     let mut buf = vec![0u8; buf_size];
     let info = reader.next_frame(&mut buf).ok()?;
+    let out_len = pixels as usize * 4;
+    if info.color_type == png::ColorType::Rgba && info.buffer_size() >= out_len {
+        buf.truncate(out_len);
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        return Some((buf, [w, h]));
+    }
     let raw = &buf[..info.buffer_size()];
-    let mut bgra = vec![0u8; pixels as usize * 4];
+    let mut bgra = vec![0u8; out_len];
     match info.color_type {
         png::ColorType::Rgba => {
             for (src, dst) in raw
@@ -598,27 +662,39 @@ fn dibv5_bytes(width: usize, height: usize, bgra: &[u8]) -> Vec<u8> {
 }
 
 pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> std::io::Result<Vec<u8>> {
-    let total = (width as usize) * (height as usize) * 4;
-    let src = &bgra[..bgra.len().min(total)];
-    let mut rgba = vec![0u8; src.len()];
-    for (px, dst) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(rgba.as_chunks_mut::<4>().0)
-    {
-        *dst = [px[2], px[1], px[0], 255];
+    encode_png_with_compression(width, height, bgra, png::Compression::Fast)
+}
+
+/// Encode opaque top-down BGRA as 24-bit RGB PNG with balanced compression for smaller disk files.
+pub fn encode_png_for_disk(width: u32, height: u32, bgra: &[u8]) -> std::io::Result<Vec<u8>> {
+    encode_png_with_compression(width, height, bgra, png::Compression::Balanced)
+}
+
+fn encode_png_with_compression(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    compression: png::Compression,
+) -> std::io::Result<Vec<u8>> {
+    let pixel_count = (width as usize) * (height as usize);
+    let src = &bgra[..bgra.len().min(pixel_count * 4)];
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in src.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
-    let mut out = Vec::with_capacity(src.len() / 3);
+    if rgb.len() < pixel_count * 3 {
+        rgb.resize(pixel_count * 3, 0);
+    }
+    let mut out = Vec::with_capacity(rgb.len() / 4);
     let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
+    encoder.set_compression(compression);
     let mut writer = encoder
         .write_header()
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     writer
-        .write_image_data(&rgba)
+        .write_image_data(&rgb)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     writer
         .finish()

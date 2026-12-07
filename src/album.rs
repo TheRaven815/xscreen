@@ -8,7 +8,8 @@ use std::{
 };
 
 const MAX_CONCURRENT_DECODES: usize = 4;
-const THUMB_CACHE_LIMIT: usize = 200;
+const THUMB_CACHE_LIMIT: usize = 80;
+const THUMB_MAX_EDGE: usize = 320;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -126,6 +127,21 @@ impl Album {
     pub fn close_preview(&mut self) {
         self.preview = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
+    }
+
+    /// Release GPU thumbnail & preview textures while the Studio window is closed.
+    /// Keeps `entries` and `query` so reopening Album renders the grid immediately.
+    pub fn release_idle_memory(&mut self) {
+        self.thumbnails.clear();
+        self.thumbnails.shrink_to_fit();
+        self.thumb_order.clear();
+        self.thumb_order.shrink_to_fit();
+        self.in_flight.clear();
+        self.in_flight.shrink_to_fit();
+        self.preview = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.loading = false;
     }
     pub fn set_notice(&mut self, msg: impl Into<String>) {
         self.notice = Some((msg.into(), std::time::Instant::now()));
@@ -266,8 +282,8 @@ impl Album {
         let ctx = ctx.clone();
         let generation = self.generation;
         std::thread::spawn(move || {
-            let image =
-                decode_rgba(&owned).map(|(rgba, size)| (scaled_image(&rgba, size, 420), size));
+            let image = decode_rgba(&owned)
+                .map(|(rgba, size)| (scaled_image(&rgba, size, THUMB_MAX_EDGE), size));
             let _ = sender.send(Message::Thumb(generation, owned, image));
             ctx.request_repaint();
         });
@@ -281,6 +297,9 @@ impl Album {
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let raw_png = png
+                .then(|| std::fs::read(&path).ok().filter(|b| b.starts_with(b"\x89PNG")))
+                .flatten();
             let result = decode_bgra(&path).and_then(|(bgra, size)| {
                 let frame = crate::capture::Frame {
                     bounds: crate::capture::Region {
@@ -291,8 +310,12 @@ impl Album {
                     },
                     bgra,
                 };
-                crate::native::copy_to_clipboard(&frame, png)
-                    .map_err(|_| "Could not copy image. Try again.".into())
+                let copy_res = if let Some(png_bytes) = raw_png {
+                    crate::native::copy_to_clipboard_with_png(&frame, Some(png_bytes))
+                } else {
+                    crate::native::copy_to_clipboard(&frame, png)
+                };
+                copy_res.map_err(|_| "Could not copy image. Try again.".into())
             });
             let _ = sender.send(Message::Copied(result));
             ctx.request_repaint();
@@ -368,8 +391,12 @@ pub fn decode_rgba(path: &Path) -> Result<(Vec<u8>, [usize; 2]), String> {
         }
         let mut buffer = vec![0; size];
         let info = reader.next_frame(&mut buffer)?;
-        let bytes = &buffer[..info.buffer_size()];
         let out_len = pixels as usize * 4;
+        if info.color_type == png::ColorType::Rgba && info.buffer_size() >= out_len {
+            buffer.truncate(out_len);
+            return Ok((buffer, [info.width as usize, info.height as usize]));
+        }
+        let bytes = &buffer[..info.buffer_size()];
         let mut rgba = vec![0u8; out_len];
         match info.color_type {
             png::ColorType::Rgba => rgba.copy_from_slice(&bytes[..out_len]),

@@ -180,34 +180,62 @@ fn restart(stage: &Path, target: &Path) -> io::Result<()> {
 
 pub fn cleanup_after_start() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(CLEANUP)) {
-        return;
-    }
-    let Some(name) = args.next().filter(|name| stage_name(name)) else {
-        return;
+    let active_stage = if args.next().as_deref() == Some(OsStr::new(CLEANUP)) {
+        args.next().filter(|name| stage_name(name))
+    } else {
+        None
     };
     let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
         return;
     };
     let Some(folder) = exe.parent() else { return };
-    let stage = folder.join(name);
-    if is_stage_dir(&stage) {
-        let _ = std::thread::Builder::new()
-            .name("xscreen-update-cleanup".into())
-            .spawn(move || {
-                for _ in 0..50 {
-                    let result = fs::remove_file(stage.join(HELPER));
-                    if result.is_ok() || result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                    {
-                        // Never recursively delete a directory passed via the command line.
-                        let _ = fs::remove_file(stage.join(BACKUP));
-                        let _ = fs::remove_file(stage.join(PAYLOAD));
-                        let _ = fs::remove_dir(stage);
-                        return;
+    if let Some(name) = active_stage.as_ref() {
+        let stage = folder.join(name);
+        if is_stage_dir(&stage) {
+            let _ = std::thread::Builder::new()
+                .name("xscreen-update-cleanup".into())
+                .spawn(move || {
+                    for _ in 0..50 {
+                        let result = fs::remove_file(stage.join(HELPER));
+                        if result.is_ok()
+                            || result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        {
+                            // Never recursively delete a directory passed via the command line.
+                            let _ = fs::remove_file(stage.join(BACKUP));
+                            let _ = fs::remove_file(stage.join(PAYLOAD));
+                            let _ = fs::remove_dir(stage);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            });
+                });
+        }
+    }
+    // Sweep orphaned staging directories left behind by interrupted/crashed updates (>1 hour old).
+    if let Ok(entries) = fs::read_dir(folder) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if active_stage.as_deref() == Some(name.as_os_str()) || !stage_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if !is_stage_dir(&path) {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime <= cutoff);
+            if is_stale {
+                let _ = fs::remove_file(path.join(HELPER));
+                let _ = fs::remove_file(path.join(BACKUP));
+                let _ = fs::remove_file(path.join(PAYLOAD));
+                let _ = fs::remove_dir(path);
+            }
+        }
     }
 }
 
