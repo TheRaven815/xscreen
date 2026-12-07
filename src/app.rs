@@ -658,13 +658,14 @@ impl App {
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let mut close = false;
+        let want_focus = self.focus_main;
         let s = crate::i18n::Strings::new(self.config.lang);
         let page_title = match self.page {
             Page::Album => s.tab_album(),
             Page::Editor => s.tab_editor(),
             Page::Settings => s.tab_settings(),
         };
-        let title = format!("xscreen — {page_title}");
+        let title = format!("{}{page_title}", crate::native::MAIN_WINDOW_PREFIX);
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([1020.0, 660.0])
@@ -683,8 +684,10 @@ impl App {
             {
                 self.main_window_pos = Some(rect.min);
             }
-            if std::mem::take(&mut self.focus_main) {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            if want_focus {
+                if minimized == Some(true) {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 self.album.refresh(self.config.save_folder(), ctx, true);
             }
@@ -701,6 +704,12 @@ impl App {
             }
             ui::show(self, ctx);
         });
+        if want_focus {
+            self.focus_main = false;
+            if !close {
+                crate::native::focus_main_window();
+            }
+        }
         if close {
             self.settings = false;
             self.editor_discard = None;
@@ -720,6 +729,22 @@ impl eframe::App for App {
         self.capture_exports.retain(|thread| !thread.is_finished());
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Activate => {
+                    self.restore_main_after_capture = false;
+                    if self.capture_after.is_some() || self.pending || !self.overlay.is_empty() {
+                        self.cancel();
+                    }
+                    if !self.settings {
+                        self.settings = true;
+                        if self.page == Page::Settings {
+                            self.config.run_at_startup = crate::startup::is_set();
+                        }
+                        self.draft = self.hotkey.unwrap_or(self.config.hotkey);
+                        self.folder_draft = self.config.save_dir.clone();
+                    }
+                    self.focus_main = true;
+                    ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Focus);
+                }
                 Event::Toggle => self.toggle(ctx),
                 Event::Cancel => self.cancel(),
                 Event::Settings => {

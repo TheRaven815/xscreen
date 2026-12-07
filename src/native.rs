@@ -9,6 +9,7 @@ use windows::{
         Foundation::{self, *},
         Graphics::{Dwm::*, Gdi::*},
         System::SystemInformation::{GetLocalTime, GetSystemTime},
+        System::Threading::CreateMutexW,
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             DataExchange::{
@@ -825,9 +826,180 @@ pub fn snap_value(val: i32, targets: &[i32], threshold: i32) -> i32 {
 const TRAY: u32 = WM_APP + 1;
 const SET_HOTKEY: u32 = WM_APP + 2;
 const SET_THEME: u32 = WM_APP + 6;
+const ACTIVATE: u32 = WM_APP + 7;
 pub const NOTICE: u32 = WM_APP + 3;
 pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
+const TRAY_CLASS: &str = "xscreen.tray";
+pub const MAIN_WINDOW_PREFIX: &str = "xscreen — ";
+
+pub struct SingleInstance {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+pub enum InstanceLock {
+    Acquired(SingleInstance),
+    AlreadyRunning,
+}
+
+impl SingleInstance {
+    /// Ensure only one xscreen process runs per user session.
+    /// If another instance is already running, grants it foreground permission,
+    /// signals it to bring its window to the screen, and returns `AlreadyRunning`.
+    pub fn acquire_or_activate() -> InstanceLock {
+        const MAX_ATTEMPTS: usize = 60;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+        for attempt in 0..MAX_ATTEMPTS {
+            match Self::try_acquire_named(SINGLE_INSTANCE_MUTEX) {
+                Ok(Some(guard)) => return InstanceLock::Acquired(guard),
+                Ok(None) => {
+                    if activate_existing_instance() {
+                        return InstanceLock::AlreadyRunning;
+                    }
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        thread::sleep(RETRY_DELAY);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "single-instance mutex failed; continuing");
+                    return InstanceLock::Acquired(Self {
+                        handle: HANDLE::default(),
+                    });
+                }
+            }
+        }
+        InstanceLock::AlreadyRunning
+    }
+
+    pub(crate) fn try_acquire_named(name: &str) -> Result<Option<Self>> {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            match CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        Ok(None)
+                    } else {
+                        Ok(Some(Self { handle }))
+                    }
+                }
+                Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+fn activate_existing_instance() -> bool {
+    let class: Vec<u16> = TRAY_CLASS.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let Ok(hwnd) = FindWindowW(windows::core::PCWSTR(class.as_ptr()), None) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        } else {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let mut result = 0usize;
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            ACTIVATE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            2000,
+            Some(&mut result),
+        );
+        if sent.0 != 0 {
+            true
+        } else {
+            PostMessageW(Some(hwnd), ACTIVATE, WPARAM(0), LPARAM(0)).is_ok()
+        }
+    }
+}
+
+pub fn focus_main_window() -> bool {
+    struct FindCtx {
+        pid: u32,
+        hwnd: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut FindCtx);
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner != ctx.pid {
+                return TRUE;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title.starts_with(MAIN_WINDOW_PREFIX) {
+                    ctx.hwnd = Some(hwnd);
+                    return FALSE;
+                }
+            }
+            TRUE
+        }
+    }
+    let mut ctx = FindCtx {
+        pid: std::process::id(),
+        hwnd: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+        let Some(hwnd) = ctx.hwnd else {
+            return false;
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+}
 const CAPTURE: u32 = 10;
 const SETTINGS: u32 = 11;
 const EXIT: u32 = 12;
@@ -873,6 +1045,7 @@ impl Hotkey {
 }
 
 pub enum Event {
+    Activate,
     Toggle,
     Cancel,
     Settings,
@@ -1003,6 +1176,7 @@ impl Native {
                     Some(instance.into()),
                     Some((&mut *state as *mut State).cast()),
                 )?;
+                let _ = ChangeWindowMessageFilterEx(hwnd, ACTIVATE, MSGFLT_ALLOW, None);
                 add_tray_icon(hwnd, icon);
                 let hotkey = config.hotkey;
                 if !config.greeted {
@@ -1157,6 +1331,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             SET_THEME => set_app_theme(wparam.0 != 0),
+            ACTIVATE => state.send(Event::Activate),
             NOTICE => {
                 let lang = crate::config::Config::load().lang;
                 let msg = if lang == Lang::Tr {
@@ -1435,5 +1610,20 @@ mod tests {
             assert_eq!(px(c + 8, c), px(c - 8, c));
             assert_eq!(px(c, c + 8), px(c, c - 8));
         }
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let name = format!("Local\\xscreen.test.single_instance.{}", std::process::id());
+        let first = SingleInstance::try_acquire_named(&name).unwrap();
+        assert!(first.is_some(), "first acquire must succeed");
+
+        let second = SingleInstance::try_acquire_named(&name).unwrap();
+        assert!(second.is_none(), "second acquire must detect existing lock");
+
+        drop(first);
+
+        let third = SingleInstance::try_acquire_named(&name).unwrap();
+        assert!(third.is_some(), "acquire after drop must succeed");
     }
 }

@@ -19,6 +19,10 @@ fn main() {
     if let Some(success) = update::helper_mode() {
         std::process::exit(i32::from(!success));
     }
+    let single_instance = match native::SingleInstance::acquire_or_activate() {
+        native::InstanceLock::Acquired(guard) => guard,
+        native::InstanceLock::AlreadyRunning => return,
+    };
     // Pencere veya GDI çağrısından önce; winit'in varsayılanına bağlı kalma.
     unsafe {
         use windows::Win32::UI::HiDpi::*;
@@ -80,6 +84,7 @@ fn main() {
         tracing::error!(%error, "app failed to start");
         eprintln!("xscreen: {error}");
     }
+    drop(single_instance);
     if let Ok((staged, lang)) = pending_install.try_recv() {
         update::install_after_exit(staged, lang);
     }
