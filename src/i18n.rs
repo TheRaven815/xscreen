@@ -98,9 +98,21 @@ impl Strings {
     }
     pub fn empty_album_sub(&self) -> &'static str {
         self.pick(
-            "Saved screenshots appear here automatically. Click any capture to annotate or crop it in the Editor.",
-            "Kaydedilen ekran görüntüleri burada listelenir. Herhangi bir görsele tıklayarak Editör'de düzenleyebilirsiniz.",
+            "Saved screenshots appear here automatically. Click any capture to preview it, or use Edit to annotate.",
+            "Kaydedilen ekran görüntüleri burada listelenir. Herhangi bir görsele tıklayarak büyük önizleyebilir veya Düzenle ile açabilirsiniz.",
         )
+    }
+    pub fn preview_image(&self) -> &'static str {
+        self.pick("Preview", "Önizle")
+    }
+    pub fn prev_image(&self) -> &'static str {
+        self.pick("Previous (←)", "Önceki (←)")
+    }
+    pub fn next_image(&self) -> &'static str {
+        self.pick("Next (→)", "Sonraki (→)")
+    }
+    pub fn close_preview(&self) -> &'static str {
+        self.pick("Close (Esc)", "Kapat (Esc)")
     }
     pub fn no_matches(&self) -> &'static str {
         self.pick("No matching files", "Eşleşen dosya bulunamadı")
@@ -169,6 +181,21 @@ impl Strings {
     }
     pub fn save(&self) -> &'static str {
         self.pick("Save", "Kaydet")
+    }
+    pub fn saved_short(&self) -> &'static str {
+        self.pick("Saved", "Kaydedildi")
+    }
+    pub fn saving_short(&self) -> &'static str {
+        self.pick("Saving…", "Kaydediliyor…")
+    }
+    pub fn discard(&self) -> &'static str {
+        self.pick("Discard", "Vazgeç")
+    }
+    pub fn discard_tip(&self) -> &'static str {
+        self.pick(
+            "Discard changes and return to Album (Esc)",
+            "Değişiklikleri at ve Albüm'e dön (Esc)",
+        )
     }
     pub fn save_tip(&self) -> &'static str {
         self.pick("Save (Ctrl+S)", "Kaydet (Ctrl+S)")
@@ -304,10 +331,31 @@ impl Strings {
     pub fn prop_delete_item(&self) -> &'static str {
         self.pick("Delete (Del)", "Sil (Del)")
     }
+    pub fn prop_edit_text(&self) -> &'static str {
+        self.pick("Edit text", "Metni düzenle")
+    }
+    pub fn prop_edit_text_tip(&self) -> &'static str {
+        self.pick(
+            "Edit selected text (Enter or double-click)",
+            "Seçili metni düzenle (Enter veya çift tıkla)",
+        )
+    }
+    pub fn prop_number_start(&self) -> &'static str {
+        self.pick("Start at", "Başlangıç")
+    }
+    pub fn prop_number_value(&self) -> &'static str {
+        self.pick("Number", "Sayı")
+    }
+    pub fn prop_number_reset_tip(&self) -> &'static str {
+        self.pick("Reset counter to 1", "Sayacı 1'e sıfırla")
+    }
+    pub fn prop_rotate_reset_tip(&self) -> &'static str {
+        self.pick("Reset rotation to 0°", "Açıyı 0° yap")
+    }
     pub fn prop_select_hint(&self) -> &'static str {
         self.pick(
-            "Click any drawn item to move, resize handles, recolor, or press Delete",
-            "Düzenlemek, taşımak, boyutlandırmak veya silmek için çizilmiş bir elemana tıklayın",
+            "Click any item to move, resize, rotate, or double-click text to edit",
+            "Taşımak, boyutlandırmak, döndürmek için elemana tıklayın; metni düzenlemek için çift tıklayın",
         )
     }
     pub fn crop_apply(&self) -> &'static str {

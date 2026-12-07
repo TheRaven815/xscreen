@@ -1069,6 +1069,7 @@ struct State {
     hotkey_id: i32,
     icon: HICON,
     taskbar_created: u32,
+    last_tray_click: Option<std::time::Instant>,
 }
 
 impl State {
@@ -1159,6 +1160,7 @@ impl Native {
                     hotkey_id: 0,
                     icon,
                     taskbar_created,
+                    last_tray_click: None,
                 });
                 let config = crate::config::Config::load();
                 set_app_theme(config.light_theme);
@@ -1351,7 +1353,16 @@ unsafe extern "system" fn window_proc(
                 state.send(Event::CaptureSaved);
             }
             TRAY => match lparam.0 as u32 {
-                WM_LBUTTONDBLCLK => state.send(Event::Toggle),
+                WM_LBUTTONUP => {
+                    let now = std::time::Instant::now();
+                    let debounced = state
+                        .last_tray_click
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(400));
+                    if !debounced {
+                        state.last_tray_click = Some(now);
+                        state.send(Event::Toggle);
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, state),
                 _ => {}
             },

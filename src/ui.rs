@@ -844,8 +844,8 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     if let Some(notice) = studio_out.notice {
         app.album.set_notice(notice);
     }
-    if app.album.active_notice().is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_secs(4));
+    if app.album.active_notice().is_some() || app.studio.recently_saved().is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_secs(3));
     }
 
     // Global window Escape behavior (when not caught by Editor canvas/crop/text)
@@ -853,7 +853,9 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         && app.page != Page::Editor
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if ctx.data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()).is_some()) {
+        if app.page == Page::Album && app.album.preview.is_some() {
+            app.album.close_preview();
+        } else if ctx.data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()).is_some()) {
             ctx.data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         } else {
             app.settings = false;
@@ -1010,6 +1012,9 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                     );
                     if resp.clicked() && app.page != page {
                         app.studio.editor.commit_text();
+                        if page != Page::Album {
+                            app.album.close_preview();
+                        }
                         app.page = page;
                         if page == Page::Album {
                             app.album.refresh(app.config.save_folder(), ui.ctx(), false);
@@ -1152,6 +1157,13 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                                         RichText::new(format!("· {}", s.unsaved_badge()))
                                             .size(CAPTION_SIZE)
                                             .color(p.accent_bright),
+                                    );
+                                } else if app.studio.recently_saved().is_some() {
+                                    ui.label(
+                                        RichText::new(format!("· {} ✓", s.saved_short()))
+                                            .size(CAPTION_SIZE)
+                                            .strong()
+                                            .color(p.success),
                                     );
                                 }
                             },
@@ -1495,6 +1507,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let height = well_h + meta_h;
     let rows = filtered_indices.len().div_ceil(columns);
 
+    let mut preview_path: Option<PathBuf> = None;
     let mut open_in_editor: Option<PathBuf> = None;
     let mut copy_path: Option<PathBuf> = None;
     let mut open_ext_path: Option<PathBuf> = None;
@@ -1608,11 +1621,11 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 p.text,
                             );
 
-                        // Hover quick action overlay bar (Copy, Open, Delete)
+                        // Hover quick action overlay bar (Edit, Copy, Open, Delete)
                         let mut quick_clicked = false;
                         if pointer_in_tile || is_armed {
                             let btn_sz = 22.0;
-                            let strip_w = btn_sz * 3.0 + 6.0;
+                            let strip_w = btn_sz * 4.0 + 7.0;
                             let strip_rect = Rect::from_min_size(
                                 egui::pos2(
                                     well_rect.right() - strip_w - 4.0,
@@ -1632,6 +1645,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 egui::StrokeKind::Inside,
                             );
                             for (slot, (ic, tip, danger)) in [
+                                (UiIcon::Editor, s.edit_image(), false),
                                 (UiIcon::Copy, s.copy_image(), false),
                                 (UiIcon::Open, s.open_external(), false),
                                 (
@@ -1687,9 +1701,10 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 {
                                     quick_clicked = true;
                                     match slot {
-                                        0 => copy_path = Some(entry.path.clone()),
-                                        1 => open_ext_path = Some(entry.path.clone()),
-                                        2 => {
+                                        0 => open_in_editor = Some(entry.path.clone()),
+                                        1 => copy_path = Some(entry.path.clone()),
+                                        2 => open_ext_path = Some(entry.path.clone()),
+                                        3 => {
                                             if is_armed {
                                                 delete_path = Some(entry.path.clone());
                                             } else {
@@ -1727,6 +1742,10 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
                         // Context menu
                         response.context_menu(|ui| {
+                            if ui.button(s.preview_image()).clicked() {
+                                preview_path = Some(entry.path.clone());
+                                ui.close();
+                            }
                             if ui.button(s.edit_image()).clicked() {
                                 open_in_editor = Some(entry.path.clone());
                                 ui.close();
@@ -1758,16 +1777,39 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             entry.name,
                             dims_label,
                             format_modified(entry.modified, s),
-                            s.edit_image()
+                            s.preview_image()
                         );
-                        if !quick_clicked && response.on_hover_text(hover_tip).clicked() {
-                            open_in_editor = Some(entry.path.clone());
+                        if !quick_clicked
+                            && response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(hover_tip)
+                                .clicked()
+                        {
+                            preview_path = Some(entry.path.clone());
                         }
                     }
                 });
             }
         });
 
+    if let Some(path) = preview_path {
+        ui.ctx()
+            .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
+        app.album.open_preview(path, ui.ctx());
+    }
+    if app.album.preview.is_some() {
+        render_album_preview(
+            app,
+            ui.ctx(),
+            &filtered_indices,
+            p,
+            s,
+            &mut open_in_editor,
+            &mut copy_path,
+            &mut open_ext_path,
+            &mut delete_path,
+        );
+    }
     if let Some(path) = copy_path {
         app.album.copy(path, app.config.copy_png, ui.ctx());
     }
@@ -1777,9 +1819,37 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     if let Some(path) = delete_path {
         ui.ctx()
             .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
+        let was_previewed = app
+            .album
+            .preview
+            .as_ref()
+            .is_some_and(|pv| pv.path == path);
+        let next_preview = if was_previewed {
+            filtered_indices
+                .iter()
+                .position(|&i| app.album.entries[i].path == path)
+                .and_then(|pos| {
+                    if pos + 1 < filtered_indices.len() {
+                        Some(app.album.entries[filtered_indices[pos + 1]].path.clone())
+                    } else if pos > 0 {
+                        Some(app.album.entries[filtered_indices[pos - 1]].path.clone())
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 app.album.invalidate_path(&path);
+                if was_previewed {
+                    if let Some(np) = next_preview {
+                        app.album.open_preview(np, ui.ctx());
+                    } else {
+                        app.album.close_preview();
+                    }
+                }
                 app.album.set_notice(s.deleted_notice());
                 app.album.refresh(app.config.save_folder(), ui.ctx(), true);
             }
@@ -1787,9 +1857,458 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         }
     }
     if let Some(path) = open_in_editor {
+        app.album.close_preview();
         ui.ctx()
             .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         request_editor_action(app, EditorDiscardAction::OpenFile(path), ui.ctx());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_album_preview(
+    app: &mut App,
+    ctx: &egui::Context,
+    filtered_indices: &[usize],
+    p: Palette,
+    s: &Strings,
+    open_in_editor: &mut Option<PathBuf>,
+    copy_path: &mut Option<PathBuf>,
+    open_ext_path: &mut Option<PathBuf>,
+    delete_path: &mut Option<PathBuf>,
+) {
+    let Some(cur_path) = app.album.preview.as_ref().map(|pv| pv.path.clone()) else {
+        return;
+    };
+    let cur_pos = filtered_indices
+        .iter()
+        .position(|&i| app.album.entries[i].path == cur_path);
+    let total = filtered_indices.len();
+    let prev_target = cur_pos
+        .and_then(|pos| pos.checked_sub(1))
+        .map(|pos| app.album.entries[filtered_indices[pos]].path.clone());
+    let next_target = cur_pos
+        .filter(|&pos| pos + 1 < total)
+        .map(|pos| app.album.entries[filtered_indices[pos + 1]].path.clone());
+
+    let entry_meta = cur_pos.map(|pos| app.album.entries[filtered_indices[pos]].clone());
+
+    // Keyboard navigation & copy inside Lightbox
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+        && let Some(path) = prev_target.clone()
+    {
+        app.album.open_preview(path, ctx);
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+        && let Some(path) = next_target.clone()
+    {
+        app.album.open_preview(path, ctx);
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
+        *copy_path = Some(cur_path.clone());
+    }
+
+    let screen = ctx.content_rect();
+    let mut close_now = false;
+    let mut nav_to: Option<PathBuf> = None;
+
+    egui::Area::new(egui::Id::new("xscreen_album_lightbox"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+
+            // Dimmed backdrop covering entire window
+            let backdrop_col = if p.light {
+                Color32::from_rgba_unmultiplied(18, 20, 26, 224)
+            } else {
+                Color32::from_rgba_unmultiplied(10, 11, 15, 236)
+            };
+            ui.painter().rect_filled(screen, 0.0, backdrop_col);
+
+            let header_h = 44.0;
+            let header_rect = Rect::from_min_size(screen.min, egui::vec2(screen.width(), header_h));
+            ui.painter().rect_filled(header_rect, 0.0, p.bar);
+            ui.painter().line_segment(
+                [header_rect.left_bottom(), header_rect.right_bottom()],
+                Stroke::new(1.0_f32, p.line),
+            );
+
+            // Header bar controls
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(header_rect.shrink2(egui::vec2(12.0, 0.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let name = entry_meta
+                        .as_ref()
+                        .map(|e| e.name.as_str())
+                        .or_else(|| cur_path.file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("");
+                    ui.label(RichText::new(name).size(BODY_SIZE).strong().color(p.text));
+                    if let Some(sz) = app.album.preview.as_ref().and_then(|pv| pv.size) {
+                        ui.label(
+                            RichText::new(format!("{} × {} px", sz[0], sz[1]))
+                                .monospace()
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                    }
+                    if let Some(meta) = &entry_meta {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                file_size(meta.bytes),
+                                format_modified(meta.modified, s)
+                            ))
+                            .size(CAPTION_SIZE)
+                            .color(p.muted),
+                        );
+                    }
+                    if let Some(pos) = cur_pos {
+                        ui.label(
+                            RichText::new(format!("{} / {}", pos + 1, total))
+                                .monospace()
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Clear),
+                            None,
+                            s.close_preview(),
+                            true,
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .on_hover_text(s.close_preview())
+                        .clicked()
+                        {
+                            close_now = true;
+                        }
+                        bar_divider(ui, 24.0, p);
+                        let armed = ctx
+                            .data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()))
+                            .as_deref()
+                            == Some(cur_path.as_path());
+                        if compact_btn(
+                            ui,
+                            Some(if armed { UiIcon::Check } else { UiIcon::Delete }),
+                            armed.then_some(s.confirm_delete()),
+                            if armed {
+                                s.confirm_delete()
+                            } else {
+                                s.delete()
+                            },
+                            true,
+                            BtnKind::Danger,
+                            p,
+                        )
+                        .on_hover_text(if armed {
+                            s.confirm_delete()
+                        } else {
+                            s.delete()
+                        })
+                        .clicked()
+                        {
+                            if armed {
+                                *delete_path = Some(cur_path.clone());
+                            } else {
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(delete_confirm_id(), cur_path.clone())
+                                });
+                            }
+                        }
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Open),
+                            None,
+                            s.open_external(),
+                            true,
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .on_hover_text(s.open_external())
+                        .clicked()
+                        {
+                            *open_ext_path = Some(cur_path.clone());
+                        }
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Copy),
+                            Some(s.copy_image()),
+                            s.copy_image(),
+                            true,
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .on_hover_text(s.copy_tip())
+                        .clicked()
+                        {
+                            *copy_path = Some(cur_path.clone());
+                        }
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Editor),
+                            Some(s.edit_image()),
+                            s.edit_image(),
+                            true,
+                            BtnKind::SolidAccent,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            *open_in_editor = Some(cur_path.clone());
+                        }
+                    });
+                },
+            );
+
+            // Center image stage
+            let stage_rect = Rect::from_min_max(
+                egui::pos2(screen.min.x, header_rect.max.y),
+                screen.max,
+            );
+            let stage_resp = ui.interact(
+                stage_rect,
+                egui::Id::new("xscreen_album_lightbox_stage"),
+                egui::Sense::click_and_drag(),
+            );
+
+            let tex_info: Option<(egui::TextureId, Vec2)> = app
+                .album
+                .preview
+                .as_ref()
+                .and_then(|pv| {
+                    if let Some(tex) = &pv.texture {
+                        Some((tex.id(), tex.size_vec2()))
+                    } else if let Some(Some(Ok(thumb))) = Some(app.album.thumbnails.get(&pv.path)) {
+                        let sz = pv
+                            .size
+                            .map(|[w, h]| egui::vec2(w as f32, h as f32))
+                            .unwrap_or_else(|| thumb.texture.size_vec2());
+                        Some((thumb.texture.id(), sz))
+                    } else {
+                        None
+                    }
+                });
+
+            let mut img_rect_drawn: Option<Rect> = None;
+            if let Some(pv) = &mut app.album.preview {
+                if let Some((tex_id, natural)) = tex_info {
+                    let nw = natural.x.max(1.0);
+                    let nh = natural.y.max(1.0);
+                    let pad = 44.0;
+                    let fit_zoom = (((stage_rect.width() - pad * 2.0).max(40.0) / nw)
+                        .min((stage_rect.height() - pad * 2.0).max(40.0) / nh))
+                    .clamp(0.05, 1.0);
+
+                    if pv.fit_mode {
+                        pv.zoom = fit_zoom;
+                        pv.pan = Vec2::ZERO;
+                    }
+
+                    // Scroll wheel zoom inside lightbox
+                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                    if stage_resp.hovered() && scroll_y != 0.0 {
+                        let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                        let old_z = pv.zoom;
+                        let new_z = (old_z * factor).clamp(0.10, 8.0);
+                        if (new_z - old_z).abs() > 1e-4 {
+                            if let Some(cursor) = ctx.input(|i| i.pointer.interact_pos()) {
+                                let rel = cursor - (stage_rect.center() + pv.pan);
+                                pv.pan += rel * (1.0 - new_z / old_z);
+                            }
+                            pv.zoom = new_z;
+                            pv.fit_mode = false;
+                        }
+                    }
+
+                    // Drag to pan when zoomed
+                    if stage_resp.dragged() && !pv.fit_mode {
+                        pv.pan += stage_resp.drag_delta();
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+
+                    let img_rect = Rect::from_center_size(
+                        stage_rect.center() + pv.pan,
+                        egui::vec2(nw * pv.zoom, nh * pv.zoom),
+                    );
+                    img_rect_drawn = Some(img_rect);
+
+                    // Double-click image toggles Fit / 100%
+                    if stage_resp.double_clicked()
+                        && ctx
+                            .input(|i| i.pointer.interact_pos())
+                            .is_some_and(|pt| img_rect.contains(pt))
+                    {
+                        if pv.fit_mode {
+                            pv.fit_mode = false;
+                            pv.zoom = 1.0;
+                            pv.pan = Vec2::ZERO;
+                        } else {
+                            pv.fit_mode = true;
+                            pv.pan = Vec2::ZERO;
+                        }
+                    }
+
+                    let painter = ui.painter().with_clip_rect(stage_rect);
+                    let visible_img = img_rect.intersect(stage_rect);
+                    if visible_img.is_positive() {
+                        studio::paint_checkerboard(&painter, visible_img, p.light);
+                    }
+                    painter.image(
+                        tex_id,
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painter.rect_stroke(
+                        img_rect,
+                        0.0,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
+                        egui::StrokeKind::Outside,
+                    );
+
+                    // Bottom-center floating zoom pill
+                    let zoom_lbl = if pv.fit_mode {
+                        format!("{:.0}% · {}", pv.zoom * 100.0, s.fit_view())
+                    } else {
+                        format!("{:.0}%", pv.zoom * 100.0)
+                    };
+                    let pill_w = 104.0;
+                    let pill_rect = Rect::from_center_size(
+                        egui::pos2(stage_rect.center().x, stage_rect.bottom() - 22.0),
+                        egui::vec2(pill_w, 24.0),
+                    );
+                    let pill_resp = ui.interact(
+                        pill_rect,
+                        egui::Id::new("xscreen_album_lightbox_zoom_pill"),
+                        egui::Sense::click(),
+                    );
+                    painter.rect_filled(
+                        pill_rect,
+                        12.0,
+                        Color32::from_rgba_unmultiplied(24, 26, 32, 220),
+                    );
+                    painter.rect_stroke(
+                        pill_rect,
+                        12.0,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        zoom_lbl,
+                        egui::FontId::monospace(11.0),
+                        Color32::WHITE,
+                    );
+                    if pill_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        pv.fit_mode = !pv.fit_mode;
+                        pv.zoom = if pv.fit_mode { fit_zoom } else { 1.0 };
+                        pv.pan = Vec2::ZERO;
+                    }
+                } else if pv.loading {
+                    ui.painter().text(
+                        stage_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        s.loading_thumb(),
+                        egui::FontId::proportional(BODY_SIZE),
+                        Color32::WHITE,
+                    );
+                } else if let Some(err) = &pv.error {
+                    ui.painter().text(
+                        stage_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        err,
+                        egui::FontId::proportional(BODY_SIZE),
+                        p.err,
+                    );
+                }
+            }
+
+            // Left / Right navigation buttons
+            let mut nav_clicked = false;
+            for (is_prev, target, tip) in [
+                (true, prev_target, s.prev_image()),
+                (false, next_target, s.next_image()),
+            ] {
+                if let Some(path) = target {
+                    let cx = if is_prev {
+                        stage_rect.left() + 26.0
+                    } else {
+                        stage_rect.right() - 26.0
+                    };
+                    let btn_rect = Rect::from_center_size(
+                        egui::pos2(cx, stage_rect.center().y),
+                        egui::vec2(34.0, 48.0),
+                    );
+                    let resp = ui.interact(
+                        btn_rect,
+                        egui::Id::new(("xscreen_album_nav", is_prev)),
+                        egui::Sense::click(),
+                    );
+                    let bg = if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(46, 50, 60, 235)
+                    } else {
+                        Color32::from_rgba_unmultiplied(24, 26, 32, 195)
+                    };
+                    ui.painter().rect_filled(btn_rect, 6.0, bg);
+                    ui.painter().rect_stroke(
+                        btn_rect,
+                        6.0,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let c = btn_rect.center();
+                    let dir = if is_prev { 1.0 } else { -1.0 };
+                    let st = Stroke::new(2.0_f32, Color32::WHITE);
+                    ui.painter().line_segment(
+                        [c + egui::vec2(dir * 4.0, -7.0), c + egui::vec2(-dir * 3.0, 0.0)],
+                        st,
+                    );
+                    ui.painter().line_segment(
+                        [c + egui::vec2(-dir * 3.0, 0.0), c + egui::vec2(dir * 4.0, 7.0)],
+                        st,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        nav_to = Some(path);
+                        nav_clicked = true;
+                    }
+                }
+            }
+
+            // Clicking outside the image on the dimmed backdrop closes the preview
+            if !nav_clicked
+                && stage_resp.clicked()
+                && let Some(pos) = stage_resp.interact_pointer_pos()
+                && img_rect_drawn.is_none_or(|r| !r.contains(pos))
+            {
+                close_now = true;
+            }
+        });
+
+    if let Some(path) = nav_to {
+        app.album.open_preview(path, ctx);
+    } else if close_now {
+        app.album.close_preview();
     }
 }
 
@@ -1848,11 +2367,20 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             {
                 app.studio.sync_blurs(&ctx, true);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                && app.studio.crop_mode
-                && app.studio.crop_rect.is_some()
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                if app.studio.crop_mode && app.studio.crop_rect.is_some() {
+                    app.studio.apply_crop(&ctx);
+                } else if let Some(sel_idx) = app.studio.editor.selected
+                    && matches!(app.studio.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                {
+                    app.studio.editor.begin_edit_existing_text(sel_idx);
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+                && let Some(sel_idx) = app.studio.editor.selected
+                && matches!(app.studio.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
             {
-                app.studio.apply_crop(&ctx);
+                app.studio.editor.begin_edit_existing_text(sel_idx);
             }
             if fresh_escape(&ctx) {
                 if app.studio.crop_mode {
@@ -2028,8 +2556,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         request_editor_action(app, EditorDiscardAction::Paste, &ctx);
                     }
 
-                    // Right-aligned Copy / Save / Save Copy (collapses to icon-only below 780px so 680px fits cleanly)
-                    let compact_row1 = ui.max_rect().width() < 780.0;
+                    // Right-aligned Discard / Copy / Save / Save Copy (collapses to icon-only below 880px so 680px fits cleanly)
+                    let compact_row1 = ui.max_rect().width() < 880.0;
+                    let just_saved = app.studio.recently_saved();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         if compact_btn(
@@ -2051,11 +2580,18 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 &ctx,
                             );
                         }
+                        let (save_icon, save_lbl) = if app.studio.saving {
+                            (UiIcon::Save, s.saving_short())
+                        } else if just_saved == Some(false) {
+                            (UiIcon::Check, s.saved_short())
+                        } else {
+                            (UiIcon::Save, s.save())
+                        };
                         if compact_btn(
                             ui,
-                            Some(UiIcon::Save),
-                            (!compact_row1).then_some(s.save()),
-                            s.save(),
+                            Some(save_icon),
+                            (!compact_row1 || just_saved == Some(false)).then_some(save_lbl),
+                            save_lbl,
                             has_img && !app.studio.saving,
                             BtnKind::SolidSuccess,
                             p,
@@ -2087,6 +2623,24 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 app.config.lang,
                                 &ctx,
                             );
+                        }
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Clear),
+                            (!compact_row1).then_some(s.discard()),
+                            s.discard(),
+                            has_img && !app.studio.saving,
+                            if app.studio.is_modified() {
+                                BtnKind::Danger
+                            } else {
+                                BtnKind::Subtle
+                            },
+                            p,
+                        )
+                        .on_hover_text(s.discard_tip())
+                        .clicked()
+                        {
+                            request_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
                         }
                     });
                 },
@@ -2288,11 +2842,17 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         Some(_) => false,
                         None => app.studio.editor.tool == Tool::Blur,
                     };
+                    let show_number = match &sel_shape {
+                        Some(Shape::Number { .. }) => true,
+                        Some(_) => false,
+                        None => app.studio.editor.tool == Tool::Number,
+                    };
 
                     if show_color {
                         // Full color popover button + quick swatches
                         let cap_pal = super::capture_palette(app.config.light_theme);
-                        let mut picked_col = app.studio.editor.color;
+                        let current_col = app.studio.editor.active_color();
+                        let mut picked_col = current_col;
                         super::color_chip(
                             ui,
                             &mut picked_col,
@@ -2301,7 +2861,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             s.color_tip(),
                             cap_pal,
                         );
-                        if picked_col != app.studio.editor.color {
+                        if picked_col != current_col {
                             app.studio.editor.apply_color(picked_col);
                         }
                         let sw_count = if full_w < 820.0 { 4 } else { 8 };
@@ -2313,9 +2873,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         for sw in &edit::PALETTE[..sw_count] {
                             let (r, resp) = ui
                                 .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                            let selected_sw = app.studio.editor.color.r == sw.r
-                                && app.studio.editor.color.g == sw.g
-                                && app.studio.editor.color.b == sw.b;
+                            let selected_sw = current_col.r == sw.r
+                                && current_col.g == sw.g
+                                && current_col.b == sw.b;
                             ui.painter()
                                 .rect_filled(r, 3.0, Color32::from_rgb(sw.r, sw.g, sw.b));
                             ui.painter().rect_stroke(
@@ -2434,6 +2994,84 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 app.studio.editor.select_blur(kind);
                                 app.studio.sync_blurs(&ctx, true);
                             }
+                        }
+                    }
+
+                    if show_number {
+                        bar_divider(ui, 22.0, p);
+                        let editing_selected = matches!(sel_shape, Some(Shape::Number { .. }));
+                        let lbl = if editing_selected {
+                            s.prop_number_value()
+                        } else {
+                            s.prop_number_start()
+                        };
+                        ui.label(RichText::new(lbl).size(CAPTION_SIZE).color(p.muted));
+                        let current_n = sel_shape
+                            .as_ref()
+                            .and_then(|sh| sh.number_value())
+                            .unwrap_or(app.studio.editor.next_number);
+                        if status_chip(ui, "−", false, p).clicked() {
+                            app.studio.editor.break_coalesce();
+                            app.studio.editor.apply_number(current_n.saturating_sub(1).max(1));
+                        }
+                        let mut val = current_n;
+                        let dv = ui.add(
+                            egui::DragValue::new(&mut val)
+                                .range(1..=999)
+                                .speed(0.2),
+                        );
+                        if dv.changed() {
+                            app.studio.editor.apply_number(val);
+                        }
+                        if dv.drag_stopped() || dv.lost_focus() {
+                            app.studio.editor.break_coalesce();
+                        }
+                        if status_chip(ui, "+", false, p).clicked() {
+                            app.studio.editor.break_coalesce();
+                            app.studio.editor.apply_number(current_n.saturating_add(1).min(999));
+                        }
+                        if !editing_selected
+                            && current_n != 1
+                            && status_chip(ui, "1", false, p)
+                                .on_hover_text(s.prop_number_reset_tip())
+                                .clicked()
+                        {
+                            app.studio.editor.set_next_number(1);
+                        }
+                    }
+
+                    // Explicit Edit text button when a Text annotation is selected
+                    if let Some(sel_idx) = app.studio.editor.selected
+                        && matches!(sel_shape, Some(Shape::Text { .. }))
+                    {
+                        bar_divider(ui, 22.0, p);
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Editor),
+                            Some(s.prop_edit_text()),
+                            s.prop_edit_text(),
+                            true,
+                            BtnKind::SolidAccent,
+                            p,
+                        )
+                        .on_hover_text(s.prop_edit_text_tip())
+                        .clicked()
+                        {
+                            app.studio.editor.begin_edit_existing_text(sel_idx);
+                        }
+                    }
+
+                    // Show rotation angle chip & quick 0° reset when selected shape is rotated
+                    if let Some(angle) = sel_shape.as_ref().and_then(|sh| sh.angle())
+                        && angle.abs() > 1e-3
+                    {
+                        bar_divider(ui, 22.0, p);
+                        let deg = angle.to_degrees().round() as i32;
+                        if status_chip(ui, &format!("{deg}° ↺"), false, p)
+                            .on_hover_text(s.prop_rotate_reset_tip())
+                            .clicked()
+                        {
+                            app.studio.editor.reset_selected_angle();
                         }
                     }
 
@@ -2598,6 +3236,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         i.pointer
             .button_double_clicked(egui::PointerButton::Primary)
     });
+    let shift = ui.input(|i| i.modifiers.shift);
 
     let handle_tol_px = (7.5 / zoom).ceil().max(4.0) as i32;
     let hit_tol_px = (6.5 / zoom).max(3.0);
@@ -2621,7 +3260,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             let hovered_crop_handle = app
                 .studio
                 .crop_rect
-                .and_then(|cr| hit_crop_handle(cr, pt, handle_tol_px, text_layout));
+                .and_then(|cr| hit_crop_handle(cr, pt, handle_tol_px));
             let inside_crop = app.studio.crop_rect.is_some_and(|cr| {
                 pt.0 >= cr.x
                     && pt.0 <= cr.x + cr.width as i32
@@ -2685,11 +3324,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                     ctx.set_cursor_icon(egui::CursorIcon::Default);
                 }
             } else if app.studio.editor.tool == Tool::Text {
-                if edit::hit_text(&app.studio.editor.shapes, pt, text_layout).is_some() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Move);
-                } else {
-                    ctx.set_cursor_icon(egui::CursorIcon::Text);
-                }
+                ctx.set_cursor_icon(egui::CursorIcon::Text);
             } else if img_rect.contains(pos) {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
@@ -2705,30 +3340,39 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                     (hovered_shape_handle, app.studio.editor.selected)
                 {
                     app.studio.editor.commit_text();
-                    let origin = app.studio.editor.shapes[sel_idx].clone();
-                    app.studio.shape_drag = Some(ShapeDrag::Resizing {
-                        index: sel_idx,
-                        handle,
-                        start_mouse: pt,
-                        origin,
-                        moved: false,
-                    });
+                    if handle == edit::ShapeHandle::Rotate {
+                        if let Some(sh) = app.studio.editor.shapes.get(sel_idx)
+                            && let (Some(center), Some(start_angle)) = (sh.center_f32(), sh.angle())
+                        {
+                            let start_mouse_angle =
+                                (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0);
+                            app.studio.shape_drag = Some(ShapeDrag::Rotating {
+                                index: sel_idx,
+                                center,
+                                start_angle,
+                                start_mouse_angle,
+                                moved: false,
+                            });
+                        }
+                    } else {
+                        let origin = app.studio.editor.shapes[sel_idx].clone();
+                        app.studio.shape_drag = Some(ShapeDrag::Resizing {
+                            index: sel_idx,
+                            handle,
+                            start_mouse: pt,
+                            origin,
+                            moved: false,
+                        });
+                    }
                 } else {
                     match app.studio.editor.tool {
                         Tool::Select => {
                             app.studio.editor.commit_text();
-                            if double_clicked
-                                && let Some(idx) = hovered_shape
-                                && matches!(
-                                    app.studio.editor.shapes.get(idx),
-                                    Some(Shape::Text { .. })
-                                )
-                            {
-                                app.studio.editor.begin_edit_existing_text(idx);
-                            } else if let Some(idx) = hovered_shape {
+                            if let Some(idx) = hovered_shape {
                                 app.studio.editor.select_shape_index(Some(idx));
                                 app.studio.shape_drag = Some(ShapeDrag::Moving {
                                     index: idx,
+                                    start_mouse: pt,
                                     last_mouse: pt,
                                     moved: false,
                                 });
@@ -2742,16 +3386,13 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                             if let Some(idx) =
                                 edit::hit_text(&app.studio.editor.shapes, pt, text_layout)
                             {
-                                if double_clicked {
-                                    app.studio.editor.begin_edit_existing_text(idx);
-                                } else {
-                                    app.studio.editor.select_shape_index(Some(idx));
-                                    app.studio.shape_drag = Some(ShapeDrag::Moving {
-                                        index: idx,
-                                        last_mouse: pt,
-                                        moved: false,
-                                    });
-                                }
+                                app.studio.editor.select_shape_index(Some(idx));
+                                app.studio.shape_drag = Some(ShapeDrag::Moving {
+                                    index: idx,
+                                    start_mouse: pt,
+                                    last_mouse: pt,
+                                    moved: false,
+                                });
                             } else if !had_open_text && img_rect.contains(pos) {
                                 app.studio.editor.begin_text(pt_clamped);
                             }
@@ -2771,6 +3412,16 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                         _ => {}
                     }
                 }
+            }
+
+            // Double-click fires on pointer release in egui — handle outside primary_pressed!
+            if double_clicked
+                && !over_text_input
+                && app.studio.editor.text_at.is_none()
+                && let Some(idx) = edit::hit_text(&app.studio.editor.shapes, pt, text_layout)
+            {
+                app.studio.shape_drag = None;
+                app.studio.editor.begin_edit_existing_text(idx);
             }
         }
     }
@@ -2819,6 +3470,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                         color: Rgba::rgb(0, 0, 0),
                         width: 1.0,
                         filled: false,
+                        angle: 0.0,
                     };
                     if let Shape::Rect { a, b, .. } = edit::resize_shape_from_origin(
                         &dummy,
@@ -2837,17 +3489,25 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             match sd {
                 ShapeDrag::Moving {
                     index,
+                    start_mouse,
                     last_mouse,
                     moved,
                 } => {
-                    let dx = pt.0 - last_mouse.0;
-                    let dy = pt.1 - last_mouse.1;
-                    if dx != 0 || dy != 0 {
-                        if !*moved {
-                            app.studio.editor.record_snapshot();
-                            *moved = true;
-                        }
-                        if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
+                    if !*moved
+                        && (pt.0 - start_mouse.0)
+                            .abs()
+                            .max((pt.1 - start_mouse.1).abs())
+                            >= 3
+                    {
+                        app.studio.editor.record_snapshot();
+                        *moved = true;
+                    }
+                    if *moved {
+                        let dx = pt.0 - last_mouse.0;
+                        let dy = pt.1 - last_mouse.1;
+                        if (dx != 0 || dy != 0)
+                            && let Some(sh) = app.studio.editor.shapes.get_mut(*index)
+                        {
                             edit::translate_shape(sh, dx, dy);
                             *last_mouse = pt;
                         }
@@ -2865,28 +3525,68 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                             app.studio.editor.record_snapshot();
                             *moved = true;
                         }
-                        let updated = edit::resize_shape_from_origin(
+                        let updated = edit::resize_shape_from_origin_opts(
                             origin,
                             *handle,
                             *start_mouse,
                             pt,
                             text_layout,
+                            shift,
                         );
                         if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
                             *sh = updated;
                         }
                     }
                 }
+                ShapeDrag::Rotating {
+                    index,
+                    center,
+                    start_angle,
+                    start_mouse_angle,
+                    moved,
+                } => {
+                    let cur_angle = (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0);
+                    let mut next = *start_angle + (cur_angle - *start_mouse_angle);
+                    if shift {
+                        let step = std::f32::consts::PI / 12.0;
+                        next = (next / step).round() * step;
+                    }
+                    if (next - *start_angle).abs() > 1e-3 {
+                        if !*moved {
+                            app.studio.editor.record_snapshot();
+                            *moved = true;
+                        }
+                        if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
+                            sh.set_angle(next);
+                        }
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
             }
         } else if app.studio.editor.draft.is_some() {
-            app.studio.editor.extend(pt_clamped);
+            app.studio.editor.extend_with_shift(pt_clamped, shift);
         }
     }
 
     if app.editor_discard.is_none() && primary_released {
         app.studio.crop_drag = None;
-        if app.studio.shape_drag.take().is_some() {
+        if let Some(finished) = app.studio.shape_drag.take() {
             app.studio.editor.break_coalesce();
+            // Single-click (without drag) on existing text with Text tool opens it for editing!
+            if let ShapeDrag::Moving {
+                index,
+                moved: false,
+                ..
+            } = finished
+                && app.studio.editor.tool == Tool::Text
+                && app.studio.editor.text_at.is_none()
+                && matches!(
+                    app.studio.editor.shapes.get(index),
+                    Some(Shape::Text { .. })
+                )
+            {
+                app.studio.editor.begin_edit_existing_text(index);
+            }
         }
         if app.studio.editor.draft.is_some() {
             app.studio.editor.commit();
@@ -2959,16 +3659,23 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         studio::paint_dashed_rect(&painter, d_rect, p.accent_bright);
     }
 
-    // Selected shape dashed frame + white handles (ShareX-style)
+    // Selected shape dashed frame + white handles + Word-style Rotate knob
     if !app.studio.crop_mode
         && app.studio.editor.text_at.is_none()
         && let Some(sel_idx) = app.studio.editor.selected
         && let Some(sel_shape) = app.studio.editor.shapes.get(sel_idx)
     {
-        studio::paint_shape_selection(
+        let rotating_angle = matches!(
+            app.studio.shape_drag,
+            Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
+        )
+        .then(|| sel_shape.angle())
+        .flatten();
+        studio::paint_shape_selection_ext(
             &painter,
             sel_shape,
             hovered_shape_handle,
+            rotating_angle,
             p.accent_bright,
             text_layout,
             to_screen,
@@ -3020,20 +3727,61 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                 Stroke::new(1.0_f32, Color32::from_white_alpha(65)),
             );
         }
-        let dummy = Shape::Rect {
-            a: (cr.x, cr.y),
-            b: (cr.x + cr.width as i32, cr.y + cr.height as i32),
-            color: Rgba::rgb(255, 255, 255),
-            width: 1.0,
-            filled: false,
+        studio::paint_crop_selection(&painter, cr, None, p.accent_bright, to_screen);
+    }
+
+    // Floating Save / Copy feedback toast pill on Editor canvas so user immediately sees confirmation!
+    if let Some(notice) = app.album.active_notice() {
+        let is_save = app.studio.recently_saved().is_some();
+        let galley = painter.layout_no_wrap(
+            notice.to_owned(),
+            egui::FontId::proportional(LABEL_SIZE),
+            Color32::WHITE,
+        );
+        let pill_w = galley.size().x + 34.0;
+        let pill_h = 28.0;
+        let pill_rect = Rect::from_center_size(
+            egui::pos2(canvas_rect.center().x, canvas_rect.top() + 24.0),
+            egui::vec2(pill_w, pill_h),
+        );
+        let bg = if is_save {
+            p.success
+        } else {
+            Color32::from_rgba_unmultiplied(28, 32, 40, 236)
         };
-        studio::paint_shape_selection(
-            &painter,
-            &dummy,
-            None,
-            p.accent_bright,
-            text_layout,
-            to_screen,
+        let border = if is_save {
+            Color32::from_white_alpha(80)
+        } else {
+            p.accent_bright
+        };
+        painter.add(egui::Shape::Rect(
+            egui::epaint::Shadow {
+                offset: [0, 3],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(110),
+            }
+            .as_shape(pill_rect, CornerRadius::same(14)),
+        ));
+        painter.rect_filled(pill_rect, 14.0, bg);
+        painter.rect_stroke(
+            pill_rect,
+            14.0,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let ic_rect = Rect::from_center_size(
+            egui::pos2(pill_rect.left() + 15.0, pill_rect.center().y),
+            egui::vec2(13.0, 13.0),
+        );
+        draw_ui_icon(&painter, ic_rect, UiIcon::Check, Color32::WHITE);
+        painter.galley(
+            egui::pos2(
+                pill_rect.left() + 26.0,
+                pill_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            Color32::WHITE,
         );
     }
 
@@ -3058,7 +3806,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio_text_edit_rect"), resp.rect));
             if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 app.studio.editor.commit_text();
-            } else if app.studio.editor.text_at.is_some() {
+            } else if app.studio.editor.text_at.is_some() && !egui::Popup::is_any_open(&ctx) {
                 resp.request_focus();
             }
         }
@@ -3067,20 +3815,16 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     }
 }
 
-fn hit_crop_handle(
-    cr: Region,
-    p: (i32, i32),
-    radius: i32,
-    text_layout: edit::TextLayout<'_>,
-) -> Option<edit::ShapeHandle> {
-    let dummy = Shape::Rect {
-        a: (cr.x, cr.y),
-        b: (cr.x + cr.width as i32, cr.y + cr.height as i32),
-        color: Rgba::rgb(0, 0, 0),
-        width: 1.0,
-        filled: false,
-    };
-    edit::hit_shape_handle(&dummy, p, radius, text_layout)
+fn hit_crop_handle(cr: Region, p: (i32, i32), radius: i32) -> Option<edit::ShapeHandle> {
+    let r2 = i64::from(radius.max(4)).pow(2);
+    edit::rect_eight_handles(cr)
+        .into_iter()
+        .find(|(_, (hx, hy))| {
+            let dx = i64::from(p.0 - *hx);
+            let dy = i64::from(p.1 - *hy);
+            dx * dx + dy * dy <= r2
+        })
+        .map(|(h, _)| h)
 }
 
 fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {

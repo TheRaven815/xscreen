@@ -22,7 +22,19 @@ pub struct Entry {
 enum Message {
     Scan(u64, Result<Vec<Entry>, String>),
     Thumb(u64, PathBuf, Result<(egui::ColorImage, [usize; 2]), String>),
+    Preview(u64, PathBuf, Result<(egui::ColorImage, [usize; 2]), String>),
     Copied(Result<(), String>),
+}
+
+pub struct AlbumPreview {
+    pub path: PathBuf,
+    pub texture: Option<egui::TextureHandle>,
+    pub size: Option<[usize; 2]>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub zoom: f32,
+    pub fit_mode: bool,
+    pub pan: egui::Vec2,
 }
 
 pub struct Picture {
@@ -36,6 +48,8 @@ pub struct Album {
     pub thumbnails: HashMap<PathBuf, Result<Picture, String>>,
     thumb_order: VecDeque<PathBuf>,
     in_flight: HashSet<PathBuf>,
+    pub preview: Option<AlbumPreview>,
+    preview_gen: u64,
     pub loading: bool,
     pub copying: bool,
     pub error: Option<String>,
@@ -56,6 +70,8 @@ impl Default for Album {
             thumbnails: HashMap::new(),
             thumb_order: VecDeque::new(),
             in_flight: HashSet::new(),
+            preview: None,
+            preview_gen: 0,
             loading: false,
             copying: false,
             error: None,
@@ -73,6 +89,44 @@ impl Default for Album {
 }
 
 impl Album {
+    pub fn open_preview(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let pgen = self.preview_gen;
+        let cached_size = self
+            .thumbnails
+            .get(&path)
+            .and_then(|res| res.as_ref().ok().map(|p| p.size));
+        self.preview = Some(AlbumPreview {
+            path: path.clone(),
+            texture: None,
+            size: cached_size,
+            loading: true,
+            error: None,
+            zoom: 1.0,
+            fit_mode: true,
+            pan: egui::Vec2::ZERO,
+        });
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let image = decode_rgba(&path).map(|(rgba, size)| {
+                let pixels = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                    .collect();
+                (egui::ColorImage::new(size, pixels), size)
+            });
+            let _ = sender.send(Message::Preview(pgen, path, image));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview = None;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+    }
     pub fn set_notice(&mut self, msg: impl Into<String>) {
         self.notice = Some((msg.into(), std::time::Instant::now()));
     }
@@ -166,6 +220,25 @@ impl Album {
                         self.thumb_order.push_back(path.clone());
                     }
                     self.thumbnails.insert(path, picture);
+                }
+                Message::Preview(pgen, path, result) if pgen == self.preview_gen => {
+                    if let Some(prev) = &mut self.preview
+                        && prev.path == path
+                    {
+                        prev.loading = false;
+                        match result {
+                            Ok((image, size)) => {
+                                prev.texture = Some(ctx.load_texture(
+                                    format!("album-preview-{pgen}"),
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                                prev.size = Some(size);
+                                prev.error = None;
+                            }
+                            Err(e) => prev.error = Some(e),
+                        }
+                    }
                 }
                 Message::Copied(result) => {
                     self.copying = false;

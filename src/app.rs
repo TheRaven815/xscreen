@@ -990,13 +990,36 @@ impl eframe::App for App {
                         }
                     }
                     if focused
-                        && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
                         && !popup_was_open
                         && self.editor.text_at.is_none()
+                        && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
                     {
-                        copy = true;
+                        if let Some(sel_idx) = self.editor.selected
+                            && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                        {
+                            self.editor.begin_edit_existing_text(sel_idx);
+                        } else {
+                            copy = true;
+                        }
                     }
                     if focused && self.editor.text_at.is_none() {
+                        if let Some(sel_idx) = self.editor.selected
+                            && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                            && viewport_ctx.input(|i| i.key_pressed(egui::Key::F2))
+                        {
+                            self.editor.begin_edit_existing_text(sel_idx);
+                        }
+                        if viewport_ctx.input(|i| {
+                            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                                || (i.modifiers.command
+                                    && !i.modifiers.shift
+                                    && i.key_pressed(egui::Key::C))
+                        }) && self
+                            .selection
+                            .is_some_and(|s| s.width >= 8 && s.height >= 8)
+                        {
+                            save = true;
+                        }
                         if viewport_ctx.input(|i| {
                             i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)
                         }) {
@@ -1030,6 +1053,7 @@ impl eframe::App for App {
                     }
 
                     let alt = viewport_ctx.input(|i| i.modifiers.alt);
+                    let shift = viewport_ctx.input(|i| i.modifiers.shift);
                     let ui_hit = capture_ui_hit(viewport_ctx, popup_was_open);
                     let primary_pressed = viewport_ctx.input(|i| i.pointer.primary_pressed());
                     let secondary_clicked = viewport_ctx.input(|i| i.pointer.secondary_clicked());
@@ -1106,18 +1130,11 @@ impl eframe::App for App {
                                         egui::CursorIcon::Default
                                     },
                                 );
+                            } else if self.editor.tool == Tool::Text {
+                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Text);
                             } else {
-                                let over_text = self.editor.tool == Tool::Text
-                                    && edit::hit_text(&self.editor.shapes, (cx, cy), text_layout)
-                                        .is_some();
-                                if over_text {
-                                    viewport_ctx.set_cursor_icon(egui::CursorIcon::Move);
-                                } else if self.editor.tool == Tool::Text {
-                                    viewport_ctx.set_cursor_icon(egui::CursorIcon::Text);
-                                } else {
-                                    viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                                    want_precision_cursor = true;
-                                }
+                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                want_precision_cursor = true;
                             }
                         } else if is_inside_sel
                             && matches!(self.drag, DragState::Idle | DragState::Moving { .. })
@@ -1133,14 +1150,31 @@ impl eframe::App for App {
                                 (hovered_obj_handle, self.editor.selected)
                             {
                                 self.editor.commit_text();
-                                let origin = self.editor.shapes[sel_idx].clone();
-                                self.overlay_shape_drag = Some(ShapeDrag::Resizing {
-                                    index: sel_idx,
-                                    handle: oh,
-                                    start_mouse: (cx, cy),
-                                    origin,
-                                    moved: false,
-                                });
+                                if oh == edit::ShapeHandle::Rotate {
+                                    if let Some(sh) = self.editor.shapes.get(sel_idx)
+                                        && let (Some(center), Some(start_angle)) =
+                                            (sh.center_f32(), sh.angle())
+                                    {
+                                        let start_mouse_angle = (cy as f32 - center.1)
+                                            .atan2(cx as f32 - center.0);
+                                        self.overlay_shape_drag = Some(ShapeDrag::Rotating {
+                                            index: sel_idx,
+                                            center,
+                                            start_angle,
+                                            start_mouse_angle,
+                                            moved: false,
+                                        });
+                                    }
+                                } else {
+                                    let origin = self.editor.shapes[sel_idx].clone();
+                                    self.overlay_shape_drag = Some(ShapeDrag::Resizing {
+                                        index: sel_idx,
+                                        handle: oh,
+                                        start_mouse: (cx, cy),
+                                        origin,
+                                        moved: false,
+                                    });
+                                }
                             } else if let Some(handle) = hovered_sel_handle {
                                 if let Some(origin) = self.selection {
                                     self.editor.commit_text();
@@ -1155,18 +1189,11 @@ impl eframe::App for App {
                                 match self.editor.tool {
                                     Tool::Select => {
                                         self.editor.commit_text();
-                                        if double_click
-                                            && let Some(idx) = hovered_obj
-                                            && matches!(
-                                                self.editor.shapes.get(idx),
-                                                Some(Shape::Text { .. })
-                                            )
-                                        {
-                                            self.editor.begin_edit_existing_text(idx);
-                                        } else if let Some(idx) = hovered_obj {
+                                        if let Some(idx) = hovered_obj {
                                             self.editor.select_shape_index(Some(idx));
                                             self.overlay_shape_drag = Some(ShapeDrag::Moving {
                                                 index: idx,
+                                                start_mouse: (cx, cy),
                                                 last_mouse: (cx, cy),
                                                 moved: false,
                                             });
@@ -1183,16 +1210,13 @@ impl eframe::App for App {
                                             (cx, cy),
                                             text_layout,
                                         ) {
-                                            if double_click {
-                                                self.editor.begin_edit_existing_text(index);
-                                            } else {
-                                                self.editor.select_shape_index(Some(index));
-                                                self.overlay_shape_drag = Some(ShapeDrag::Moving {
-                                                    index,
-                                                    last_mouse: (cx, cy),
-                                                    moved: false,
-                                                });
-                                            }
+                                            self.editor.select_shape_index(Some(index));
+                                            self.overlay_shape_drag = Some(ShapeDrag::Moving {
+                                                index,
+                                                start_mouse: (cx, cy),
+                                                last_mouse: (cx, cy),
+                                                moved: false,
+                                            });
                                         } else if !had_text {
                                             self.editor.begin_text((cx, cy));
                                         }
@@ -1200,8 +1224,6 @@ impl eframe::App for App {
                                     tool if tool.is_drag() => self.editor.begin((cx, cy)),
                                     _ => {}
                                 }
-                            } else if double_click && is_inside_sel {
-                                copy = true;
                             } else if alt {
                                 if let Some(win) = crate::native::window_at((cx, cy)) {
                                     self.selection = Some(win);
@@ -1221,11 +1243,27 @@ impl eframe::App for App {
                                 self.editing = false;
                             }
                         }
+
+                        // Double-click fires on pointer release in egui, so handle it outside primary_pressed!
+                        if double_click && is_inside_sel && self.editor.text_at.is_none() {
+                            if self.editing {
+                                if let Some(idx) =
+                                    edit::hit_text(&self.editor.shapes, (cx, cy), text_layout)
+                                {
+                                    self.overlay_shape_drag = None;
+                                    self.editor.begin_edit_existing_text(idx);
+                                }
+                            } else if hovered_sel_handle.is_none()
+                                && matches!(self.drag, DragState::Idle)
+                            {
+                                copy = true;
+                            }
+                        }
                     }
 
                     if self.editing && primary_down && self.editor.draft.is_some() {
                         if let Some((cx, cy)) = cursor_phys {
-                            self.editor.extend((cx, cy));
+                            self.editor.extend_with_shift((cx, cy), shift);
                         }
                         viewport_ctx.request_repaint();
                     }
@@ -1237,17 +1275,23 @@ impl eframe::App for App {
                         match sd {
                             ShapeDrag::Moving {
                                 index,
+                                start_mouse,
                                 last_mouse,
                                 moved,
                             } => {
-                                let dx = cx - last_mouse.0;
-                                let dy = cy - last_mouse.1;
-                                if dx != 0 || dy != 0 {
-                                    if !*moved {
-                                        self.editor.record_snapshot();
-                                        *moved = true;
-                                    }
-                                    if let Some(sh) = self.editor.shapes.get_mut(*index) {
+                                if !*moved
+                                    && (cx - start_mouse.0).abs().max((cy - start_mouse.1).abs())
+                                        >= 3
+                                {
+                                    self.editor.record_snapshot();
+                                    *moved = true;
+                                }
+                                if *moved {
+                                    let dx = cx - last_mouse.0;
+                                    let dy = cy - last_mouse.1;
+                                    if (dx != 0 || dy != 0)
+                                        && let Some(sh) = self.editor.shapes.get_mut(*index)
+                                    {
                                         edit::translate_shape(sh, dx, dy);
                                         *last_mouse = (cx, cy);
                                     }
@@ -1265,24 +1309,65 @@ impl eframe::App for App {
                                         self.editor.record_snapshot();
                                         *moved = true;
                                     }
-                                    let updated = edit::resize_shape_from_origin(
+                                    let updated = edit::resize_shape_from_origin_opts(
                                         origin,
                                         *handle,
                                         *start_mouse,
                                         (cx, cy),
                                         text_layout,
+                                        shift,
                                     );
                                     if let Some(sh) = self.editor.shapes.get_mut(*index) {
                                         *sh = updated;
                                     }
                                 }
                             }
+                            ShapeDrag::Rotating {
+                                index,
+                                center,
+                                start_angle,
+                                start_mouse_angle,
+                                moved,
+                            } => {
+                                let cur_angle =
+                                    (cy as f32 - center.1).atan2(cx as f32 - center.0);
+                                let mut next = *start_angle + (cur_angle - *start_mouse_angle);
+                                if shift {
+                                    let step = std::f32::consts::PI / 12.0; // 15 deg
+                                    next = (next / step).round() * step;
+                                }
+                                if (next - *start_angle).abs() > 1e-3 {
+                                    if !*moved {
+                                        self.editor.record_snapshot();
+                                        *moved = true;
+                                    }
+                                    if let Some(sh) = self.editor.shapes.get_mut(*index) {
+                                        sh.set_angle(next);
+                                    }
+                                }
+                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
                         }
                         viewport_ctx.request_repaint();
                     }
 
-                    if primary_released && self.overlay_shape_drag.take().is_some() {
+                    if primary_released
+                        && let Some(finished) = self.overlay_shape_drag.take()
+                    {
                         self.editor.break_coalesce();
+                        // Single-click (without drag) on existing text with Text tool opens it for editing!
+                        if let ShapeDrag::Moving {
+                            index,
+                            moved: false,
+                            ..
+                        } = finished
+                            && self.editing
+                            && self.editor.tool == Tool::Text
+                            && self.editor.text_at.is_none()
+                            && matches!(self.editor.shapes.get(index), Some(Shape::Text { .. }))
+                        {
+                            self.editor.begin_edit_existing_text(index);
+                        }
                     }
 
                     let width_tool = matches!(
@@ -1693,15 +1778,22 @@ impl eframe::App for App {
                                 studio::paint_dashed_rect(ui.painter(), rect, palette.accent);
                             }
 
-                            // Selected shape dashed outline & circular handles right on the Capture Overlay!
+                            // Selected shape dashed outline, circular resize handles, and Word-style Rotate knob!
                             if self.editor.text_at.is_none()
                                 && let Some(sel_idx) = self.editor.selected
                                 && let Some(sel_shape) = self.editor.shapes.get(sel_idx)
                             {
-                                studio::paint_shape_selection(
+                                let rotating_angle = matches!(
+                                    self.overlay_shape_drag,
+                                    Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
+                                )
+                                .then(|| sel_shape.angle())
+                                .flatten();
+                                studio::paint_shape_selection_ext(
                                     ui.painter(),
                                     sel_shape,
                                     hovered_obj_handle,
+                                    rotating_angle,
                                     palette.accent,
                                     text_layout,
                                     |pt| to_local(bounds, scale, pt),
@@ -1887,6 +1979,8 @@ impl eframe::App for App {
                                         ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
                                         ui.horizontal(|ui| {
                                             let mut shape_popup = false;
+                                            let mut number_popup = false;
+                                            let mut number_resp = None;
                                             let mut blur_popup = false;
                                             let mut blur_resp = None;
 
@@ -1968,20 +2062,32 @@ impl eframe::App for App {
                                             ] {
                                                 let selected =
                                                     self.editing && self.editor.tool == tool;
-                                                let tip = tool.label_i18n(&i18n);
+                                                let tip_owned;
+                                                let tip = if tool == Tool::Number {
+                                                    tip_owned = format!(
+                                                        "{} (#{})",
+                                                        tool.label_i18n(&i18n),
+                                                        self.editor.next_number
+                                                    );
+                                                    tip_owned.as_str()
+                                                } else {
+                                                    tool.label_i18n(&i18n)
+                                                };
+                                                let has_sub =
+                                                    matches!(tool, Tool::Number | Tool::Blur);
                                                 let resp = tool_icon(
-                                                    ui,
-                                                    tool,
-                                                    selected,
-                                                    tool == Tool::Blur,
-                                                    tip,
-                                                    palette,
+                                                    ui, tool, selected, has_sub, tip, palette,
                                                 );
                                                 if tool == Tool::Blur
                                                     && (resp.secondary_clicked()
                                                         || (selected && resp.clicked()))
                                                 {
                                                     blur_popup = true;
+                                                } else if tool == Tool::Number
+                                                    && (resp.secondary_clicked()
+                                                        || (selected && resp.clicked()))
+                                                {
+                                                    number_popup = true;
                                                 } else if resp.clicked() {
                                                     self.editor.commit_text();
                                                     self.editor.select_tool(tool);
@@ -1989,7 +2095,85 @@ impl eframe::App for App {
                                                 }
                                                 if tool == Tool::Blur {
                                                     blur_resp = Some(resp);
+                                                } else if tool == Tool::Number {
+                                                    number_resp = Some(resp);
                                                 }
+                                            }
+                                            if let Some(resp) = &number_resp {
+                                                egui::Popup::from_response(resp)
+                                                    .gap(6.0)
+                                                    .width(190.0)
+                                                    .open_memory(number_popup.then_some(
+                                                        egui::SetOpenCommand::Toggle,
+                                                    ))
+                                                    .close_behavior(
+                                                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                                                    )
+                                                    .frame(floating_popup_frame(
+                                                        palette,
+                                                        egui::vec2(8.0, 6.0),
+                                                    ))
+                                                    .show(|ui| {
+                                                        ui.set_min_width(174.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    i18n.prop_number_start(),
+                                                                )
+                                                                .size(11.5)
+                                                                .color(palette.muted),
+                                                            );
+                                                            if ui
+                                                                .add_sized(
+                                                                    [22.0, 22.0],
+                                                                    egui::Button::new("−"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                let next = self
+                                                                    .editor
+                                                                    .next_number
+                                                                    .saturating_sub(1)
+                                                                    .max(1);
+                                                                self.editor.set_next_number(next);
+                                                            }
+                                                            let mut val = self.editor.next_number;
+                                                            let dv = ui.add(
+                                                                egui::DragValue::new(&mut val)
+                                                                    .range(1..=999)
+                                                                    .speed(0.2),
+                                                            );
+                                                            if dv.changed() {
+                                                                self.editor.set_next_number(val);
+                                                            }
+                                                            if ui
+                                                                .add_sized(
+                                                                    [22.0, 22.0],
+                                                                    egui::Button::new("+"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.editor.set_next_number(
+                                                                    self.editor.next_number + 1,
+                                                                );
+                                                            }
+                                                            if self.editor.next_number != 1
+                                                                && ui
+                                                                    .add_sized(
+                                                                        [22.0, 22.0],
+                                                                        egui::Button::new("1"),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        i18n.prop_number_reset_tip(
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                            {
+                                                                self.editor.set_next_number(1);
+                                                            }
+                                                        });
+                                                    });
                                             }
                                             if let Some(resp) = &blur_resp {
                                                 egui::Popup::from_response(resp)
@@ -2032,7 +2216,8 @@ impl eframe::App for App {
                                             let tool = self.editing.then_some(self.editor.tool);
                                             if tool != Some(Tool::Blur) {
                                                 bar_sep(ui, palette);
-                                                let mut picked = self.editor.color;
+                                                let current = self.editor.active_color();
+                                                let mut picked = current;
                                                 color_chip(
                                                     ui,
                                                     &mut picked,
@@ -2041,7 +2226,7 @@ impl eframe::App for App {
                                                     i18n.color_tip(),
                                                     palette,
                                                 );
-                                                if picked != self.editor.color {
+                                                if picked != current {
                                                     self.editor.apply_color(picked);
                                                 }
                                             }
@@ -2165,7 +2350,9 @@ impl eframe::App for App {
                                     && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     self.editor.commit_text();
-                                } else if self.editor.text_at.is_some() {
+                                } else if self.editor.text_at.is_some()
+                                    && !egui::Popup::is_any_open(viewport_ctx)
+                                {
                                     resp.request_focus();
                                 }
                             }
@@ -3274,6 +3461,98 @@ fn map_view(bounds: &Region, origin_ui: egui::Pos2, px_to_ui: f32, p: (i32, i32)
     )
 }
 
+fn map_view_f32(
+    bounds: &Region,
+    origin_ui: egui::Pos2,
+    px_to_ui: f32,
+    p: (f32, f32),
+) -> egui::Pos2 {
+    egui::pos2(
+        origin_ui.x + (p.0 - bounds.x as f32) * px_to_ui,
+        origin_ui.y + (p.1 - bounds.y as f32) * px_to_ui,
+    )
+}
+
+#[derive(Clone, Default)]
+struct MarkerTexCache {
+    entries: std::collections::HashMap<u64, (Region, egui::TextureHandle)>,
+    order: std::collections::VecDeque<u64>,
+}
+
+fn paint_marker_cached(
+    painter: &egui::Painter,
+    bounds: &Region,
+    origin_ui: egui::Pos2,
+    px_to_ui: f32,
+    points: &[(i32, i32)],
+    color: edit::Rgba,
+    width: f32,
+) {
+    if points.is_empty() || color.a == 0 {
+        return;
+    }
+    let mut h = DefaultHasher::new();
+    points.hash(&mut h);
+    color.r.hash(&mut h);
+    color.g.hash(&mut h);
+    color.b.hash(&mut h);
+    color.a.hash(&mut h);
+    width.to_bits().hash(&mut h);
+    let key = h.finish();
+
+    let ctx = painter.ctx();
+    let cache_id = egui::Id::new("xscreen_marker_tex_cache");
+    let cached = ctx.data_mut(|d| {
+        d.get_temp::<MarkerTexCache>(cache_id)
+            .and_then(|c| c.entries.get(&key).cloned())
+    });
+
+    let (world_rect, tex) = if let Some(hit) = cached {
+        hit
+    } else {
+        let Some((world_rect, size, pixels)) = edit::rasterize_marker_rgba(points, color, width, 1024)
+        else {
+            return;
+        };
+        let image = egui::ColorImage::new(size, pixels);
+        let tex = ctx.load_texture(
+            format!("marker-{key:016x}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<MarkerTexCache>(cache_id);
+            while cache.entries.len() >= 48 {
+                if let Some(old) = cache.order.pop_front() {
+                    cache.entries.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            cache.order.push_back(key);
+            cache.entries.insert(key, (world_rect, tex.clone()));
+        });
+        (world_rect, tex)
+    };
+
+    let min = map_view(bounds, origin_ui, px_to_ui, (world_rect.x, world_rect.y));
+    let max = map_view(
+        bounds,
+        origin_ui,
+        px_to_ui,
+        (
+            world_rect.x + world_rect.width as i32,
+            world_rect.y + world_rect.height as i32,
+        ),
+    );
+    painter.image(
+        tex.id(),
+        egui::Rect::from_min_max(min, max),
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
 fn stroke_open_polyline(painter: &egui::Painter, pts: &[egui::Pos2], stroke: egui::Stroke) {
     if pts.is_empty() {
         return;
@@ -3310,6 +3589,7 @@ pub(super) fn paint_shape_mapped(
 ) {
     let color_of = |c: edit::Rgba| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a);
     let map = |p: (i32, i32)| map_view(bounds, origin_ui, px_to_ui, p);
+    let map_f = |p: (f32, f32)| map_view_f32(bounds, origin_ui, px_to_ui, p);
     match shape {
         Shape::Line { a, b, color, width } => {
             painter.line_segment(
@@ -3318,13 +3598,21 @@ pub(super) fn paint_shape_mapped(
             );
         }
         Shape::Arrow { a, b, color, width } => {
-            let stroke_w = (*width * px_to_ui).max(1.0);
+            let af = (a.0 as f32, a.1 as f32);
+            let bf = (b.0 as f32, b.1 as f32);
             let ink = color_of(*color);
-            let stroke = egui::Stroke::new(stroke_w, ink);
-            painter.line_segment([map(*a), map(*b)], stroke);
-            if let Some(head) = edit::arrow_head(*a, *b, (*width * 4.0).max(10.0)) {
+            if let Some(g) = edit::arrow_geometry_f32(af, bf, *width) {
+                let stroke_w = (*width * px_to_ui).max(1.0);
+                if let Some(shaft_end) = g.shaft_end {
+                    let p_start = map_f(af);
+                    let p_end = map_f(shaft_end);
+                    painter.line_segment([p_start, p_end], egui::Stroke::new(stroke_w, ink));
+                    if stroke_w >= 2.5 {
+                        painter.circle_filled(p_start, stroke_w * 0.5, ink);
+                    }
+                }
                 painter.add(egui::Shape::convex_polygon(
-                    vec![map(*b), map(head[0]), map(head[1])],
+                    vec![map_f(g.tip), map_f(g.wing_left), map_f(g.wing_right)],
                     ink,
                     egui::Stroke::NONE,
                 ));
@@ -3336,33 +3624,71 @@ pub(super) fn paint_shape_mapped(
             color,
             width,
             filled,
+            angle,
         } => {
             if a == b {
                 return;
             }
             let r = edit::norm_rect(*a, *b);
-            let rect = egui::Rect::from_min_max(
-                map((r.x, r.y)),
-                map((r.x + r.width as i32, r.y + r.height as i32)),
-            );
             let stroke_w = (*width * px_to_ui).max(1.0);
             let ink = color_of(*color);
-            if *filled || rect.width() <= stroke_w * 2.0 || rect.height() <= stroke_w * 2.0 {
-                let filled_r = egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(
-                        rect.max.x.max(rect.min.x + 1.0),
-                        rect.max.y.max(rect.min.y + 1.0),
-                    ),
+            if angle.abs() < 1e-4 {
+                let rect = egui::Rect::from_min_max(
+                    map((r.x, r.y)),
+                    map((r.x + r.width as i32, r.y + r.height as i32)),
                 );
-                painter.rect_filled(filled_r, 0.0, ink);
+                if *filled || rect.width() <= stroke_w * 2.0 || rect.height() <= stroke_w * 2.0 {
+                    let filled_r = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::pos2(
+                            rect.max.x.max(rect.min.x + 1.0),
+                            rect.max.y.max(rect.min.y + 1.0),
+                        ),
+                    );
+                    painter.rect_filled(filled_r, 0.0, ink);
+                } else {
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(stroke_w, ink),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             } else {
-                painter.rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(stroke_w, ink),
-                    egui::StrokeKind::Inside,
-                );
+                let outer = edit::rect_corners_f32(*a, *b, *angle).map(map_f);
+                let rw_ui = r.width as f32 * px_to_ui;
+                let rh_ui = r.height as f32 * px_to_ui;
+                if *filled || rw_ui <= stroke_w * 2.0 || rh_ui <= stroke_w * 2.0 {
+                    painter.add(egui::Shape::convex_polygon(
+                        outer.to_vec(),
+                        ink,
+                        egui::Stroke::NONE,
+                    ));
+                } else {
+                    let t_img = stroke_w / px_to_ui.max(1e-4);
+                    let l = r.x as f32 + t_img;
+                    let t = r.y as f32 + t_img;
+                    let rr = (r.x + r.width as i32) as f32 - t_img;
+                    let bb = (r.y + r.height as i32) as f32 - t_img;
+                    let c = (
+                        r.x as f32 + r.width as f32 * 0.5,
+                        r.y as f32 + r.height as f32 * 0.5,
+                    );
+                    let inner = [
+                        map_f(edit::rotate_pt((l, t), c, *angle)),
+                        map_f(edit::rotate_pt((rr, t), c, *angle)),
+                        map_f(edit::rotate_pt((rr, bb), c, *angle)),
+                        map_f(edit::rotate_pt((l, bb), c, *angle)),
+                    ];
+                    for i in 0..4 {
+                        let j = (i + 1) % 4;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![outer[i], outer[j], inner[j], inner[i]],
+                            ink,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                }
             }
         }
         Shape::Ellipse {
@@ -3371,48 +3697,74 @@ pub(super) fn paint_shape_mapped(
             color,
             width,
             filled,
+            angle,
         } => {
             if a == b {
                 return;
             }
             let r = edit::norm_rect(*a, *b);
-            let rect = egui::Rect::from_min_max(
-                map((r.x, r.y)),
-                map((r.x + r.width as i32, r.y + r.height as i32)),
-            );
             let ink = color_of(*color);
-            if *filled {
-                painter.add(egui::Shape::ellipse_filled(
-                    rect.center(),
-                    rect.size() * 0.5,
-                    ink,
-                ));
-                return;
-            }
             let stroke = egui::Stroke::new((*width * px_to_ui).max(1.0), ink);
-            if rect.width() < 2.0 || rect.height() < 2.0 {
-                stroke_open_polyline(painter, &[rect.min, rect.max], stroke);
-            } else {
-                let min_dim = rect.width().min(rect.height());
-                let max_dim = rect.width().max(rect.height());
-                if min_dim < (stroke.width * 2.5).max(6.0) || max_dim > min_dim * 2.5 {
-                    const SEGMENTS: usize = 48;
-                    let c = rect.center();
-                    let rx = rect.width() * 0.5;
-                    let ry = rect.height() * 0.5;
-                    let pts: Vec<egui::Pos2> = (0..SEGMENTS)
-                        .map(|i| {
-                            let angle = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
-                            egui::pos2(c.x + rx * angle.cos(), c.y + ry * angle.sin())
-                        })
-                        .collect();
-                    stroke_closed_polygon(painter, &pts, stroke);
-                } else {
-                    painter.add(egui::Shape::ellipse_stroke(
+            if angle.abs() < 1e-4 {
+                let rect = egui::Rect::from_min_max(
+                    map((r.x, r.y)),
+                    map((r.x + r.width as i32, r.y + r.height as i32)),
+                );
+                if *filled {
+                    painter.add(egui::Shape::ellipse_filled(
                         rect.center(),
                         rect.size() * 0.5,
-                        stroke,
+                        ink,
                     ));
+                    return;
+                }
+                if rect.width() < 2.0 || rect.height() < 2.0 {
+                    stroke_open_polyline(painter, &[rect.min, rect.max], stroke);
+                } else {
+                    let min_dim = rect.width().min(rect.height());
+                    let max_dim = rect.width().max(rect.height());
+                    if min_dim < (stroke.width * 2.5).max(6.0) || max_dim > min_dim * 2.5 {
+                        const SEGMENTS: usize = 48;
+                        let c = rect.center();
+                        let rx = rect.width() * 0.5;
+                        let ry = rect.height() * 0.5;
+                        let pts: Vec<egui::Pos2> = (0..SEGMENTS)
+                            .map(|i| {
+                                let t = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+                                egui::pos2(c.x + rx * t.cos(), c.y + ry * t.sin())
+                            })
+                            .collect();
+                        stroke_closed_polygon(painter, &pts, stroke);
+                    } else {
+                        painter.add(egui::Shape::ellipse_stroke(
+                            rect.center(),
+                            rect.size() * 0.5,
+                            stroke,
+                        ));
+                    }
+                }
+            } else {
+                const SEGMENTS: usize = 64;
+                let rx = r.width as f32 * 0.5;
+                let ry = r.height as f32 * 0.5;
+                let c = (r.x as f32 + rx, r.y as f32 + ry);
+                let pts: Vec<egui::Pos2> = (0..SEGMENTS)
+                    .map(|i| {
+                        let t = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+                        let pt = edit::rotate_pt((c.0 + rx * t.cos(), c.1 + ry * t.sin()), c, *angle);
+                        map_f(pt)
+                    })
+                    .collect();
+                if *filled {
+                    painter.add(egui::Shape::convex_polygon(pts, ink, egui::Stroke::NONE));
+                } else {
+                    let min_dim = (r.width.min(r.height) as f32) * px_to_ui;
+                    let max_dim = (r.width.max(r.height) as f32) * px_to_ui;
+                    if min_dim < (stroke.width * 2.5).max(6.0) || max_dim > min_dim * 2.5 {
+                        stroke_closed_polygon(painter, &pts, stroke);
+                    } else {
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    }
                 }
             }
         }
@@ -3422,12 +3774,13 @@ pub(super) fn paint_shape_mapped(
             color,
             width,
             filled,
+            angle,
         } => {
             if a == b {
                 return;
             }
             let ink = color_of(*color);
-            let pts: [egui::Pos2; 3] = edit::triangle_points(*a, *b).map(map);
+            let pts: [egui::Pos2; 3] = edit::triangle_points_f32(*a, *b, *angle).map(map_f);
             if *filled {
                 painter.add(egui::Shape::convex_polygon(
                     pts.to_vec(),
@@ -3458,13 +3811,7 @@ pub(super) fn paint_shape_mapped(
             color,
             width,
         } => {
-            let pts: Vec<_> = points.iter().copied().map(map).collect();
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(
-                    pts,
-                    egui::Stroke::new((*width * px_to_ui).max(1.0), color_of(*color)),
-                ));
-            }
+            paint_marker_cached(painter, bounds, origin_ui, px_to_ui, points, *color, *width);
         }
         Shape::Text {
             at,
@@ -3482,11 +3829,12 @@ pub(super) fn paint_shape_mapped(
             let c = map(*at);
             let radius = (12.0 * px_to_ui).max(4.0);
             painter.circle_filled(c, radius, color_of(*color));
+            let font_px = if *n >= 100 { 9.5 } else { 12.0 };
             painter.text(
                 c,
                 egui::Align2::CENTER_CENTER,
                 n.to_string(),
-                egui::FontId::proportional((12.0 * px_to_ui).max(6.0)),
+                egui::FontId::proportional((font_px * px_to_ui).max(6.0)),
                 color_of(color.contrast_text()),
             );
         }
@@ -3879,6 +4227,41 @@ mod tests {
     }
 
     #[test]
+    fn album_preview_opens_without_entering_editor_and_closes_on_escape() {
+        let dir = std::env::temp_dir().join(format!("xscreen-preview-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        let png = crate::native::encode_png(4, 4, &[80u8; 4 * 4 * 4]).unwrap();
+        std::fs::write(&path, png).unwrap();
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Album;
+        app.album.entries.push(crate::album::Entry {
+            path: path.clone(),
+            name: "shot.png".into(),
+            name_lower: "shot.png".into(),
+            bytes: 64,
+            modified: std::time::SystemTime::now(),
+        });
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.album.open_preview(path.clone(), ctx);
+            ui::show(&mut app, ctx);
+        });
+        assert!(app.album.preview.is_some());
+        assert!(app.page == Page::Album, "preview must stay on Album, not open Editor");
+        assert!(app.settings);
+
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+        assert!(app.album.preview.is_none(), "Esc closes lightbox preview first");
+        assert!(app.settings, "Esc on lightbox must not hide main window");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn degenerate_and_flat_shapes_keep_bounded_tessellation_geometry() {
         let ctx = egui::Context::default();
         let bounds = Region {
@@ -3898,6 +4281,7 @@ mod tests {
                         color,
                         width,
                         filled: false,
+                        angle: 0.0,
                     });
                     cases.push(Shape::Ellipse {
                         a,
@@ -3905,6 +4289,7 @@ mod tests {
                         color,
                         width,
                         filled: false,
+                        angle: 0.0,
                     });
                     cases.push(Shape::Rect {
                         a,
@@ -3912,6 +4297,7 @@ mod tests {
                         color,
                         width,
                         filled: false,
+                        angle: 0.0,
                     });
                 }
             }

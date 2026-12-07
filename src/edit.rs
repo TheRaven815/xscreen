@@ -89,6 +89,7 @@ pub enum ShapeHandle {
     Bottom,
     BottomLeft,
     Left,
+    Rotate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +187,7 @@ pub enum Shape {
         color: Rgba,
         width: f32,
         filled: bool,
+        angle: f32,
     },
     Ellipse {
         a: (i32, i32),
@@ -193,6 +195,7 @@ pub enum Shape {
         color: Rgba,
         width: f32,
         filled: bool,
+        angle: f32,
     },
     Triangle {
         a: (i32, i32),
@@ -200,6 +203,7 @@ pub enum Shape {
         color: Rgba,
         width: f32,
         filled: bool,
+        angle: f32,
     },
     Pen {
         points: Vec<(i32, i32)>,
@@ -340,6 +344,130 @@ impl Shape {
             *kind = next;
         }
     }
+
+    pub fn angle(&self) -> Option<f32> {
+        match self {
+            Self::Rect { angle, .. }
+            | Self::Ellipse { angle, .. }
+            | Self::Triangle { angle, .. } => Some(*angle),
+            _ => None,
+        }
+    }
+
+    pub fn set_angle(&mut self, next: f32) {
+        if let Self::Rect { angle, .. }
+        | Self::Ellipse { angle, .. }
+        | Self::Triangle { angle, .. } = self
+        {
+            // Normalize to (-PI, PI]
+            let tau = std::f32::consts::TAU;
+            let pi = std::f32::consts::PI;
+            let mut a = (next + pi).rem_euclid(tau) - pi;
+            if a <= -pi {
+                a = pi;
+            }
+            *angle = if a.abs() < 1e-4 { 0.0 } else { a };
+        }
+    }
+
+    pub fn center_f32(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::Rect { a, b, .. }
+            | Self::Ellipse { a, b, .. }
+            | Self::Triangle { a, b, .. } => {
+                let r = norm_rect(*a, *b);
+                Some((
+                    r.x as f32 + r.width as f32 * 0.5,
+                    r.y as f32 + r.height as f32 * 0.5,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn number_value(&self) -> Option<u32> {
+        match self {
+            Self::Number { n, .. } => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn set_number_value(&mut self, next: u32) {
+        if let Self::Number { n, .. } = self {
+            *n = next.clamp(1, 999);
+        }
+    }
+}
+
+pub fn rotate_pt(p: (f32, f32), c: (f32, f32), angle: f32) -> (f32, f32) {
+    if angle.abs() < 1e-6 {
+        return p;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let dx = p.0 - c.0;
+    let dy = p.1 - c.1;
+    (c.0 + dx * cos - dy * sin, c.1 + dx * sin + dy * cos)
+}
+
+pub fn rotate_pt_i32(p: (f32, f32), c: (f32, f32), angle: f32) -> (i32, i32) {
+    let r = rotate_pt(p, c, angle);
+    (r.0.round() as i32, r.1.round() as i32)
+}
+
+pub fn rect_corners_f32(a: (i32, i32), b: (i32, i32), angle: f32) -> [(f32, f32); 4] {
+    let r = norm_rect(a, b);
+    let l = r.x as f32;
+    let t = r.y as f32;
+    let rr = (r.x + r.width as i32) as f32;
+    let bb = (r.y + r.height as i32) as f32;
+    let c = ((l + rr) * 0.5, (t + bb) * 0.5);
+    [
+        rotate_pt((l, t), c, angle),
+        rotate_pt((rr, t), c, angle),
+        rotate_pt((rr, bb), c, angle),
+        rotate_pt((l, bb), c, angle),
+    ]
+}
+
+pub fn triangle_points_f32(a: (i32, i32), b: (i32, i32), angle: f32) -> [(f32, f32); 3] {
+    let r = norm_rect(a, b);
+    let l = r.x as f32;
+    let t = r.y as f32;
+    let rr = (r.x + r.width as i32) as f32;
+    let bb = (r.y + r.height as i32) as f32;
+    let c = ((l + rr) * 0.5, (t + bb) * 0.5);
+    [
+        rotate_pt(((l + rr) * 0.5, t), c, angle),
+        rotate_pt((rr, bb), c, angle),
+        rotate_pt((l, bb), c, angle),
+    ]
+}
+
+/// Snap endpoint `b` relative to anchor `a` to the nearest 45° increment (0°, 45°, 90°, ...).
+pub fn snap_angle_45(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+    let dx = (b.0 - a.0) as f32;
+    let dy = (b.1 - a.1) as f32;
+    let len = dx.hypot(dy);
+    if len < 0.5 {
+        return b;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    (
+        a.0 + (len * angle.cos()).round() as i32,
+        a.1 + (len * angle.sin()).round() as i32,
+    )
+}
+
+/// Snap `b` relative to `a` to a 1:1 square bounding box (preserving quadrant).
+pub fn snap_square(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let side = dx.abs().max(dy.abs());
+    (
+        a.0 + if dx < 0 { -side } else { side },
+        a.1 + if dy < 0 { -side } else { side },
+    )
 }
 
 pub fn norm_rect(a: (i32, i32), b: (i32, i32)) -> Region {
@@ -351,14 +479,6 @@ pub fn norm_rect(a: (i32, i32), b: (i32, i32)) -> Region {
         width: a.0.abs_diff(b.0),
         height: a.1.abs_diff(b.1),
     }
-}
-
-pub fn triangle_points(a: (i32, i32), b: (i32, i32)) -> [(i32, i32); 3] {
-    let r = norm_rect(a, b);
-    let top = (r.x + r.width as i32 / 2, r.y);
-    let br = (r.x + r.width as i32, r.y + r.height as i32);
-    let bl = (r.x, r.y + r.height as i32);
-    [top, br, bl]
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +493,7 @@ pub struct Editor {
     pub tool: Tool,
     pub shape_tool: Tool,
     pub color: Rgba,
+    pub marker_color: Rgba,
     pub width: f32,
     pub filled: bool,
     pub blur: BlurKind,
@@ -396,6 +517,7 @@ impl Default for Editor {
             tool: Tool::Arrow,
             shape_tool: Tool::Rect,
             color: PALETTE[0],
+            marker_color: MARKER_YELLOW,
             width: WIDTHS[1],
             filled: false,
             blur: BlurKind::Soft,
@@ -452,12 +574,29 @@ impl Editor {
         }
     }
 
+    pub fn active_color(&self) -> Rgba {
+        if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i))
+            && let Some(c) = shape.color()
+        {
+            return c;
+        }
+        if self.tool == Tool::Marker {
+            self.marker_color
+        } else {
+            self.color
+        }
+    }
+
     pub fn select_shape_index(&mut self, idx: Option<usize>) {
         self.selected = idx.filter(|&i| i < self.shapes.len());
         self.prop_coalesce_idx = None;
         if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i)) {
             if let Some(c) = shape.color() {
-                self.color = c;
+                if matches!(shape, Shape::Marker { .. }) {
+                    self.marker_color = c;
+                } else {
+                    self.color = c;
+                }
             }
             if let Some(w) = shape.stroke_width() {
                 self.width = w;
@@ -479,9 +618,6 @@ impl Editor {
         }
         if tool.is_shape() {
             self.shape_tool = tool;
-        }
-        if tool == Tool::Marker {
-            self.color = MARKER_YELLOW;
         }
     }
 
@@ -513,12 +649,48 @@ impl Editor {
     }
 
     pub fn apply_color(&mut self, color: Rgba) {
-        self.color = color;
         if let Some(idx) = self.selected
             && idx < self.shapes.len()
         {
+            let is_marker = matches!(self.shapes[idx], Shape::Marker { .. });
+            if is_marker {
+                self.marker_color = color;
+            } else {
+                self.color = color;
+            }
             self.record_coalesced_prop(idx);
             self.shapes[idx].set_color(color);
+        } else if self.tool == Tool::Marker {
+            self.marker_color = color;
+        } else {
+            self.color = color;
+        }
+    }
+
+    pub fn set_next_number(&mut self, n: u32) {
+        self.next_number = n.clamp(1, 999);
+    }
+
+    pub fn apply_number(&mut self, n: u32) {
+        let clamped = n.clamp(1, 999);
+        if let Some(idx) = self.selected
+            && idx < self.shapes.len()
+            && matches!(self.shapes[idx], Shape::Number { .. })
+        {
+            self.record_coalesced_prop(idx);
+            self.shapes[idx].set_number_value(clamped);
+        } else {
+            self.next_number = clamped;
+        }
+    }
+
+    pub fn reset_selected_angle(&mut self) {
+        if let Some(idx) = self.selected
+            && idx < self.shapes.len()
+            && self.shapes[idx].angle().is_some_and(|a| a.abs() > 1e-4)
+        {
+            self.record_snapshot();
+            self.shapes[idx].set_angle(0.0);
         }
     }
 
@@ -539,6 +711,7 @@ impl Editor {
 
     pub fn begin_text(&mut self, at: (i32, i32)) {
         self.editing_text_index = None;
+        self.selected = None;
         self.text_at = Some(at);
         self.text.clear();
     }
@@ -552,7 +725,6 @@ impl Editor {
             size,
         }) = self.shapes.get(idx).cloned()
         {
-            self.record_snapshot();
             self.color = color;
             self.width = (size / 5.0).clamp(1.6, 48.0);
             self.text = text;
@@ -699,7 +871,9 @@ impl Editor {
         if !self.tool.is_drag() {
             return;
         }
+        self.selected = None;
         let color = self.color;
+        let marker_color = self.marker_color;
         let width = self.width;
         let filled = self.filled;
         self.draft = Some(match self.tool {
@@ -721,6 +895,7 @@ impl Editor {
                 color,
                 width,
                 filled,
+                angle: 0.0,
             },
             Tool::Ellipse => Shape::Ellipse {
                 a: at,
@@ -728,6 +903,7 @@ impl Editor {
                 color,
                 width,
                 filled,
+                angle: 0.0,
             },
             Tool::Triangle => Shape::Triangle {
                 a: at,
@@ -735,6 +911,7 @@ impl Editor {
                 color,
                 width,
                 filled,
+                angle: 0.0,
             },
             Tool::Pen => Shape::Pen {
                 points: vec![at],
@@ -745,7 +922,7 @@ impl Editor {
                 points: vec![at],
                 color: Rgba {
                     a: MARKER_ALPHA,
-                    ..color
+                    ..marker_color
                 },
                 width: MARKER_WIDTH,
             },
@@ -758,22 +935,44 @@ impl Editor {
         });
     }
 
+    #[cfg(test)]
     pub fn extend(&mut self, at: (i32, i32)) {
+        self.extend_with_shift(at, false);
+    }
+
+    pub fn extend_with_shift(&mut self, at: (i32, i32), shift: bool) {
         match &mut self.draft {
+            Some(Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. }) => {
+                *b = if shift { snap_angle_45(*a, at) } else { at };
+            }
             Some(
-                Shape::Arrow { b, .. }
-                | Shape::Line { b, .. }
-                | Shape::Rect { b, .. }
-                | Shape::Ellipse { b, .. }
-                | Shape::Triangle { b, .. }
-                | Shape::Blur { b, .. },
-            ) => *b = at,
+                Shape::Rect { a, b, .. }
+                | Shape::Ellipse { a, b, .. }
+                | Shape::Triangle { a, b, .. },
+            ) => {
+                *b = if shift { snap_square(*a, at) } else { at };
+            }
+            Some(Shape::Blur { b, .. }) => *b = at,
             Some(Shape::Pen { points, .. } | Shape::Marker { points, .. }) => {
+                if shift && !points.is_empty() {
+                    let snapped = snap_angle_45(points[0], at);
+                    if points.len() <= 2 {
+                        if points.len() == 1 {
+                            if snapped != points[0] {
+                                points.push(snapped);
+                            }
+                        } else {
+                            points[1] = snapped;
+                        }
+                        return;
+                    }
+                }
                 if let Some(last) = points.last().copied() {
-                    let dx = at.0 - last.0;
-                    let dy = at.1 - last.1;
+                    let target = if shift { snap_angle_45(last, at) } else { at };
+                    let dx = target.0 - last.0;
+                    let dy = target.1 - last.1;
                     if dx * dx + dy * dy >= PEN_MIN_DIST2 {
-                        points.push(at);
+                        points.push(target);
                     }
                 }
             }
@@ -785,6 +984,14 @@ impl Editor {
         let Some(shape) = self.draft.take() else {
             return false;
         };
+        let auto_select = matches!(
+            shape,
+            Shape::Rect { .. }
+                | Shape::Ellipse { .. }
+                | Shape::Triangle { .. }
+                | Shape::Arrow { .. }
+                | Shape::Line { .. }
+        );
         let keep = match &shape {
             Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. } => a != b,
             Shape::Rect { a, b, .. }
@@ -799,6 +1006,9 @@ impl Editor {
         };
         if keep {
             self.push(shape);
+            if auto_select {
+                self.selected = Some(self.shapes.len() - 1);
+            }
         }
         keep
     }
@@ -827,15 +1037,20 @@ impl Editor {
         if let Some(idx) = editing_idx {
             if idx < self.shapes.len() {
                 if text.is_empty() {
+                    self.record_snapshot();
                     self.shapes.remove(idx);
                     self.selected = None;
                 } else {
-                    self.shapes[idx] = Shape::Text {
+                    let next_shape = Shape::Text {
                         at,
                         text,
                         color: self.color,
                         size: self.text_size(),
                     };
+                    if self.shapes[idx] != next_shape {
+                        self.record_snapshot();
+                        self.shapes[idx] = next_shape;
+                    }
                     self.selected = Some(idx);
                 }
             }
@@ -850,6 +1065,7 @@ impl Editor {
             color: self.color,
             size: self.text_size(),
         });
+        self.selected = Some(self.shapes.len() - 1);
     }
 }
 
@@ -936,7 +1152,7 @@ pub fn shape_bounds(shape: &Shape, text_layout: TextLayout<'_>) -> Option<Region
     }
 }
 
-fn rect_eight_handles(r: Region) -> Vec<(ShapeHandle, (i32, i32))> {
+pub fn rect_eight_handles(r: Region) -> Vec<(ShapeHandle, (i32, i32))> {
     let l = r.x;
     let t = r.y;
     let rr = r.x + r.width as i32;
@@ -955,20 +1171,53 @@ fn rect_eight_handles(r: Region) -> Vec<(ShapeHandle, (i32, i32))> {
     ]
 }
 
+/// Distance in image pixels above top-center handle where the Word-style Rotate handle sits.
+pub fn rotate_stem_px(px_to_ui: f32) -> f32 {
+    (26.0 / px_to_ui.max(0.05)).clamp(12.0, 220.0)
+}
+
+fn rotated_shape_handles(
+    r: Region,
+    angle: f32,
+    px_to_ui: f32,
+) -> Vec<(ShapeHandle, (i32, i32))> {
+    let l = r.x as f32;
+    let t = r.y as f32;
+    let rr = (r.x + r.width as i32) as f32;
+    let b = (r.y + r.height as i32) as f32;
+    let cx = (l + rr) * 0.5;
+    let cy = (t + b) * 0.5;
+    let c = (cx, cy);
+    let stem = rotate_stem_px(px_to_ui);
+    vec![
+        (ShapeHandle::Rotate, rotate_pt_i32((cx, t - stem), c, angle)),
+        (ShapeHandle::TopLeft, rotate_pt_i32((l, t), c, angle)),
+        (ShapeHandle::Top, rotate_pt_i32((cx, t), c, angle)),
+        (ShapeHandle::TopRight, rotate_pt_i32((rr, t), c, angle)),
+        (ShapeHandle::Right, rotate_pt_i32((rr, cy), c, angle)),
+        (ShapeHandle::BottomRight, rotate_pt_i32((rr, b), c, angle)),
+        (ShapeHandle::Bottom, rotate_pt_i32((cx, b), c, angle)),
+        (ShapeHandle::BottomLeft, rotate_pt_i32((l, b), c, angle)),
+        (ShapeHandle::Left, rotate_pt_i32((l, cy), c, angle)),
+    ]
+}
+
 /// Interactive handles for a selected shape.
 pub fn shape_handles(shape: &Shape, text_layout: TextLayout<'_>) -> Vec<(ShapeHandle, (i32, i32))> {
     match shape {
         Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. } => {
             vec![(ShapeHandle::Start, *a), (ShapeHandle::End, *b)]
         }
-        Shape::Rect { .. }
-        | Shape::Ellipse { .. }
-        | Shape::Triangle { .. }
-        | Shape::Blur { .. }
-        | Shape::Pen { .. }
-        | Shape::Marker { .. } => shape_bounds(shape, text_layout)
-            .map(rect_eight_handles)
-            .unwrap_or_default(),
+        Shape::Rect { a, b, angle, .. }
+        | Shape::Ellipse { a, b, angle, .. }
+        | Shape::Triangle { a, b, angle, .. } => {
+            rotated_shape_handles(norm_rect(*a, *b), *angle, text_layout.px_to_ui)
+        }
+        Shape::Blur { .. } | Shape::Pen { .. } | Shape::Marker { .. } => {
+            shape_bounds(shape, text_layout)
+                .map(rect_eight_handles)
+                .unwrap_or_default()
+        }
         Shape::Text { .. } => {
             let Some(r) = text_layout.bounds(shape) else {
                 return Vec::new();
@@ -994,45 +1243,52 @@ pub fn hit_shape_handle(
     radius: i32,
     text_layout: TextLayout<'_>,
 ) -> Option<ShapeHandle> {
-    let r2 = (radius * radius).max(16);
+    let base_r = radius.max(4);
+    let rot_r = ((base_r as f32 * 1.45).ceil() as i32).max(base_r + 3);
     shape_handles(shape, text_layout)
         .into_iter()
-        .find(|(_, (hx, hy))| {
-            let dx = p.0 - *hx;
-            let dy = p.1 - *hy;
-            dx * dx + dy * dy <= r2
+        .find(|(h, (hx, hy))| {
+            let r = if *h == ShapeHandle::Rotate {
+                rot_r
+            } else {
+                base_r
+            };
+            let dx = i64::from(p.0 - *hx);
+            let dy = i64::from(p.1 - *hy);
+            dx * dx + dy * dy <= i64::from(r) * i64::from(r)
         })
         .map(|(h, _)| h)
 }
 
-fn dist_to_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f32 {
-    let px = p.0 as f32;
-    let py = p.1 as f32;
-    let ax = a.0 as f32;
-    let ay = a.1 as f32;
-    let bx = b.0 as f32;
-    let by = b.1 as f32;
-    let vx = bx - ax;
-    let vy = by - ay;
+fn dist_to_segment_f32(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
     let len2 = vx * vx + vy * vy;
     if len2 <= 1e-4 {
-        return (px - ax).hypot(py - ay);
+        return (p.0 - a.0).hypot(p.1 - a.1);
     }
-    let t = (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0);
-    let proj_x = ax + t * vx;
-    let proj_y = ay + t * vy;
-    (px - proj_x).hypot(py - proj_y)
+    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * vx;
+    let proj_y = a.1 + t * vy;
+    (p.0 - proj_x).hypot(p.1 - proj_y)
 }
 
-fn point_in_triangle(p: (i32, i32), a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
-    let edge = |p0: (i32, i32), p1: (i32, i32), q: (i32, i32)| -> i64 {
-        i64::from(q.0 - p0.0) * i64::from(p1.1 - p0.1)
-            - i64::from(q.1 - p0.1) * i64::from(p1.0 - p0.0)
+fn dist_to_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f32 {
+    dist_to_segment_f32(
+        (p.0 as f32, p.1 as f32),
+        (a.0 as f32, a.1 as f32),
+        (b.0 as f32, b.1 as f32),
+    )
+}
+
+fn point_in_triangle_f32(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let edge = |p0: (f32, f32), p1: (f32, f32), q: (f32, f32)| -> f32 {
+        (q.0 - p0.0) * (p1.1 - p0.1) - (q.1 - p0.1) * (p1.0 - p0.0)
     };
     let w0 = edge(b, c, p);
     let w1 = edge(c, a, p);
     let w2 = edge(a, b, p);
-    (w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0)
+    (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
 }
 
 /// Hit-test shapes from top to bottom. `tolerance` is in image/canvas pixels.
@@ -1043,13 +1299,18 @@ pub fn hit_shape(
     text_layout: TextLayout<'_>,
 ) -> Option<usize> {
     let tol = tolerance.max(4.0);
+    let pf = (p.0 as f32, p.1 as f32);
     shapes.iter().enumerate().rev().find_map(|(idx, shape)| {
         let hit = match shape {
             Shape::Line { a, b, width, .. } => dist_to_segment(p, *a, *b) <= *width * 0.5 + tol,
             Shape::Arrow { a, b, width, .. } => {
                 let on_shaft = dist_to_segment(p, *a, *b) <= *width * 0.5 + tol;
-                let on_head = arrow_head(*a, *b, (*width * 4.0).max(10.0))
-                    .is_some_and(|h| point_in_triangle(p, *b, h[0], h[1]));
+                let on_head = arrow_geometry_f32(
+                    (a.0 as f32, a.1 as f32),
+                    (b.0 as f32, b.1 as f32),
+                    *width,
+                )
+                .is_some_and(|g| point_in_triangle_f32(pf, g.tip, g.wing_left, g.wing_right));
                 on_shaft || on_head
             }
             Shape::Rect {
@@ -1057,21 +1318,24 @@ pub fn hit_shape(
                 b,
                 width,
                 filled,
+                angle,
                 ..
             } => {
                 let r = norm_rect(*a, *b);
-                let l = r.x;
-                let t = r.y;
-                let rr = r.x + r.width as i32;
-                let bb = r.y + r.height as i32;
+                let l = r.x as f32;
+                let t = r.y as f32;
+                let rr = (r.x + r.width as i32) as f32;
+                let bb = (r.y + r.height as i32) as f32;
+                let c = ((l + rr) * 0.5, (t + bb) * 0.5);
+                let lp = rotate_pt(pf, c, -*angle);
                 if *filled {
-                    p.0 >= l && p.0 <= rr && p.1 >= t && p.1 <= bb
+                    lp.0 >= l && lp.0 <= rr && lp.1 >= t && lp.1 <= bb
                 } else {
                     let band = *width * 0.5 + tol;
-                    dist_to_segment(p, (l, t), (rr, t)) <= band
-                        || dist_to_segment(p, (rr, t), (rr, bb)) <= band
-                        || dist_to_segment(p, (rr, bb), (l, bb)) <= band
-                        || dist_to_segment(p, (l, bb), (l, t)) <= band
+                    dist_to_segment_f32(lp, (l, t), (rr, t)) <= band
+                        || dist_to_segment_f32(lp, (rr, t), (rr, bb)) <= band
+                        || dist_to_segment_f32(lp, (rr, bb), (l, bb)) <= band
+                        || dist_to_segment_f32(lp, (l, bb), (l, t)) <= band
                 }
             }
             Shape::Ellipse {
@@ -1079,6 +1343,7 @@ pub fn hit_shape(
                 b,
                 width,
                 filled,
+                angle,
                 ..
             } => {
                 let r = norm_rect(*a, *b);
@@ -1086,8 +1351,9 @@ pub fn hit_shape(
                 let ry = (r.height as f32 * 0.5).max(1.0);
                 let cx = r.x as f32 + rx;
                 let cy = r.y as f32 + ry;
-                let nx = (p.0 as f32 - cx) / rx;
-                let ny = (p.1 as f32 - cy) / ry;
+                let lp = rotate_pt(pf, (cx, cy), -*angle);
+                let nx = (lp.0 - cx) / rx;
+                let ny = (lp.1 - cy) / ry;
                 let dist_norm = (nx * nx + ny * ny).sqrt();
                 if *filled {
                     dist_norm <= 1.0 + tol / rx.min(ry)
@@ -1100,14 +1366,15 @@ pub fn hit_shape(
                 b,
                 width,
                 filled,
+                angle,
                 ..
             } => {
-                let pts = triangle_points(*a, *b);
+                let pts = triangle_points_f32(*a, *b, *angle);
                 let band = *width * 0.5 + tol;
-                let on_edge = dist_to_segment(p, pts[0], pts[1]) <= band
-                    || dist_to_segment(p, pts[1], pts[2]) <= band
-                    || dist_to_segment(p, pts[2], pts[0]) <= band;
-                on_edge || (*filled && point_in_triangle(p, pts[0], pts[1], pts[2]))
+                let on_edge = dist_to_segment_f32(pf, pts[0], pts[1]) <= band
+                    || dist_to_segment_f32(pf, pts[1], pts[2]) <= band
+                    || dist_to_segment_f32(pf, pts[2], pts[0]) <= band;
+                on_edge || (*filled && point_in_triangle_f32(pf, pts[0], pts[1], pts[2]))
             }
             Shape::Pen { points, width, .. } | Shape::Marker { points, width, .. } => {
                 let band = *width * 0.5 + tol;
@@ -1200,13 +1467,79 @@ fn resize_region_by_handle(
             b += dy;
         }
         ShapeHandle::Left => l += dx,
-        ShapeHandle::Start | ShapeHandle::End => {}
+        ShapeHandle::Start | ShapeHandle::End | ShapeHandle::Rotate => {}
     }
     let min_x = l.min(rr);
     let max_x = l.max(rr).max(min_x + 4);
     let min_y = t.min(b);
     let max_y = t.max(b).max(min_y + 4);
     ((min_x, min_y), (max_x, max_y))
+}
+
+fn resize_rotated_region(
+    r: Region,
+    angle: f32,
+    handle: ShapeHandle,
+    dx: i32,
+    dy: i32,
+) -> ((i32, i32), (i32, i32)) {
+    if angle.abs() < 1e-5 {
+        return resize_region_by_handle(r, handle, dx, dy);
+    }
+    let (sin, cos) = (-angle).sin_cos();
+    let ldx = dx as f32 * cos - dy as f32 * sin;
+    let ldy = dx as f32 * sin + dy as f32 * cos;
+    let old_l = r.x as f32;
+    let old_rr = (r.x + r.width as i32) as f32;
+    let old_t = r.y as f32;
+    let old_b = (r.y + r.height as i32) as f32;
+    let old_cx = (old_l + old_rr) * 0.5;
+    let old_cy = (old_t + old_b) * 0.5;
+    let (mut l, mut rr, mut t, mut b) = (old_l, old_rr, old_t, old_b);
+    match handle {
+        ShapeHandle::TopLeft => {
+            l += ldx;
+            t += ldy;
+        }
+        ShapeHandle::Top => t += ldy,
+        ShapeHandle::TopRight => {
+            rr += ldx;
+            t += ldy;
+        }
+        ShapeHandle::Right => rr += ldx,
+        ShapeHandle::BottomRight => {
+            rr += ldx;
+            b += ldy;
+        }
+        ShapeHandle::Bottom => b += ldy,
+        ShapeHandle::BottomLeft => {
+            l += ldx;
+            b += ldy;
+        }
+        ShapeHandle::Left => l += ldx,
+        ShapeHandle::Start | ShapeHandle::End | ShapeHandle::Rotate => {}
+    }
+    let new_min_x = l.min(rr);
+    let new_max_x = l.max(rr).max(new_min_x + 4.0);
+    let new_min_y = t.min(b);
+    let new_max_y = t.max(b).max(new_min_y + 4.0);
+    let new_w = new_max_x - new_min_x;
+    let new_h = new_max_y - new_min_y;
+    let shift_lx = (new_min_x + new_max_x) * 0.5 - old_cx;
+    let shift_ly = (new_min_y + new_max_y) * 0.5 - old_cy;
+    let (sin_f, cos_f) = angle.sin_cos();
+    let new_cx = old_cx + shift_lx * cos_f - shift_ly * sin_f;
+    let new_cy = old_cy + shift_lx * sin_f + shift_ly * cos_f;
+    (
+        (
+            (new_cx - new_w * 0.5).round() as i32,
+            (new_cy - new_h * 0.5).round() as i32,
+        ),
+        (
+            (new_cx + new_w * 0.5).round() as i32,
+            (new_cy + new_h * 0.5).round() as i32,
+        ),
+    )
 }
 
 /// Non-destructively derive a resized shape from `origin` and pointer delta.
@@ -1217,25 +1550,41 @@ pub fn resize_shape_from_origin(
     current_mouse: (i32, i32),
     text_layout: TextLayout<'_>,
 ) -> Shape {
+    resize_shape_from_origin_opts(origin, handle, start_mouse, current_mouse, text_layout, false)
+}
+
+pub fn resize_shape_from_origin_opts(
+    origin: &Shape,
+    handle: ShapeHandle,
+    start_mouse: (i32, i32),
+    current_mouse: (i32, i32),
+    text_layout: TextLayout<'_>,
+    shift: bool,
+) -> Shape {
     let dx = current_mouse.0 - start_mouse.0;
     let dy = current_mouse.1 - start_mouse.1;
     let mut out = origin.clone();
     match &mut out {
         Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. } => match handle {
             ShapeHandle::Start => {
-                a.0 += dx;
-                a.1 += dy;
+                let target = (a.0 + dx, a.1 + dy);
+                *a = if shift { snap_angle_45(*b, target) } else { target };
             }
             ShapeHandle::End => {
-                b.0 += dx;
-                b.1 += dy;
+                let target = (b.0 + dx, b.1 + dy);
+                *b = if shift { snap_angle_45(*a, target) } else { target };
             }
             _ => {}
         },
-        Shape::Rect { a, b, .. }
-        | Shape::Ellipse { a, b, .. }
-        | Shape::Triangle { a, b, .. }
-        | Shape::Blur { a, b, .. } => {
+        Shape::Rect { a, b, angle, .. }
+        | Shape::Ellipse { a, b, angle, .. }
+        | Shape::Triangle { a, b, angle, .. } => {
+            let r = norm_rect(*a, *b);
+            let (na, nb) = resize_rotated_region(r, *angle, handle, dx, dy);
+            *a = na;
+            *b = nb;
+        }
+        Shape::Blur { a, b, .. } => {
             let r = norm_rect(*a, *b);
             let (na, nb) = resize_region_by_handle(r, handle, dx, dy);
             *a = na;
@@ -1322,30 +1671,43 @@ pub fn toolbar_anchor(
     }
 }
 
-pub fn arrow_head(a: (i32, i32), b: (i32, i32), length: f32) -> Option<[(i32, i32); 2]> {
-    let dx = (b.0 - a.0) as f32;
-    let dy = (b.1 - a.1) as f32;
+#[derive(Clone, Copy, Debug)]
+pub struct ArrowGeometry {
+    pub tip: (f32, f32),
+    pub wing_left: (f32, f32),
+    pub wing_right: (f32, f32),
+    pub shaft_end: Option<(f32, f32)>,
+}
+
+/// High-precision floating-point arrow geometry.
+/// Shaft terminates cleanly inside the arrowhead base so it never protrudes past the sides or tip.
+pub fn arrow_geometry_f32(a: (f32, f32), b: (f32, f32), width: f32) -> Option<ArrowGeometry> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
     let len = dx.hypot(dy);
-    if len < 1.0 {
+    if len < 0.5 {
         return None;
     }
     let ux = dx / len;
     let uy = dy / len;
     let px = -uy;
     let py = ux;
-    let spread = length * 0.45;
-    let base_x = b.0 as f32 - ux * length;
-    let base_y = b.1 as f32 - uy * length;
-    Some([
-        (
-            (base_x + px * spread).round() as i32,
-            (base_y + py * spread).round() as i32,
-        ),
-        (
-            (base_x - px * spread).round() as i32,
-            (base_y - py * spread).round() as i32,
-        ),
-    ])
+    let desired_head = (width * 3.8).max(11.0);
+    let head_len = desired_head.min(len);
+    let half_w = (head_len * 0.44).max(width * 1.1);
+    let base_x = b.0 - ux * head_len;
+    let base_y = b.1 - uy * head_len;
+    let wing_left = (base_x + px * half_w, base_y + py * half_w);
+    let wing_right = (base_x - px * half_w, base_y - py * half_w);
+    let stop_back = head_len * 0.82;
+    let shaft_end =
+        (len > stop_back + width * 0.5).then_some((b.0 - ux * stop_back, b.1 - uy * stop_back));
+    Some(ArrowGeometry {
+        tip: b,
+        wing_left,
+        wing_right,
+        shaft_end,
+    })
 }
 
 pub fn box_blur(bgra: &mut [u8], width: usize, height: usize, radius: usize) {
@@ -1559,14 +1921,21 @@ fn apply_shapes(
                 let a = map(*a);
                 let b = map(*b);
                 let stroke = thick(*w);
-                stroke_line(bgra, width, height, a, b, *color, stroke);
-                let head = if scale == 1 {
-                    (*w * 4.0).max(10.0)
-                } else {
-                    (stroke * 4.0).max(2.0)
-                };
-                if let Some(head) = arrow_head(a, b, head) {
-                    fill_triangle(bgra, width, height, b, head[0], head[1], *color);
+                let af = (a.0 as f32, a.1 as f32);
+                let bf = (b.0 as f32, b.1 as f32);
+                if let Some(g) = arrow_geometry_f32(af, bf, stroke) {
+                    if let Some(shaft_end) = g.shaft_end {
+                        stroke_line_f32(bgra, width, height, af, shaft_end, *color, stroke, false);
+                    }
+                    fill_triangle_f32_aa(
+                        bgra,
+                        width,
+                        height,
+                        g.tip,
+                        g.wing_left,
+                        g.wing_right,
+                        *color,
+                    );
                 }
             }
             Shape::Rect {
@@ -1575,12 +1944,19 @@ fn apply_shapes(
                 color,
                 width: w,
                 filled,
+                angle,
             } => {
                 let r = norm_rect(map(*a), map(*b));
-                if *filled {
-                    fill_rect(bgra, width, height, r, *color);
+                if angle.abs() < 1e-4 {
+                    if *filled {
+                        fill_rect(bgra, width, height, r, *color);
+                    } else {
+                        stroke_rect(bgra, width, height, r, *color, thick(*w));
+                    }
+                } else if *filled {
+                    fill_rect_rotated(bgra, width, height, r, *angle, *color);
                 } else {
-                    stroke_rect(bgra, width, height, r, *color, thick(*w));
+                    stroke_rect_rotated(bgra, width, height, r, *angle, *color, thick(*w));
                 }
             }
             Shape::Ellipse {
@@ -1589,12 +1965,19 @@ fn apply_shapes(
                 color,
                 width: w,
                 filled,
+                angle,
             } => {
                 let r = norm_rect(map(*a), map(*b));
-                if *filled {
-                    fill_ellipse(bgra, width, height, r, *color);
+                if angle.abs() < 1e-4 {
+                    if *filled {
+                        fill_ellipse(bgra, width, height, r, *color);
+                    } else {
+                        stroke_ellipse(bgra, width, height, r, *color, thick(*w));
+                    }
+                } else if *filled {
+                    fill_ellipse_rotated(bgra, width, height, r, *angle, *color);
                 } else {
-                    stroke_ellipse(bgra, width, height, r, *color, thick(*w));
+                    stroke_ellipse_rotated(bgra, width, height, r, *angle, *color, thick(*w));
                 }
             }
             Shape::Triangle {
@@ -1603,15 +1986,16 @@ fn apply_shapes(
                 color,
                 width: w,
                 filled,
+                angle,
             } => {
-                let pts = triangle_points(map(*a), map(*b));
+                let pts = triangle_points_f32(map(*a), map(*b), *angle);
                 if *filled {
-                    fill_triangle(bgra, width, height, pts[0], pts[1], pts[2], *color);
+                    fill_triangle_f32_aa(bgra, width, height, pts[0], pts[1], pts[2], *color);
                 } else {
                     let stroke = thick(*w);
-                    stroke_line(bgra, width, height, pts[0], pts[1], *color, stroke);
-                    stroke_line(bgra, width, height, pts[1], pts[2], *color, stroke);
-                    stroke_line(bgra, width, height, pts[2], pts[0], *color, stroke);
+                    stroke_line_f32(bgra, width, height, pts[0], pts[1], *color, stroke, true);
+                    stroke_line_f32(bgra, width, height, pts[1], pts[2], *color, stroke, true);
+                    stroke_line_f32(bgra, width, height, pts[2], pts[0], *color, stroke, true);
                 }
             }
             Shape::Pen {
@@ -1847,22 +2231,45 @@ fn stroke_line(
     color: Rgba,
     thick: f32,
 ) {
+    stroke_line_f32(
+        bgra,
+        width,
+        height,
+        (a.0 as f32, a.1 as f32),
+        (b.0 as f32, b.1 as f32),
+        color,
+        thick,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_line_f32(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    a: (f32, f32),
+    b: (f32, f32),
+    color: Rgba,
+    thick: f32,
+    round_end_b: bool,
+) {
     if width <= 0 || height <= 0 || color.a == 0 {
         return;
     }
     let r = (thick * 0.5).max(0.5);
-    let pad = r.ceil() as i32 + 1;
-    let x0 = (a.0.min(b.0) - pad).max(0);
-    let y0 = (a.1.min(b.1) - pad).max(0);
-    let x1 = (a.0.max(b.0) + pad).min(width - 1);
-    let y1 = (a.1.max(b.1) + pad).min(height - 1);
+    let pad = r.ceil() as i32 + 2;
+    let x0 = (a.0.min(b.0).floor() as i32 - pad).max(0);
+    let y0 = (a.1.min(b.1).floor() as i32 - pad).max(0);
+    let x1 = (a.0.max(b.0).ceil() as i32 + pad).min(width - 1);
+    let y1 = (a.1.max(b.1).ceil() as i32 + pad).min(height - 1);
     if x1 < x0 || y1 < y0 {
         return;
     }
-    let ax = a.0 as f32;
-    let ay = a.1 as f32;
-    let vx = (b.0 - a.0) as f32;
-    let vy = (b.1 - a.1) as f32;
+    let ax = a.0;
+    let ay = a.1;
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
     let len2 = vx * vx + vy * vy;
     let r_outer = r + 0.5;
     let r_inner = (r - 0.5).max(0.0);
@@ -1875,7 +2282,11 @@ fn stroke_line(
             let d2 = if len2 <= 1e-5 {
                 (px - ax) * (px - ax) + (py - ay) * (py - ay)
             } else {
-                let t = (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0);
+                let raw_t = ((px - ax) * vx + (py - ay) * vy) / len2;
+                if !round_end_b && raw_t > 1.0 {
+                    continue;
+                }
+                let t = raw_t.clamp(0.0, 1.0);
                 let dx = px - (ax + t * vx);
                 let dy = py - (ay + t * vy);
                 dx * dx + dy * dy
@@ -1893,6 +2304,117 @@ fn stroke_line(
     }
 }
 
+/// Rasterize a highlighter polyline into a single-pass anti-aliased RGBA image.
+/// Guarantees uniform translucency (zero dark overlaps) and zero miter artifacts on tight/tiny shapes.
+pub fn rasterize_marker_rgba(
+    points: &[(i32, i32)],
+    color: Rgba,
+    thick: f32,
+    max_dim: u32,
+) -> Option<(Region, [usize; 2], Vec<egui::Color32>)> {
+    if points.is_empty() || color.a == 0 {
+        return None;
+    }
+    let r = (thick * 0.5).max(0.5);
+    let pad = r.ceil() as i32 + 2;
+    let (mut min_x, mut min_y) = points[0];
+    let (mut max_x, mut max_y) = points[0];
+    for p in points {
+        min_x = min_x.min(p.0);
+        min_y = min_y.min(p.1);
+        max_x = max_x.max(p.0);
+        max_y = max_y.max(p.1);
+    }
+    let x0 = min_x - pad;
+    let y0 = min_y - pad;
+    let ww = (max_x - min_x + 2 * pad + 1).max(1) as u32;
+    let wh = (max_y - min_y + 2 * pad + 1).max(1) as u32;
+    let scale = (max_dim as f32 / ww.max(wh) as f32).min(1.0);
+    let mw = ((ww as f32 * scale).ceil() as usize).max(1);
+    let mh = ((wh as f32 * scale).ceil() as usize).max(1);
+    let s = (mw as f32 / ww as f32).min(mh as f32 / wh as f32);
+
+    let mut mask = vec![0u8; mw * mh];
+    let rs = (r * s).max(0.5);
+    let aa = 0.65_f32;
+    let r_outer = rs + aa;
+    let r_inner = (rs - aa).max(0.0);
+    let r_outer2 = r_outer * r_outer;
+    let r_inner2 = r_inner * r_inner;
+    let inv_aa = 1.0 / (r_outer - r_inner).max(1e-4);
+
+    let mut stamp_seg = |p0: (i32, i32), p1: (i32, i32)| {
+        let ax = (p0.0 - x0) as f32 * s;
+        let ay = (p0.1 - y0) as f32 * s;
+        let bx = (p1.0 - x0) as f32 * s;
+        let by = (p1.1 - y0) as f32 * s;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let sx0 = ((ax.min(bx) - r_outer - 1.0).floor() as isize).max(0) as usize;
+        let sy0 = ((ay.min(by) - r_outer - 1.0).floor() as isize).max(0) as usize;
+        let sx1 = ((ax.max(bx) + r_outer + 1.0).ceil() as isize).min(mw as isize) as usize;
+        let sy1 = ((ay.max(by) + r_outer + 1.0).ceil() as isize).min(mh as isize) as usize;
+        for y in sy0..sy1 {
+            let py = y as f32 + 0.5;
+            let row = y * mw;
+            for x in sx0..sx1 {
+                let px = x as f32 + 0.5;
+                let d2 = if len2 <= 1e-5 {
+                    let dx = px - ax;
+                    let dy = py - ay;
+                    dx * dx + dy * dy
+                } else {
+                    let t = (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0);
+                    let dx = px - (ax + t * vx);
+                    let dy = py - (ay + t * vy);
+                    dx * dx + dy * dy
+                };
+                if d2 <= r_outer2 {
+                    let cov = if d2 <= r_inner2 {
+                        255u8
+                    } else {
+                        ((r_outer - d2.sqrt()) * inv_aa * 255.0)
+                            .clamp(0.0, 255.0)
+                            .round() as u8
+                    };
+                    let slot = &mut mask[row + x];
+                    if cov > *slot {
+                        *slot = cov;
+                    }
+                }
+            }
+        }
+    };
+
+    if points.len() == 1 {
+        stamp_seg(points[0], points[0]);
+    } else {
+        for pair in points.windows(2) {
+            stamp_seg(pair[0], pair[1]);
+        }
+    }
+
+    let pixels: Vec<egui::Color32> = mask
+        .into_iter()
+        .map(|cov| {
+            let a = ((u32::from(color.a) * u32::from(cov) + 127) / 255) as u8;
+            egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, a)
+        })
+        .collect();
+
+    Some((
+        Region {
+            x: x0,
+            y: y0,
+            width: ww,
+            height: wh,
+        },
+        [mw, mh],
+        pixels,
+    ))
+}
+
 fn stroke_marker(
     bgra: &mut [u8],
     width: i32,
@@ -1905,8 +2427,12 @@ fn stroke_marker(
         return;
     }
     let r = (thick * 0.5).max(0.5);
-    let r2 = r * r;
-    let pad = r.ceil() as i32 + 1;
+    let r_outer = r + 0.5;
+    let r_inner = (r - 0.5).max(0.0);
+    let r_outer2 = r_outer * r_outer;
+    let r_inner2 = r_inner * r_inner;
+    let inv_aa = 1.0 / (r_outer - r_inner).max(1e-4);
+    let pad = r.ceil() as i32 + 2;
     let (mut min_x, mut min_y) = points[0];
     let (mut max_x, mut max_y) = points[0];
     for p in points {
@@ -1925,44 +2451,68 @@ fn stroke_marker(
     let pw = (x1 - x0) as usize;
     let ph = (y1 - y0) as usize;
     let mut mask = vec![0u8; pw * ph];
-    {
-        let mut stamp = |p: (i32, i32)| {
-            let cx = p.0 - x0;
-            let cy = p.1 - y0;
-            for y in (cy - pad).max(0)..(cy + pad + 1).min(ph as i32) {
-                for x in (cx - pad).max(0)..(cx + pad + 1).min(pw as i32) {
-                    let dx = x - cx;
-                    let dy = y - cy;
-                    if (dx * dx + dy * dy) as f32 <= r2 {
-                        mask[y as usize * pw + x as usize] = 255;
+    let mut stamp_seg = |p0: (i32, i32), p1: (i32, i32)| {
+        let ax = (p0.0 - x0) as f32;
+        let ay = (p0.1 - y0) as f32;
+        let bx = (p1.0 - x0) as f32;
+        let by = (p1.1 - y0) as f32;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let sx0 = ((ax.min(bx) - r_outer - 1.0).floor() as isize).max(0) as usize;
+        let sy0 = ((ay.min(by) - r_outer - 1.0).floor() as isize).max(0) as usize;
+        let sx1 = ((ax.max(bx) + r_outer + 1.0).ceil() as isize).min(pw as isize) as usize;
+        let sy1 = ((ay.max(by) + r_outer + 1.0).ceil() as isize).min(ph as isize) as usize;
+        for y in sy0..sy1 {
+            let py = y as f32;
+            let row = y * pw;
+            for x in sx0..sx1 {
+                let px = x as f32;
+                let d2 = if len2 <= 1e-5 {
+                    let dx = px - ax;
+                    let dy = py - ay;
+                    dx * dx + dy * dy
+                } else {
+                    let t = (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0);
+                    let dx = px - (ax + t * vx);
+                    let dy = py - (ay + t * vy);
+                    dx * dx + dy * dy
+                };
+                if d2 <= r_outer2 {
+                    let cov = if d2 <= r_inner2 {
+                        255u8
+                    } else {
+                        ((r_outer - d2.sqrt()) * inv_aa * 255.0)
+                            .clamp(0.0, 255.0)
+                            .round() as u8
+                    };
+                    let slot = &mut mask[row + x];
+                    if cov > *slot {
+                        *slot = cov;
                     }
                 }
             }
-        };
-        for p in points {
-            stamp(*p);
         }
+    };
+    if points.len() == 1 {
+        stamp_seg(points[0], points[0]);
+    } else {
         for pair in points.windows(2) {
-            let dx = pair[1].0 - pair[0].0;
-            let dy = pair[1].1 - pair[0].1;
-            let steps = dx.abs().max(dy.abs()).max(1);
-            for step in 0..=steps {
-                let t = step as f32 / steps as f32;
-                stamp((
-                    (pair[0].0 as f32 + dx as f32 * t).round() as i32,
-                    (pair[0].1 as f32 + dy as f32 * t).round() as i32,
-                ));
-            }
+            stamp_seg(pair[0], pair[1]);
         }
     }
-    let a = u32::from(color.a);
-    let inv = 255 - a;
     let src = [color.b, color.g, color.r];
     for y in 0..ph {
         for x in 0..pw {
-            if mask[y * pw + x] == 0 {
+            let cov = mask[y * pw + x];
+            if cov == 0 {
                 continue;
             }
+            let a = (u32::from(color.a) * u32::from(cov) + 127) / 255;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
             let i = ((y0 as usize + y) * width as usize + (x0 as usize + x)) * 4;
             for c in 0..3 {
                 bgra[i + c] = ((u32::from(src[c]) * a + u32::from(bgra[i + c]) * inv) / 255) as u8;
@@ -2058,23 +2608,223 @@ fn fill_circle(bgra: &mut [u8], width: i32, height: i32, c: (i32, i32), radius: 
     }
 }
 
-fn fill_triangle(
+fn rotated_region_aabb(r: Region, angle: f32, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    let corners = rect_corners_f32(
+        (r.x, r.y),
+        (r.x + r.width as i32, r.y + r.height as i32),
+        angle,
+    );
+    let min_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32
+        - 2;
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32
+        + 2;
+    let min_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32
+        - 2;
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32
+        + 2;
+    let x0 = min_x.max(0);
+    let y0 = min_y.max(0);
+    let x1 = max_x.min(width - 1);
+    let y1 = max_y.min(height - 1);
+    (x1 >= x0 && y1 >= y0).then_some((x0, y0, x1, y1))
+}
+
+fn fill_rect_rotated(
     bgra: &mut [u8],
     width: i32,
     height: i32,
-    a: (i32, i32),
-    b: (i32, i32),
-    c: (i32, i32),
+    r: Region,
+    angle: f32,
     color: Rgba,
 ) {
-    let min_x = a.0.min(b.0).min(c.0).max(0);
-    let max_x = a.0.max(b.0).max(c.0).min(width - 1);
-    let min_y = a.1.min(b.1).min(c.1).max(0);
-    let max_y = a.1.max(b.1).max(c.1).min(height - 1);
+    let Some((x0, y0, x1, y1)) = rotated_region_aabb(r, angle, width, height) else {
+        return;
+    };
+    let hx = r.width as f32 * 0.5;
+    let hy = r.height as f32 * 0.5;
+    let cx = r.x as f32 + hx;
+    let cy = r.y as f32 + hy;
+    let (sin, cos) = (-angle).sin_cos();
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let lx = (dx * cos - dy * sin).abs() - hx;
+            let ly = (dx * sin + dy * cos).abs() - hy;
+            let sd = lx.max(0.0).hypot(ly.max(0.0)) + lx.max(ly).min(0.0);
+            if sd <= 0.5 {
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                put_coverage(bgra, width, height, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn stroke_rect_rotated(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    r: Region,
+    angle: f32,
+    color: Rgba,
+    thick: f32,
+) {
+    let Some((x0, y0, x1, y1)) = rotated_region_aabb(r, angle, width, height) else {
+        return;
+    };
+    let hx = r.width as f32 * 0.5;
+    let hy = r.height as f32 * 0.5;
+    let cx = r.x as f32 + hx;
+    let cy = r.y as f32 + hy;
+    let t = thick.max(1.0);
+    let ihx = (hx - t).max(0.0);
+    let ihy = (hy - t).max(0.0);
+    let (sin, cos) = (-angle).sin_cos();
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let ax = (dx * cos - dy * sin).abs();
+            let ay = (dx * sin + dy * cos).abs();
+            let ox = ax - hx;
+            let oy = ay - hy;
+            let sd_outer = ox.max(0.0).hypot(oy.max(0.0)) + ox.max(oy).min(0.0);
+            if sd_outer > 0.5 {
+                continue;
+            }
+            let cov = if ihx <= 0.0 || ihy <= 0.0 {
+                (0.5 - sd_outer).clamp(0.0, 1.0)
+            } else {
+                let ix = ax - ihx;
+                let iy = ay - ihy;
+                let sd_inner = ix.max(0.0).hypot(iy.max(0.0)) + ix.max(iy).min(0.0);
+                let sd_band = sd_outer.max(-sd_inner);
+                (0.5 - sd_band).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                put_coverage(bgra, width, height, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn fill_ellipse_rotated(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    r: Region,
+    angle: f32,
+    color: Rgba,
+) {
+    if r.width < 2 || r.height < 2 {
+        return;
+    }
+    let Some((x0, y0, x1, y1)) = rotated_region_aabb(r, angle, width, height) else {
+        return;
+    };
+    let rx = r.width as f32 * 0.5;
+    let ry = r.height as f32 * 0.5;
+    let cx = r.x as f32 + rx;
+    let cy = r.y as f32 + ry;
+    let min_r = rx.min(ry).max(1.0);
+    let (sin, cos) = (-angle).sin_cos();
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let lx = (dx * cos - dy * sin) / rx;
+            let ly = (dx * sin + dy * cos) / ry;
+            let d = (lx * lx + ly * ly).sqrt();
+            let sd = (d - 1.0) * min_r;
+            if sd <= 0.5 {
+                put_coverage(bgra, width, height, x, y, color, (0.5 - sd).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
+fn stroke_ellipse_rotated(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    r: Region,
+    angle: f32,
+    color: Rgba,
+    thick: f32,
+) {
+    if r.width < 2 || r.height < 2 {
+        return;
+    }
+    let Some((x0, y0, x1, y1)) = rotated_region_aabb(r, angle, width, height) else {
+        return;
+    };
+    let rx = r.width as f32 * 0.5;
+    let ry = r.height as f32 * 0.5;
+    let cx = r.x as f32 + rx;
+    let cy = r.y as f32 + ry;
+    let min_r = rx.min(ry).max(1.0);
+    let half_t = thick.max(1.0) * 0.5;
+    let (sin, cos) = (-angle).sin_cos();
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let lx = (dx * cos - dy * sin) / rx;
+            let ly = (dx * sin + dy * cos) / ry;
+            let d = (lx * lx + ly * ly).sqrt();
+            let sd = ((d - 1.0).abs() * min_r) - half_t;
+            if sd <= 0.5 {
+                put_coverage(bgra, width, height, x, y, color, (0.5 - sd).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
+fn fill_triangle_f32_aa(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    color: Rgba,
+) {
+    let min_x = (a.0.min(b.0).min(c.0).floor() as i32 - 1).max(0);
+    let max_x = (a.0.max(b.0).max(c.0).ceil() as i32 + 1).min(width - 1);
+    let min_y = (a.1.min(b.1).min(c.1).floor() as i32 - 1).max(0);
+    let max_y = (a.1.max(b.1).max(c.1).ceil() as i32 + 1).min(height - 1);
+    if max_x < min_x || max_y < min_y {
+        return;
+    }
     for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
         for x in min_x..=max_x {
-            if point_in_triangle((x, y), a, b, c) {
-                put(bgra, width, height, x, y, color);
+            let px = x as f32 + 0.5;
+            let p = (px, py);
+            let inside = point_in_triangle_f32(p, a, b, c);
+            let edge_d = dist_to_segment_f32(p, a, b)
+                .min(dist_to_segment_f32(p, b, c))
+                .min(dist_to_segment_f32(p, c, a));
+            let sd = if inside { -edge_d } else { edge_d };
+            if sd <= 0.5 {
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                put_coverage(bgra, width, height, x, y, color, cov);
             }
         }
     }
@@ -2260,6 +3010,7 @@ mod tests {
             color: Rgba::rgb(0, 255, 0),
             width: 3.0,
             filled: false,
+            angle: 0.0,
         });
 
         // Hit-test line and rect edge
@@ -2310,18 +3061,22 @@ mod tests {
     }
 
     #[test]
-    fn selecting_marker_switches_to_yellow() {
+    fn selecting_marker_preserves_main_color_and_uses_marker_color() {
         let mut ed = Editor::default();
+        let initial = ed.color;
         ed.select_tool(Tool::Marker);
-        assert_eq!(ed.color, MARKER_YELLOW);
         assert_eq!(ed.tool, Tool::Marker);
+        assert_eq!(ed.active_color(), MARKER_YELLOW);
+        assert_eq!(ed.color, initial, "main tool color must not be overwritten");
+        ed.select_tool(Tool::Arrow);
+        assert_eq!(ed.active_color(), initial, "switching back restores previous color");
     }
 
     #[test]
     fn marker_is_wide_and_translucent() {
         let mut ed = Editor {
             tool: Tool::Marker,
-            color: MARKER_YELLOW,
+            marker_color: MARKER_YELLOW,
             ..Editor::default()
         };
         ed.begin((10, 10));
@@ -2615,5 +3370,145 @@ mod tests {
         .unwrap();
         assert_eq!(sz, [2, 2]);
         assert_eq!(&cropped[4..8], &[0, 0, 200, 255]);
+    }
+
+    #[test]
+    fn arrow_shaft_stops_inside_head_and_never_protrudes_past_tip() {
+        for width in [2.0_f32, 6.0, 14.0] {
+            let g = arrow_geometry_f32((10.0, 50.0), (150.0, 50.0), width).unwrap();
+            let shaft_end = g.shaft_end.expect("long arrow has shaft");
+            assert!(
+                shaft_end.0 < g.tip.0 - width,
+                "shaft must terminate well behind the arrow tip"
+            );
+            assert!(
+                point_in_triangle_f32(shaft_end, g.tip, g.wing_left, g.wing_right),
+                "shaft end must lie strictly inside arrowhead triangle"
+            );
+            // Symmetric wings on horizontal arrow
+            assert!((g.wing_left.0 - g.wing_right.0).abs() < 1e-4);
+            assert!(((g.wing_left.1 + g.wing_right.1) * 0.5 - g.tip.1).abs() < 1e-4);
+        }
+        // Very short thick arrow should not emit a protruding shaft
+        let short = arrow_geometry_f32((10.0, 10.0), (20.0, 10.0), 14.0).unwrap();
+        assert!(short.shaft_end.is_none());
+    }
+
+    #[test]
+    fn shift_snaps_lines_to_45_deg_increments_and_shapes_to_squares() {
+        assert_eq!(snap_angle_45((100, 100), (200, 106)), (200, 100));
+        assert_eq!(snap_angle_45((100, 100), (105, 200)), (100, 200));
+        let diag = snap_angle_45((100, 100), (180, 175));
+        assert_eq!(diag.0 - 100, diag.1 - 100);
+        assert_eq!(snap_square((10, 20), (60, 40)), (60, 70));
+
+        let mut ed = Editor {
+            tool: Tool::Line,
+            ..Editor::default()
+        };
+        ed.begin((50, 50));
+        ed.extend_with_shift((150, 58), true);
+        assert!(matches!(ed.draft, Some(Shape::Line { b: (150, 50), .. })));
+    }
+
+    #[test]
+    fn rotated_rect_exposes_rotate_handle_hits_rotated_edges_and_bakes() {
+        let ctx = egui::Context::default();
+        let layout = TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let rect = Shape::Rect {
+            a: (40, 40),
+            b: (120, 80),
+            color: Rgba::rgb(255, 0, 0),
+            width: 4.0,
+            filled: true,
+            angle: std::f32::consts::FRAC_PI_2, // 90 deg rotation -> becomes 40x80 tall centered at (80, 60)
+        };
+        let handles = shape_handles(&rect, layout);
+        assert!(handles.iter().any(|(h, _)| *h == ShapeHandle::Rotate));
+        // Point at (80, 95) is outside unrotated (40..120, 40..80), but INSIDE 90-deg rotated rect (60..100, 20..100)!
+        assert_eq!(
+            hit_shape(std::slice::from_ref(&rect), (80, 95), 2.0, layout),
+            Some(0)
+        );
+        // Point at (45, 60) was inside unrotated rect, now OUTSIDE 90-deg rotated rect!
+        assert_eq!(
+            hit_shape(std::slice::from_ref(&rect), (45, 60), 2.0, layout),
+            None
+        );
+
+        let mut bgra = vec![0u8; 160 * 140 * 4];
+        bake(
+            &mut bgra,
+            Region {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 140,
+            },
+            &[rect],
+        );
+        let px_in = (95 * 160 + 80) * 4;
+        let px_out = (60 * 160 + 45) * 4;
+        assert!(bgra[px_in + 2] > 200, "rotated pixel must be red");
+        assert_eq!(bgra[px_out + 2], 0, "unrotated area outside must stay empty");
+    }
+
+    #[test]
+    fn tiny_marker_rasterizes_uniformly_without_dark_overdraw() {
+        // Tiny dense spiral/scribble with self-overlaps
+        let pts = vec![(20, 20), (22, 20), (22, 22), (20, 22), (20, 20), (21, 21)];
+        let color = Rgba {
+            a: MARKER_ALPHA,
+            ..MARKER_YELLOW
+        };
+        let (region, size, pixels) = rasterize_marker_rgba(&pts, color, MARKER_WIDTH, 1024).unwrap();
+        assert!(region.width > 0 && region.height > 0);
+        assert_eq!(pixels.len(), size[0] * size[1]);
+        let max_alpha = pixels.iter().map(|c| c.a()).max().unwrap_or(0);
+        assert_eq!(
+            max_alpha, MARKER_ALPHA,
+            "self-overlapping tiny marker stroke must never exceed MARKER_ALPHA"
+        );
+    }
+
+    #[test]
+    fn existing_text_edit_updates_in_place_and_skips_noop_undo() {
+        let mut ed = Editor::default();
+        ed.begin_text((30, 40));
+        ed.text = "Merhaba".into();
+        ed.commit_text();
+        assert_eq!(ed.shapes.len(), 1);
+        assert_eq!(ed.selected, Some(0));
+
+        // Open and commit unchanged -> no duplicate undo entry
+        ed.begin_edit_existing_text(0);
+        ed.commit_text();
+        assert_eq!(ed.shapes.len(), 1);
+
+        // Open and edit text -> updates in place and supports undo
+        ed.begin_edit_existing_text(0);
+        ed.text = "Güncel".into();
+        ed.commit_text();
+        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if text == "Güncel"));
+        ed.undo();
+        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if text == "Merhaba"));
+    }
+
+    #[test]
+    fn custom_start_number_and_selected_number_edit() {
+        let mut ed = Editor::default();
+        ed.set_next_number(7);
+        ed.place_number((10, 10));
+        ed.place_number((30, 10));
+        assert!(matches!(ed.shapes[0], Shape::Number { n: 7, .. }));
+        assert!(matches!(ed.shapes[1], Shape::Number { n: 8, .. }));
+        assert_eq!(ed.next_number, 9);
+
+        ed.select_shape_index(Some(0));
+        ed.apply_number(42);
+        assert!(matches!(ed.shapes[0], Shape::Number { n: 42, .. }));
     }
 }

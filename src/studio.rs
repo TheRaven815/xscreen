@@ -18,6 +18,7 @@ use std::{
 pub enum ShapeDrag {
     Moving {
         index: usize,
+        start_mouse: (i32, i32),
         last_mouse: (i32, i32),
         moved: bool,
     },
@@ -26,6 +27,13 @@ pub enum ShapeDrag {
         handle: ShapeHandle,
         start_mouse: (i32, i32),
         origin: Shape,
+        moved: bool,
+    },
+    Rotating {
+        index: usize,
+        center: (f32, f32),
+        start_angle: f32,
+        start_mouse_angle: f32,
         moved: bool,
     },
 }
@@ -93,6 +101,7 @@ pub struct ImageStudio {
     nearest_filter: bool,
     pub loading: bool,
     pub saving: bool,
+    pub last_saved_at: Option<(std::time::Instant, bool)>,
     origin_saving: bool,
     pending_save: Option<(bool, Option<PathBuf>, Lang)>,
     needs_initial_save: bool,
@@ -134,6 +143,7 @@ impl Default for ImageStudio {
             nearest_filter: false,
             loading: false,
             saving: false,
+            last_saved_at: None,
             origin_saving: false,
             pending_save: None,
             needs_initial_save: false,
@@ -162,12 +172,23 @@ impl ImageStudio {
         self.has_image() && (self.needs_initial_save || self.state_signature() != self.saved_sig)
     }
 
+    pub fn recently_saved(&self) -> Option<bool> {
+        if self.is_modified() {
+            return None;
+        }
+        self.last_saved_at.and_then(|(at, is_copy)| {
+            (at.elapsed() < std::time::Duration::from_secs(3)).then_some(is_copy)
+        })
+    }
+
     pub fn discard_image(&mut self) {
         let color = self.editor.color;
+        let marker_color = self.editor.marker_color;
         let width = self.editor.width;
         let custom = self.editor.custom;
         *self = Self::default();
         self.editor.color = color;
+        self.editor.marker_color = marker_color;
         self.editor.width = width;
         self.editor.custom = custom;
     }
@@ -269,11 +290,13 @@ impl ImageStudio {
         self.blur_patches.clear();
         self.draft_blur = None;
         let prev_color = self.editor.color;
+        let prev_marker_color = self.editor.marker_color;
         let prev_width = self.editor.width;
         let prev_custom = self.editor.custom;
         let mut ed = Editor::default();
         ed.tool = Tool::Arrow;
         ed.color = prev_color;
+        ed.marker_color = prev_marker_color;
         ed.width = prev_width;
         ed.custom = prev_custom;
         self.editor = ed;
@@ -290,6 +313,7 @@ impl ImageStudio {
         self.loading = false;
         self.origin_saving = false;
         self.saving = false;
+        self.last_saved_at = None;
         self.pending_save = None;
         self.error = None;
         self.needs_initial_save = source_path.is_none();
@@ -372,6 +396,7 @@ impl ImageStudio {
                                 self.source_path = Some(path.clone());
                                 self.needs_initial_save = false;
                                 self.saved_sig = signature;
+                                self.last_saved_at = Some((std::time::Instant::now(), is_copy));
                             }
                             out.invalidate_album_path = Some(path);
                             out.refresh_album = true;
@@ -730,6 +755,7 @@ pub fn hash_shape(shape: &Shape, hasher: &mut impl Hasher) {
             color,
             width,
             filled,
+            angle,
         }
         | Shape::Ellipse {
             a,
@@ -737,6 +763,7 @@ pub fn hash_shape(shape: &Shape, hasher: &mut impl Hasher) {
             color,
             width,
             filled,
+            angle,
         }
         | Shape::Triangle {
             a,
@@ -744,12 +771,14 @@ pub fn hash_shape(shape: &Shape, hasher: &mut impl Hasher) {
             color,
             width,
             filled,
+            angle,
         } => {
             a.hash(hasher);
             b.hash(hasher);
             hr(color, hasher);
             width.to_bits().hash(hasher);
             filled.hash(hasher);
+            angle.to_bits().hash(hasher);
         }
         Shape::Pen {
             points,
@@ -796,14 +825,156 @@ pub fn cursor_for_shape_handle(h: ShapeHandle) -> egui::CursorIcon {
         ShapeHandle::TopRight | ShapeHandle::BottomLeft => egui::CursorIcon::ResizeNeSw,
         ShapeHandle::Top | ShapeHandle::Bottom => egui::CursorIcon::ResizeVertical,
         ShapeHandle::Left | ShapeHandle::Right => egui::CursorIcon::ResizeHorizontal,
+        ShapeHandle::Rotate => egui::CursorIcon::Grab,
     }
 }
 
-/// Draw ShareX-style dashed selection frame and crisp circular handles for a selected shape.
+/// Draw dashed crop selection frame and 8 axis-aligned resize handles (no rotate handle).
+pub fn paint_crop_selection(
+    painter: &egui::Painter,
+    cr: Region,
+    hovered_handle: Option<ShapeHandle>,
+    accent: Color32,
+    map_pt: impl Fn((i32, i32)) -> Pos2,
+) {
+    let min = map_pt((cr.x, cr.y));
+    let max = map_pt((cr.x + cr.width as i32, cr.y + cr.height as i32));
+    paint_dashed_rect(painter, Rect::from_min_max(min, max), accent);
+    for (kind, pt) in edit::rect_eight_handles(cr) {
+        paint_circle_handle(painter, map_pt(pt), hovered_handle == Some(kind), accent);
+    }
+}
+
+fn paint_circle_handle(painter: &egui::Painter, pos: Pos2, hot: bool, accent: Color32) {
+    let radius = if hot { 5.0 } else { 4.0 };
+    painter.circle_filled(pos, radius + 1.2, Color32::from_black_alpha(150));
+    painter.circle_filled(pos, radius, Color32::WHITE);
+    painter.circle_stroke(
+        pos,
+        radius,
+        Stroke::new(
+            if hot { 1.8_f32 } else { 1.2_f32 },
+            if hot {
+                accent
+            } else {
+                Color32::from_rgb(20, 24, 30)
+            },
+        ),
+    );
+}
+
+fn paint_rotate_handle(
+    painter: &egui::Painter,
+    top_pos: Pos2,
+    rot_pos: Pos2,
+    hot: bool,
+    active_angle: Option<f32>,
+    accent: Color32,
+) {
+    // Stem connecting Top-Center handle to Rotate knob
+    painter.line_segment(
+        [top_pos, rot_pos],
+        Stroke::new(2.2_f32, Color32::from_black_alpha(145)),
+    );
+    painter.line_segment([top_pos, rot_pos], Stroke::new(1.2_f32, Color32::WHITE));
+
+    let radius = if hot || active_angle.is_some() { 9.5 } else { 8.5 };
+    painter.circle_filled(rot_pos, radius + 1.5, Color32::from_black_alpha(150));
+    let fill = if hot || active_angle.is_some() {
+        accent
+    } else {
+        Color32::WHITE
+    };
+    let ink = if hot || active_angle.is_some() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(24, 28, 36)
+    };
+    painter.circle_filled(rot_pos, radius, fill);
+    painter.circle_stroke(
+        rot_pos,
+        radius,
+        Stroke::new(
+            1.3_f32,
+            if hot || active_angle.is_some() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(20, 24, 30)
+            },
+        ),
+    );
+
+    // Crisp circular rotation arrow inside knob
+    let arc_r = 4.2_f32;
+    let start_a = -0.35_f32;
+    let end_a = std::f32::consts::TAU * 0.72;
+    let pts: Vec<Pos2> = (0..=14)
+        .map(|i| {
+            let a = start_a + (end_a - start_a) * (i as f32 / 14.0);
+            rot_pos + egui::vec2(a.cos() * arc_r, a.sin() * arc_r)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, ink)));
+    let tip = rot_pos + egui::vec2(start_a.cos() * arc_r, start_a.sin() * arc_r);
+    let head1 = tip + egui::vec2(-2.9, -0.5);
+    let head2 = tip + egui::vec2(0.4, -2.9);
+    painter.line_segment([tip, head1], Stroke::new(1.4_f32, ink));
+    painter.line_segment([tip, head2], Stroke::new(1.4_f32, ink));
+
+    // Live angle badge while actively rotating
+    if let Some(angle) = active_angle {
+        let deg = angle.to_degrees().round() as i32;
+        let label = format!("{deg}°");
+        let galley = painter.layout_no_wrap(
+            label,
+            egui::FontId::monospace(11.0),
+            Color32::WHITE,
+        );
+        let badge_sz = galley.size() + egui::vec2(10.0, 5.0);
+        let badge_center = rot_pos + egui::vec2(0.0, -(radius + 14.0));
+        let badge_rect = Rect::from_center_size(badge_center, badge_sz);
+        painter.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(20, 22, 28, 232));
+        painter.rect_stroke(
+            badge_rect,
+            4.0,
+            Stroke::new(1.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            badge_rect.center() - galley.size() * 0.5,
+            galley,
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Draw ShareX/Word-style dashed selection frame, crisp circular resize handles, and Rotate button.
+#[cfg(test)]
 pub fn paint_shape_selection(
     painter: &egui::Painter,
     shape: &Shape,
     hovered_handle: Option<ShapeHandle>,
+    accent: Color32,
+    text_layout: edit::TextLayout<'_>,
+    map_pt: impl Fn((i32, i32)) -> Pos2,
+) {
+    paint_shape_selection_ext(
+        painter,
+        shape,
+        hovered_handle,
+        None,
+        accent,
+        text_layout,
+        map_pt,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_shape_selection_ext(
+    painter: &egui::Painter,
+    shape: &Shape,
+    hovered_handle: Option<ShapeHandle>,
+    rotating_angle: Option<f32>,
     accent: Color32,
     text_layout: edit::TextLayout<'_>,
     map_pt: impl Fn((i32, i32)) -> Pos2,
@@ -822,6 +993,40 @@ pub fn paint_shape_selection(
                 Stroke::new(1.0_f32, Color32::from_white_alpha(210)),
             );
         }
+        Shape::Rect { a, b, angle, .. }
+        | Shape::Ellipse { a, b, angle, .. }
+        | Shape::Triangle { a, b, angle, .. } => {
+            if angle.abs() < 1e-4 {
+                let r = edit::norm_rect(*a, *b);
+                let min = map_pt((r.x, r.y)) - Vec2::splat(2.0);
+                let max =
+                    map_pt((r.x + r.width as i32, r.y + r.height as i32)) + Vec2::splat(2.0);
+                paint_dashed_rect(painter, Rect::from_min_max(min, max), accent);
+            } else {
+                let r = edit::norm_rect(*a, *b);
+                let pad_img = 2.0 / text_layout.px_to_ui.max(0.05);
+                let l = r.x as f32 - pad_img;
+                let t = r.y as f32 - pad_img;
+                let rr = (r.x + r.width as i32) as f32 + pad_img;
+                let bb = (r.y + r.height as i32) as f32 + pad_img;
+                let c = (
+                    r.x as f32 + r.width as f32 * 0.5,
+                    r.y as f32 + r.height as f32 * 0.5,
+                );
+                let p0 = map_pt((0, 0));
+                let p1 = map_pt((1000, 1000));
+                let sx = (p1.x - p0.x) / 1000.0;
+                let sy = (p1.y - p0.y) / 1000.0;
+                let map_f = |pt: (f32, f32)| Pos2::new(p0.x + pt.0 * sx, p0.y + pt.1 * sy);
+                let corners = [
+                    map_f(edit::rotate_pt((l, t), c, *angle)),
+                    map_f(edit::rotate_pt((rr, t), c, *angle)),
+                    map_f(edit::rotate_pt((rr, bb), c, *angle)),
+                    map_f(edit::rotate_pt((l, bb), c, *angle)),
+                ];
+                paint_dashed_quad(painter, corners, accent);
+            }
+        }
         _ => {
             if let Some(r) = edit::shape_bounds(shape, text_layout) {
                 // Text bounds already include padding. Put the frame on the handles.
@@ -839,25 +1044,46 @@ pub fn paint_shape_selection(
         }
     }
 
-    // Draw circular handles on top
-    for (kind, pt) in edit::shape_handles(shape, text_layout) {
-        let pos = map_pt(pt);
-        let hot = hovered_handle == Some(kind);
-        let radius = if hot { 5.0 } else { 4.0 };
-        painter.circle_filled(pos, radius + 1.2, Color32::from_black_alpha(150));
-        painter.circle_filled(pos, radius, Color32::WHITE);
-        painter.circle_stroke(
-            pos,
-            radius,
-            Stroke::new(
-                if hot { 1.8_f32 } else { 1.2_f32 },
-                if hot {
-                    accent
-                } else {
-                    Color32::from_rgb(20, 24, 30)
-                },
-            ),
+    // Draw Rotate handle + stem first (if present), then resize handles on top
+    let handles = edit::shape_handles(shape, text_layout);
+    let top_pos = handles
+        .iter()
+        .find(|(k, _)| *k == ShapeHandle::Top)
+        .map(|(_, pt)| map_pt(*pt));
+    if let (Some(top), Some((_, rot_pt))) = (
+        top_pos,
+        handles.iter().find(|(k, _)| *k == ShapeHandle::Rotate),
+    ) {
+        paint_rotate_handle(
+            painter,
+            top,
+            map_pt(*rot_pt),
+            hovered_handle == Some(ShapeHandle::Rotate),
+            rotating_angle,
+            accent,
         );
+    }
+
+    for (kind, pt) in handles {
+        if kind == ShapeHandle::Rotate {
+            continue;
+        }
+        paint_circle_handle(painter, map_pt(pt), hovered_handle == Some(kind), accent);
+    }
+}
+
+pub fn paint_dashed_quad(painter: &egui::Painter, corners: [Pos2; 4], accent: Color32) {
+    let dash = 5.0;
+    let gap = 4.0;
+    let shadow_stroke = Stroke::new(2.0_f32, Color32::from_black_alpha(120));
+    let stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    let accent_stroke = Stroke::new(1.2_f32, accent);
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        painter.line_segment([a, b], shadow_stroke);
+        paint_dashed_segment(painter, a, b, dash, gap, stroke);
+        paint_dashed_segment_offset(painter, a, b, dash, gap, dash, accent_stroke);
     }
 }
 
@@ -1222,6 +1448,7 @@ mod tests {
             color: Rgba::rgb(255, 0, 0),
             width: 2.0,
             filled: true,
+            angle: 0.0,
         });
         assert!(studio.is_modified());
 
