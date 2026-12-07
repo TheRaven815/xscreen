@@ -827,12 +827,14 @@ const TRAY: u32 = WM_APP + 1;
 const SET_HOTKEY: u32 = WM_APP + 2;
 const SET_THEME: u32 = WM_APP + 6;
 const ACTIVATE: u32 = WM_APP + 7;
+const PAUSE_HOTKEY: u32 = WM_APP + 8;
 pub const NOTICE: u32 = WM_APP + 3;
 pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
 pub const MAIN_WINDOW_PREFIX: &str = "xscreen — ";
+const HOTKEY_CAPTURE_SUBCLASS_ID: usize = 2;
 
 pub struct SingleInstance {
     handle: HANDLE,
@@ -936,7 +938,7 @@ fn activate_existing_instance() -> bool {
     }
 }
 
-pub fn focus_main_window() -> bool {
+fn find_main_window() -> Option<HWND> {
     struct FindCtx {
         pid: u32,
         hwnd: Option<HWND>,
@@ -967,9 +969,15 @@ pub fn focus_main_window() -> bool {
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
-        let Some(hwnd) = ctx.hwnd else {
-            return false;
-        };
+    }
+    ctx.hwnd
+}
+
+pub fn focus_main_window() -> bool {
+    let Some(hwnd) = find_main_window() else {
+        return false;
+    };
+    unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
@@ -1000,6 +1008,259 @@ pub fn focus_main_window() -> bool {
         true
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyCaptureEvent {
+    Captured(Hotkey),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotkeyCapturePoll {
+    pub attached: bool,
+    pub live_modifiers: u32,
+    pub event: Option<HotkeyCaptureEvent>,
+}
+
+#[derive(Default)]
+struct HotkeyCaptureState {
+    active: bool,
+    hwnd: Option<HWND>,
+    live_modifiers: u32,
+    event: Option<HotkeyCaptureEvent>,
+    ctx: Option<egui::Context>,
+}
+
+thread_local! {
+    static HOTKEY_CAPTURE: std::cell::RefCell<HotkeyCaptureState> =
+        std::cell::RefCell::new(HotkeyCaptureState::default());
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+}
+
+fn modifier_bit_for_vk(vk: u32) -> u32 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => MOD_SHIFT.0,
+        0x11 | 0xA2 | 0xA3 => MOD_CONTROL.0,
+        0x12 | 0xA4 | 0xA5 => MOD_ALT.0,
+        0x5B | 0x5C => MOD_WIN.0,
+        _ => 0,
+    }
+}
+
+unsafe fn current_win32_modifiers() -> u32 {
+    let down = |vk: VIRTUAL_KEY| unsafe { (GetKeyState(vk.0 as i32) as u16 & 0x8000) != 0 };
+    let mut mods = 0u32;
+    if down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL) {
+        mods |= MOD_CONTROL.0;
+    }
+    if down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU) {
+        mods |= MOD_ALT.0;
+    }
+    if down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT) {
+        mods |= MOD_SHIFT.0;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        mods |= MOD_WIN.0;
+    }
+    mods
+}
+
+pub fn begin_hotkey_capture(ctx: &egui::Context) -> bool {
+    let Some(hwnd) = find_main_window() else {
+        return false;
+    };
+    let installed = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(hotkey_capture_subclass_proc),
+            HOTKEY_CAPTURE_SUBCLASS_ID,
+            0,
+        )
+        .as_bool()
+    };
+    if !installed {
+        return false;
+    }
+    let live_modifiers = unsafe { current_win32_modifiers() };
+    HOTKEY_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.active = true;
+        state.hwnd = Some(hwnd);
+        state.live_modifiers = live_modifiers;
+        state.event = None;
+        state.ctx = Some(ctx.clone());
+    });
+    true
+}
+
+pub fn end_hotkey_capture() {
+    let hwnd = HOTKEY_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.active = false;
+        state.live_modifiers = 0;
+        state.event = None;
+        state.ctx = None;
+        state.hwnd.take()
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = RemoveWindowSubclass(
+                    hwnd,
+                    Some(hotkey_capture_subclass_proc),
+                    HOTKEY_CAPTURE_SUBCLASS_ID,
+                );
+            }
+        }
+    }
+}
+
+pub fn poll_hotkey_capture() -> HotkeyCapturePoll {
+    HOTKEY_CAPTURE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        HotkeyCapturePoll {
+            attached: state.hwnd.is_some(),
+            live_modifiers: state.live_modifiers,
+            event: state.event.take(),
+        }
+    })
+}
+
+unsafe extern "system" fn hotkey_capture_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            HOTKEY_CAPTURE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.hwnd == Some(hwnd) {
+                    state.active = false;
+                    state.hwnd = None;
+                    state.live_modifiers = 0;
+                    state.ctx = None;
+                }
+            });
+            let _ = RemoveWindowSubclass(hwnd, Some(hotkey_capture_subclass_proc), uid);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+
+        let is_active = HOTKEY_CAPTURE.with(|cell| {
+            let state = cell.borrow();
+            state.active && state.hwnd == Some(hwnd)
+        });
+        if !is_active {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+
+        match msg {
+            WM_KILLFOCUS => {
+                let ctx = HOTKEY_CAPTURE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.active = false;
+                    state.live_modifiers = 0;
+                    state.event = Some(HotkeyCaptureEvent::Cancelled);
+                    state.ctx.clone()
+                });
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
+                let ctx = HOTKEY_CAPTURE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.active = false;
+                    state.live_modifiers = 0;
+                    state.event = Some(HotkeyCaptureEvent::Cancelled);
+                    state.ctx.clone()
+                });
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u32;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
+                let mods = current_win32_modifiers();
+                let ctx = if vk == VK_ESCAPE.0 as u32 && mods == 0 {
+                    HOTKEY_CAPTURE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.active = false;
+                        state.live_modifiers = 0;
+                        state.event = Some(HotkeyCaptureEvent::Cancelled);
+                        state.ctx.clone()
+                    })
+                } else if is_modifier_vk(vk) {
+                    let live = mods | modifier_bit_for_vk(vk);
+                    HOTKEY_CAPTURE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.live_modifiers = live;
+                        state.ctx.clone()
+                    })
+                } else if !is_repeat && Hotkey::is_valid_key(vk) {
+                    let hotkey = Hotkey {
+                        modifiers: mods & Hotkey::MOD_MASK,
+                        key: vk,
+                    };
+                    HOTKEY_CAPTURE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.active = false;
+                        state.live_modifiers = 0;
+                        state.event = Some(HotkeyCaptureEvent::Captured(hotkey));
+                        state.ctx.clone()
+                    })
+                } else {
+                    None
+                };
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                let vk = wparam.0 as u32;
+                let mods = current_win32_modifiers();
+                let ctx = if vk == VK_SNAPSHOT.0 as u32 {
+                    let hotkey = Hotkey {
+                        modifiers: mods & Hotkey::MOD_MASK,
+                        key: vk,
+                    };
+                    HOTKEY_CAPTURE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.active = false;
+                        state.live_modifiers = 0;
+                        state.event = Some(HotkeyCaptureEvent::Captured(hotkey));
+                        state.ctx.clone()
+                    })
+                } else if is_modifier_vk(vk) {
+                    HOTKEY_CAPTURE.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        state.live_modifiers = mods;
+                        state.ctx.clone()
+                    })
+                } else {
+                    None
+                };
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => LRESULT(0),
+            WM_SYSCOMMAND if (wparam.0 & 0xfff0) == SC_KEYMENU as usize => LRESULT(0),
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+}
 const CAPTURE: u32 = 10;
 const SETTINGS: u32 = 11;
 const EXIT: u32 = 12;
@@ -1024,24 +1285,231 @@ impl Default for Hotkey {
 }
 
 impl Hotkey {
-    pub fn label(self) -> String {
+    pub const MOD_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
+
+    pub fn is_valid_key(vk: u32) -> bool {
+        if !(0x08..=0xFE).contains(&vk) {
+            return false;
+        }
+        !is_modifier_vk(vk) && vk != VK_PACKET.0 as u32
+    }
+
+    pub fn is_valid(self) -> bool {
+        (self.modifiers & !Self::MOD_MASK) == 0 && Self::is_valid_key(self.key)
+    }
+
+    pub fn modifiers_label(modifiers: u32) -> String {
         let mut label = String::new();
         for (flag, name) in [
+            (MOD_WIN.0, "Win+"),
             (MOD_CONTROL.0, "Ctrl+"),
             (MOD_ALT.0, "Alt+"),
             (MOD_SHIFT.0, "Shift+"),
         ] {
-            if self.modifiers & flag != 0 {
+            if modifiers & flag != 0 {
                 label.push_str(name);
             }
         }
-        if self.key == VK_SNAPSHOT.0 as u32 {
-            label.push_str("Print Screen");
-        } else {
-            label.push_str(&format!("F{}", self.key - VK_F1.0 as u32 + 1));
-        }
         label
     }
+
+    pub fn key_label(vk: u32) -> String {
+        match vk {
+            0x08 => "Backspace".into(),
+            0x09 => "Tab".into(),
+            0x0C => "Clear".into(),
+            0x0D => "Enter".into(),
+            0x13 => "Pause".into(),
+            0x14 => "Caps Lock".into(),
+            0x1B => "Esc".into(),
+            0x20 => "Space".into(),
+            0x21 => "Page Up".into(),
+            0x22 => "Page Down".into(),
+            0x23 => "End".into(),
+            0x24 => "Home".into(),
+            0x25 => "Left".into(),
+            0x26 => "Up".into(),
+            0x27 => "Right".into(),
+            0x28 => "Down".into(),
+            0x2C => "Print Screen".into(),
+            0x2D => "Insert".into(),
+            0x2E => "Delete".into(),
+            0x30..=0x39 => ((vk as u8) as char).to_string(),
+            0x41..=0x5A => ((vk as u8) as char).to_string(),
+            0x5D => "Menu".into(),
+            0x60..=0x69 => format!("Num {}", vk - 0x60),
+            0x6A => "Num *".into(),
+            0x6B => "Num +".into(),
+            0x6C => "Num Sep".into(),
+            0x6D => "Num -".into(),
+            0x6E => "Num .".into(),
+            0x6F => "Num /".into(),
+            0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+            0x90 => "Num Lock".into(),
+            0x91 => "Scroll Lock".into(),
+            0xA6 => "Browser Back".into(),
+            0xA7 => "Browser Forward".into(),
+            0xA8 => "Browser Refresh".into(),
+            0xA9 => "Browser Stop".into(),
+            0xAA => "Browser Search".into(),
+            0xAB => "Browser Favorites".into(),
+            0xAC => "Browser Home".into(),
+            0xAD => "Volume Mute".into(),
+            0xAE => "Volume Down".into(),
+            0xAF => "Volume Up".into(),
+            0xB0 => "Media Next".into(),
+            0xB1 => "Media Prev".into(),
+            0xB2 => "Media Stop".into(),
+            0xB3 => "Media Play/Pause".into(),
+            0xB4 => "Launch Mail".into(),
+            0xB5 => "Launch Media".into(),
+            0xB6 => "App 1".into(),
+            0xB7 => "App 2".into(),
+            _ => os_key_name(vk).unwrap_or_else(|| format!("Key 0x{vk:02X}")),
+        }
+    }
+
+    pub fn label(self) -> String {
+        let mut label = Self::modifiers_label(self.modifiers);
+        label.push_str(&Self::key_label(self.key));
+        label
+    }
+}
+
+fn os_key_name(vk: u32) -> Option<String> {
+    unsafe {
+        let scancode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        if scancode != 0 {
+            let mut buf = [0u16; 64];
+            let len = GetKeyNameTextW((scancode << 16) as i32, &mut buf);
+            if len > 0 {
+                let text = String::from_utf16_lossy(&buf[..len as usize]);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        let ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7fff;
+        if let Some(c) = char::from_u32(ch)
+            && !c.is_control()
+            && !c.is_whitespace()
+        {
+            return Some(c.to_uppercase().to_string());
+        }
+    }
+    None
+}
+
+pub fn egui_modifiers_to_win32(modifiers: egui::Modifiers) -> u32 {
+    let mut out = 0u32;
+    if modifiers.ctrl {
+        out |= MOD_CONTROL.0;
+    }
+    if modifiers.alt {
+        out |= MOD_ALT.0;
+    }
+    if modifiers.shift {
+        out |= MOD_SHIFT.0;
+    }
+    if modifiers.mac_cmd || (modifiers.command && !modifiers.ctrl) {
+        out |= MOD_WIN.0;
+    }
+    out
+}
+
+pub fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    let vk = match key {
+        Key::ArrowDown => VK_DOWN.0 as u32,
+        Key::ArrowLeft => VK_LEFT.0 as u32,
+        Key::ArrowRight => VK_RIGHT.0 as u32,
+        Key::ArrowUp => VK_UP.0 as u32,
+        Key::Escape => VK_ESCAPE.0 as u32,
+        Key::Tab => VK_TAB.0 as u32,
+        Key::Backspace => VK_BACK.0 as u32,
+        Key::Enter => VK_RETURN.0 as u32,
+        Key::Space => VK_SPACE.0 as u32,
+        Key::Insert => VK_INSERT.0 as u32,
+        Key::Delete => VK_DELETE.0 as u32,
+        Key::Home => VK_HOME.0 as u32,
+        Key::End => VK_END.0 as u32,
+        Key::PageUp => VK_PRIOR.0 as u32,
+        Key::PageDown => VK_NEXT.0 as u32,
+        Key::Minus => VK_OEM_MINUS.0 as u32,
+        Key::Plus | Key::Equals => VK_OEM_PLUS.0 as u32,
+        Key::Comma => VK_OEM_COMMA.0 as u32,
+        Key::Period => VK_OEM_PERIOD.0 as u32,
+        Key::Semicolon | Key::Colon => VK_OEM_1.0 as u32,
+        Key::Slash | Key::Questionmark => VK_OEM_2.0 as u32,
+        Key::Backtick => VK_OEM_3.0 as u32,
+        Key::OpenBracket | Key::OpenCurlyBracket => VK_OEM_4.0 as u32,
+        Key::Backslash | Key::Pipe => VK_OEM_5.0 as u32,
+        Key::CloseBracket | Key::CloseCurlyBracket => VK_OEM_6.0 as u32,
+        Key::Quote => VK_OEM_7.0 as u32,
+        Key::Num0 => 0x30,
+        Key::Num1 => 0x31,
+        Key::Num2 => 0x32,
+        Key::Num3 => 0x33,
+        Key::Num4 => 0x34,
+        Key::Num5 => 0x35,
+        Key::Num6 => 0x36,
+        Key::Num7 => 0x37,
+        Key::Num8 => 0x38,
+        Key::Num9 => 0x39,
+        Key::A => 0x41,
+        Key::B => 0x42,
+        Key::C => 0x43,
+        Key::D => 0x44,
+        Key::E => 0x45,
+        Key::F => 0x46,
+        Key::G => 0x47,
+        Key::H => 0x48,
+        Key::I => 0x49,
+        Key::J => 0x4A,
+        Key::K => 0x4B,
+        Key::L => 0x4C,
+        Key::M => 0x4D,
+        Key::N => 0x4E,
+        Key::O => 0x4F,
+        Key::P => 0x50,
+        Key::Q => 0x51,
+        Key::R => 0x52,
+        Key::S => 0x53,
+        Key::T => 0x54,
+        Key::U => 0x55,
+        Key::V => 0x56,
+        Key::W => 0x57,
+        Key::X => 0x58,
+        Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::F13 => 0x7C,
+        Key::F14 => 0x7D,
+        Key::F15 => 0x7E,
+        Key::F16 => 0x7F,
+        Key::F17 => 0x80,
+        Key::F18 => 0x81,
+        Key::F19 => 0x82,
+        Key::F20 => 0x83,
+        Key::F21 => 0x84,
+        Key::F22 => 0x85,
+        Key::F23 => 0x86,
+        Key::F24 => 0x87,
+        _ => return None,
+    };
+    Some(vk)
 }
 
 pub enum Event {
@@ -1067,6 +1535,7 @@ struct State {
     context: egui::Context,
     hotkey: Option<Hotkey>,
     hotkey_id: i32,
+    hotkey_paused: bool,
     icon: HICON,
     taskbar_created: u32,
     last_tray_click: Option<std::time::Instant>,
@@ -1079,6 +1548,9 @@ impl State {
     }
 
     unsafe fn register(&mut self, hwnd: HWND, hotkey: Hotkey) -> Result<()> {
+        if !hotkey.is_valid() {
+            return Err(windows::core::Error::from(ERROR_INVALID_PARAMETER));
+        }
         let next_id = if self.hotkey_id == 1 { 2 } else { 1 };
         unsafe {
             RegisterHotKey(
@@ -1087,14 +1559,46 @@ impl State {
                 HOT_KEY_MODIFIERS(hotkey.modifiers | MOD_NOREPEAT.0),
                 hotkey.key,
             )?;
-            if self.hotkey.is_some() {
+            if !self.hotkey_paused && self.hotkey.is_some() {
                 let _ = UnregisterHotKey(Some(hwnd), self.hotkey_id);
             }
         }
         self.hotkey_id = next_id;
         self.hotkey = Some(hotkey);
+        self.hotkey_paused = false;
         self.send(Event::Hotkey(self.hotkey));
         Ok(())
+    }
+
+    unsafe fn pause_hotkey(&mut self, hwnd: HWND) {
+        if !self.hotkey_paused && self.hotkey.is_some() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), self.hotkey_id);
+            }
+            self.hotkey_paused = true;
+        }
+    }
+
+    unsafe fn resume_hotkey(&mut self, hwnd: HWND) {
+        if !self.hotkey_paused {
+            return;
+        }
+        self.hotkey_paused = false;
+        if let Some(hotkey) = self.hotkey {
+            let ok = unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    self.hotkey_id,
+                    HOT_KEY_MODIFIERS(hotkey.modifiers | MOD_NOREPEAT.0),
+                    hotkey.key,
+                )
+                .is_ok()
+            };
+            if !ok {
+                self.hotkey = None;
+                self.send(Event::Hotkey(None));
+            }
+        }
     }
 }
 
@@ -1158,6 +1662,7 @@ impl Native {
                     context,
                     hotkey: None,
                     hotkey_id: 0,
+                    hotkey_paused: false,
                     icon,
                     taskbar_created,
                     last_tray_click: None,
@@ -1220,7 +1725,7 @@ impl Native {
                     DispatchMessageW(&message);
                 }
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
-                if state.hotkey.is_some() {
+                if !state.hotkey_paused && state.hotkey.is_some() {
                     let _ = UnregisterHotKey(Some(hwnd), state.hotkey_id);
                 }
                 if IsWindow(Some(hwnd)).as_bool() {
@@ -1246,6 +1751,17 @@ impl Native {
                 SET_HOTKEY,
                 WPARAM(hotkey.modifiers as usize),
                 LPARAM(hotkey.key as isize),
+            );
+        }
+    }
+
+    pub fn set_hotkey_paused(&self, paused: bool) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                PAUSE_HOTKEY,
+                WPARAM(usize::from(paused)),
+                LPARAM(0),
             );
         }
     }
@@ -1314,20 +1830,28 @@ unsafe extern "system" fn window_proc(
             },
             WM_HOTKEY => state.send(Event::Toggle),
             WM_DISPLAYCHANGE => state.send(Event::Cancel),
+            PAUSE_HOTKEY => {
+                if wparam.0 != 0 {
+                    state.pause_hotkey(hwnd);
+                } else {
+                    state.resume_hotkey(hwnd);
+                }
+            }
             SET_HOTKEY => {
                 let hotkey = Hotkey {
                     modifiers: wparam.0 as u32,
                     key: lparam.0 as u32,
                 };
-                if state.hotkey == Some(hotkey) {
+                if !state.hotkey_paused && state.hotkey == Some(hotkey) {
                     state.send(Event::Hotkey(state.hotkey));
                 } else if let Err(error) = state.register(hwnd, hotkey) {
                     tracing::error!(%error, "hotkey register failed");
+                    state.resume_hotkey(hwnd);
                     let lang = crate::config::Config::load().lang;
                     let msg = if lang == Lang::Tr {
-                        "Kısayol başka bir uygulama tarafından kullanılıyor."
+                        "Kısayol başka bir uygulama veya Windows tarafından kullanılıyor. Önceki kısayol korundu."
                     } else {
-                        "Shortcut in use. Previous shortcut kept; pick another."
+                        "Shortcut is in use by Windows or another app. Previous shortcut kept."
                     };
                     state.send(Event::Error(msg.into()));
                 }
@@ -1636,5 +2160,62 @@ mod tests {
 
         let third = SingleInstance::try_acquire_named(&name).unwrap();
         assert!(third.is_some(), "acquire after drop must succeed");
+    }
+
+    #[test]
+    fn hotkey_validation_and_labels_cover_arbitrary_keys() {
+        assert_eq!(Hotkey::default().label(), "Print Screen");
+        assert!(Hotkey::default().is_valid());
+
+        let ctrl_shift_s = Hotkey {
+            modifiers: MOD_CONTROL.0 | MOD_SHIFT.0,
+            key: 0x53,
+        };
+        assert!(ctrl_shift_s.is_valid());
+        assert_eq!(ctrl_shift_s.label(), "Ctrl+Shift+S");
+
+        let win_shift_f13 = Hotkey {
+            modifiers: MOD_WIN.0 | MOD_SHIFT.0,
+            key: 0x7C,
+        };
+        assert!(win_shift_f13.is_valid());
+        assert_eq!(win_shift_f13.label(), "Win+Shift+F13");
+
+        let alt_num5 = Hotkey {
+            modifiers: MOD_ALT.0,
+            key: 0x65,
+        };
+        assert!(alt_num5.is_valid());
+        assert_eq!(alt_num5.label(), "Alt+Num 5");
+
+        let pause = Hotkey {
+            modifiers: 0,
+            key: 0x13,
+        };
+        assert!(pause.is_valid());
+        assert_eq!(pause.label(), "Pause");
+
+        let oem = Hotkey {
+            modifiers: MOD_CONTROL.0,
+            key: 0xDB,
+        };
+        assert!(oem.is_valid());
+        assert!(!oem.label().is_empty());
+
+        for bad_vk in [0, 1, 0x07, 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA5, 0xE7, 0xFF, 0x100] {
+            assert!(
+                !Hotkey::is_valid_key(bad_vk),
+                "expected vk 0x{bad_vk:02X} to be rejected"
+            );
+        }
+        assert!(
+            !(Hotkey {
+                modifiers: 0x10,
+                key: 0x53
+            })
+            .is_valid()
+        );
+        assert_eq!(egui_key_to_vk(egui::Key::S), Some(0x53));
+        assert_eq!(egui_key_to_vk(egui::Key::F24), Some(0x87));
     }
 }

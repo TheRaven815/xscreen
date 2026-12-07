@@ -376,6 +376,9 @@ pub struct App {
     pub(crate) settings: bool,
     hotkey: Option<Hotkey>,
     draft: Hotkey,
+    recording_hotkey: bool,
+    recording_modifiers: u32,
+    recording_started_frame: u64,
     pub(crate) config: Config,
     folder_draft: String,
     error: Option<String>,
@@ -430,6 +433,9 @@ impl App {
             settings: false,
             hotkey: None,
             draft: config.hotkey,
+            recording_hotkey: false,
+            recording_modifiers: 0,
+            recording_started_frame: 0,
             config,
             folder_draft,
             error: None,
@@ -453,6 +459,7 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        self.cancel_hotkey_recording();
         self.capture_after = None;
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
@@ -557,6 +564,7 @@ impl App {
     }
 
     fn toggle(&mut self, ctx: &egui::Context) {
+        self.cancel_hotkey_recording();
         if self.capture_after.is_some() || self.pending || !self.overlay.is_empty() {
             self.cancel();
             return;
@@ -645,6 +653,101 @@ impl App {
         });
     }
 
+    pub(crate) fn begin_hotkey_recording(&mut self, ctx: &egui::Context) {
+        self.error = None;
+        self.recording_hotkey = true;
+        self.recording_modifiers = 0;
+        self.recording_started_frame = ctx.cumulative_frame_nr();
+        self.native.set_hotkey_paused(true);
+        let _ = crate::native::begin_hotkey_capture(ctx);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn cancel_hotkey_recording(&mut self) {
+        if !self.recording_hotkey {
+            return;
+        }
+        self.recording_hotkey = false;
+        self.recording_modifiers = 0;
+        crate::native::end_hotkey_capture();
+        self.native.set_hotkey_paused(false);
+    }
+
+    pub(crate) fn apply_hotkey(&mut self, hotkey: Hotkey) {
+        self.recording_hotkey = false;
+        self.recording_modifiers = 0;
+        crate::native::end_hotkey_capture();
+        self.error = None;
+        self.draft = hotkey;
+        self.applying = true;
+        self.native.set_hotkey(hotkey);
+    }
+
+    pub(crate) fn poll_hotkey_recording(&mut self, ctx: &egui::Context) {
+        if !self.recording_hotkey {
+            return;
+        }
+        if self.page != Page::Settings || !self.settings {
+            self.cancel_hotkey_recording();
+            return;
+        }
+        let poll = crate::native::poll_hotkey_capture();
+        if let Some(event) = poll.event {
+            match event {
+                crate::native::HotkeyCaptureEvent::Captured(hotkey) => {
+                    self.apply_hotkey(hotkey);
+                }
+                crate::native::HotkeyCaptureEvent::Cancelled => {
+                    self.cancel_hotkey_recording();
+                }
+            }
+            return;
+        }
+        if poll.attached {
+            self.recording_modifiers = poll.live_modifiers;
+            return;
+        }
+        // Fallback when no native Win32 main HWND is attached (e.g. headless unit tests).
+        let mut captured = None;
+        let mut cancelled = false;
+        let live_mods = ctx.input(|i| {
+            let mods = crate::native::egui_modifiers_to_win32(i.modifiers);
+            for event in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    let ev_mods = crate::native::egui_modifiers_to_win32(*modifiers);
+                    if *key == egui::Key::Escape && ev_mods == 0 {
+                        cancelled = true;
+                        break;
+                    }
+                    if let Some(vk) = crate::native::egui_key_to_vk(*key)
+                        && Hotkey::is_valid_key(vk)
+                    {
+                        captured = Some(Hotkey {
+                            modifiers: ev_mods & Hotkey::MOD_MASK,
+                            key: vk,
+                        });
+                        break;
+                    }
+                }
+            }
+            mods
+        });
+        if cancelled {
+            self.cancel_hotkey_recording();
+        } else if let Some(hotkey) = captured {
+            self.apply_hotkey(hotkey);
+        } else {
+            self.recording_modifiers = live_mods;
+        }
+    }
+
     fn persist(&mut self) {
         if let Err(error) = self.config.save() {
             tracing::error!(%error, "settings write failed");
@@ -711,6 +814,7 @@ impl App {
             }
         }
         if close {
+            self.cancel_hotkey_recording();
             self.settings = false;
             self.editor_discard = None;
         }
@@ -781,9 +885,15 @@ impl eframe::App for App {
                         self.album.refresh(self.config.save_folder(), ctx, true);
                     }
                 }
-                Event::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Event::Quit => {
+                    self.cancel_hotkey_recording();
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 Event::Hotkey(hotkey) => {
                     self.hotkey = hotkey;
+                    if let Some(hk) = hotkey {
+                        self.draft = hk;
+                    }
                     if self.applying {
                         if let Some(hotkey) = hotkey {
                             self.config.hotkey = hotkey;
@@ -794,6 +904,7 @@ impl eframe::App for App {
                 }
                 Event::Error(error) => {
                     self.error = Some(error);
+                    self.draft = self.hotkey.unwrap_or(self.config.hotkey);
                     self.applying = false;
                 }
             }
@@ -4013,6 +4124,9 @@ mod tests {
             settings: true,
             hotkey: None,
             draft: Hotkey::default(),
+            recording_hotkey: false,
+            recording_modifiers: 0,
+            recording_started_frame: 0,
             config: Config {
                 save_dir: std::env::temp_dir()
                     .join("xscreen-ui-smoke-absent")
@@ -4463,5 +4577,58 @@ mod tests {
         });
         let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
         assert!(!primitives.is_empty());
+    }
+
+    #[test]
+    fn hotkey_recorder_captures_arbitrary_combo_and_escape_cancels_without_closing_window() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Settings;
+        app.hotkey = Some(Hotkey::default());
+
+        // Start recording and render both idle-recording and live-modifier states
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.begin_hotkey_recording(ctx);
+            ui::show(&mut app, ctx);
+        });
+        assert!(app.recording_hotkey);
+
+        // Escape must cancel recording without hiding the Settings window
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+        assert!(!app.recording_hotkey, "Esc cancels shortcut recording");
+        assert!(app.settings, "Esc while recording must keep Settings window open");
+        assert!(!app.applying);
+
+        // Record Ctrl+Shift+S
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.begin_hotkey_recording(ctx);
+            app.recording_modifiers = 6;
+            ui::show(&mut app, ctx);
+        });
+        let mut input = studio_raw_input();
+        input.modifiers = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        input.events.push(egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: input.modifiers,
+        });
+        let _ = ctx.run(input, |ctx| ui::show(&mut app, ctx));
+
+        assert!(!app.recording_hotkey);
+        assert!(app.applying);
+        assert_eq!(
+            app.draft,
+            Hotkey {
+                modifiers: 6,
+                key: 0x53,
+            }
+        );
     }
 }

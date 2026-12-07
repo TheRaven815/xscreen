@@ -610,11 +610,35 @@ impl Strings {
     pub fn lbl_hotkey(&self) -> &'static str {
         self.pick("Global capture shortcut", "Genel yakalama kısayolu")
     }
-    pub fn apply(&self) -> &'static str {
-        self.pick("Apply", "Uygula")
-    }
     pub fn applying(&self) -> &'static str {
         self.pick("Applying…", "Uygulanıyor…")
+    }
+    pub fn hotkey_press_keys(&self) -> &'static str {
+        self.pick("Press keys…", "Tuşlara bas…")
+    }
+    pub fn hotkey_recording_hint(&self) -> &'static str {
+        self.pick(
+            "Press any key or combination · Esc to cancel",
+            "İstediğin tuşa veya kombinasyona bas · İptal için Esc",
+        )
+    }
+    pub fn hotkey_record_tip(&self) -> &'static str {
+        self.pick(
+            "Click and press any key or combination",
+            "Tıkla ve istediğin tuşa veya kombinasyona bas",
+        )
+    }
+    pub fn hotkey_click_to_set(&self) -> &'static str {
+        self.pick("Set shortcut…", "Kısayol ata…")
+    }
+    pub fn hotkey_reset(&self) -> &'static str {
+        self.pick("Reset", "Sıfırla")
+    }
+    pub fn hotkey_reset_tip(&self) -> &'static str {
+        self.pick(
+            "Reset shortcut to Print Screen",
+            "Kısayolu Print Screen olarak sıfırla",
+        )
     }
     pub fn active_prefix(&self) -> &'static str {
         self.pick("Active:", "Aktif:")

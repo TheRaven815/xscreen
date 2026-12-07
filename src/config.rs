@@ -145,14 +145,10 @@ fn parse(text: &str) -> Option<Config> {
             _ => {}
         }
     }
-    if !saw_key || !known_key(config.hotkey.key) {
+    if !saw_key || !config.hotkey.is_valid() {
         return None;
     }
     Some(config)
-}
-
-fn known_key(key: u32) -> bool {
-    key == 0x2c || (0x70..=0x7b).contains(&key)
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -284,5 +280,39 @@ mod tests {
         atomic_write(&path, &config.to_json()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), config.to_json());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbitrary_hotkeys_roundtrip_and_invalid_ones_fail() {
+        for hk in [
+            Hotkey {
+                modifiers: 6, // Ctrl+Shift
+                key: 0x53,    // S
+            },
+            Hotkey {
+                modifiers: 9, // Win+Alt
+                key: 0x35,    // 5
+            },
+            Hotkey {
+                modifiers: 0,
+                key: 0x13, // Pause
+            },
+            Hotkey {
+                modifiers: 0,
+                key: 0x87, // F24
+            },
+        ] {
+            let cfg = Config {
+                hotkey: hk,
+                ..Config::default()
+            };
+            let parsed = parse(&cfg.to_json()).unwrap();
+            assert_eq!(parsed.hotkey, hk);
+        }
+
+        assert!(parse(r#"{ "hotkey_key": 17 }"#).is_none()); // VK_CONTROL
+        assert!(parse(r#"{ "hotkey_key": 91 }"#).is_none()); // VK_LWIN
+        assert!(parse(r#"{ "hotkey_key": 256 }"#).is_none());
+        assert!(parse(r#"{ "hotkey_modifiers": 32, "hotkey_key": 83 }"#).is_none());
     }
 }

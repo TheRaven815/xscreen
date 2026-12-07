@@ -847,8 +847,14 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs(3));
     }
 
-    // Global window Escape behavior (when not caught by Editor canvas/crop/text)
+    // Poll active shortcut recording BEFORE global Escape handling so Esc cancels recording first.
+    let was_recording_hotkey = app.recording_hotkey;
+    app.poll_hotkey_recording(ctx);
+
+    // Global window Escape behavior (when not caught by Editor canvas/crop/text or shortcut recorder)
     if !confirmation_was_open
+        && !was_recording_hotkey
+        && !app.recording_hotkey
         && app.page != Page::Editor
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
@@ -857,6 +863,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         } else if ctx.data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()).is_some()) {
             ctx.data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         } else {
+            app.cancel_hotkey_recording();
             app.settings = false;
         }
     }
@@ -1010,6 +1017,7 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         p,
                     );
                     if resp.clicked() && app.page != page {
+                        app.cancel_hotkey_recording();
                         app.studio.editor.commit_text();
                         if page != Page::Album {
                             app.album.close_preview();
@@ -3923,63 +3931,92 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             .hotkey
             .map(|h| h.label())
             .unwrap_or_else(|| s.none().to_owned());
-        let hk_desc = format!("{} {}", s.active_prefix(), active_hk);
+        let hk_desc = if app.recording_hotkey {
+            s.hotkey_recording_hint().to_owned()
+        } else {
+            format!("{} {}", s.active_prefix(), active_hk)
+        };
+        let mut recorder_rect = None;
+        let mut cancel_rect = None;
         setting_row(ui, s.lbl_hotkey(), &hk_desc, p, |ui| {
-            if compact_btn(
-                ui,
-                None,
-                Some(if app.applying {
-                    s.applying()
-                } else {
-                    s.apply()
-                }),
-                s.apply(),
-                !app.applying,
-                BtnKind::SolidAccent,
-                p,
-            )
-            .clicked()
-            {
-                app.error = None;
-                app.applying = true;
-                app.native.set_hotkey(app.draft);
-            }
-            egui::ComboBox::from_id_salt("hotkey_combo")
-                .selected_text(
-                    super::Hotkey {
-                        modifiers: 0,
-                        ..app.draft
-                    }
-                    .label(),
-                )
-                .width(118.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut app.draft.key, 0x2c, "Print Screen");
-                    for n in 0..12 {
-                        ui.selectable_value(&mut app.draft.key, 0x70 + n, format!("F{}", n + 1));
-                    }
-                });
-            for (flag, label) in [(4, "Shift"), (1, "Alt"), (2, "Ctrl")] {
-                let checked = app.draft.modifiers & flag != 0;
-                if compact_btn(
+            if app.recording_hotkey {
+                let cancel_resp = compact_btn(
                     ui,
                     None,
-                    Some(label),
-                    label,
+                    Some(s.cancel()),
+                    s.cancel(),
                     true,
-                    if checked {
-                        BtnKind::ActiveTool
-                    } else {
-                        BtnKind::Subtle
-                    },
+                    BtnKind::Subtle,
+                    p,
+                );
+                cancel_rect = Some(cancel_resp.rect);
+                if cancel_resp.clicked() {
+                    app.cancel_hotkey_recording();
+                }
+
+                let text = if app.recording_modifiers != 0 {
+                    format!(
+                        "{}…",
+                        super::Hotkey::modifiers_label(app.recording_modifiers)
+                    )
+                } else {
+                    s.hotkey_press_keys().to_owned()
+                };
+                let rec_resp = hotkey_recorder_btn(ui, &text, true, true, s.lbl_hotkey(), p);
+                recorder_rect = Some(rec_resp.rect);
+                if rec_resp.clicked() {
+                    app.cancel_hotkey_recording();
+                }
+            } else {
+                let is_default = app.hotkey == Some(super::Hotkey::default());
+                if !is_default
+                    && compact_btn(
+                        ui,
+                        None,
+                        Some(s.hotkey_reset()),
+                        s.hotkey_reset_tip(),
+                        !app.applying,
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .on_hover_text(s.hotkey_reset_tip())
+                    .clicked()
+                {
+                    app.apply_hotkey(super::Hotkey::default());
+                }
+
+                let text = if app.applying {
+                    s.applying().to_owned()
+                } else if let Some(hk) = app.hotkey {
+                    hk.label()
+                } else {
+                    s.hotkey_click_to_set().to_owned()
+                };
+                let rec_resp = hotkey_recorder_btn(
+                    ui,
+                    &text,
+                    false,
+                    !app.applying,
+                    s.lbl_hotkey(),
                     p,
                 )
-                .clicked()
-                {
-                    app.draft.modifiers ^= flag;
+                .on_hover_text(s.hotkey_record_tip());
+                if rec_resp.clicked() {
+                    app.begin_hotkey_recording(ui.ctx());
                 }
             }
         });
+        if app.recording_hotkey
+            && ui.ctx().cumulative_frame_nr() > app.recording_started_frame
+            && ui.input(|i| i.pointer.primary_pressed())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
+            let inside_rec = recorder_rect.is_some_and(|r| r.contains(pos));
+            let inside_cancel = cancel_rect.is_some_and(|r| r.contains(pos));
+            if !inside_rec && !inside_cancel {
+                app.cancel_hotkey_recording();
+            }
+        }
         row_sep(ui, p);
         setting_row(ui, s.lbl_cursor(), s.desc_cursor(), p, |ui| {
             if toggle_switch(ui, &mut app.config.include_cursor, s.lbl_cursor(), p).changed() {
@@ -4189,6 +4226,67 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             app.updater.check(ui.ctx());
         }
     }
+}
+
+fn hotkey_recorder_btn(
+    ui: &mut egui::Ui,
+    text: &str,
+    recording: bool,
+    enabled: bool,
+    a11y: &str,
+    p: Palette,
+) -> egui::Response {
+    let font = egui::FontId::proportional(LABEL_SIZE);
+    let fg = if enabled { p.text } else { p.muted };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let dot_space = if recording { 14.0 } else { 0.0 };
+    let w = (galley.size().x + 24.0 + dot_space).max(152.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), sense);
+    let hovered = enabled && resp.hovered();
+
+    let (fill, stroke) = if !enabled {
+        (
+            with_alpha(p.panel, 140),
+            Stroke::new(1.0_f32, with_alpha(p.line, 140)),
+        )
+    } else if recording {
+        (p.select, Stroke::new(1.5_f32, p.accent_bright))
+    } else if hovered {
+        (p.hover, Stroke::new(1.0_f32, p.accent_bright))
+    } else {
+        (p.panel, Stroke::new(1.0_f32, p.line))
+    };
+
+    ui.painter().rect_filled(rect, RADIUS_SM, fill);
+    ui.painter()
+        .rect_stroke(rect, RADIUS_SM, stroke, egui::StrokeKind::Inside);
+
+    let total_w = galley.size().x + dot_space;
+    let start_x = rect.center().x - total_w * 0.5;
+    if recording {
+        ui.painter().circle_filled(
+            egui::pos2(start_x + 4.0, rect.center().y),
+            3.0,
+            p.accent_bright,
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(start_x + dot_space, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, a11y));
+    if enabled && hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &resp, p);
+    resp
 }
 
 fn settings_group(ui: &mut egui::Ui, heading: &str, p: Palette, body: impl FnOnce(&mut egui::Ui)) {
