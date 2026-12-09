@@ -1,69 +1,165 @@
 <p align="center">
-  <img src="assets/xscreen.png" alt="xscreen icon" width="88" height="88" />
+  <img src="assets/xscreen.png" alt="xscreen icon" width="84" height="84" />
 </p>
 
 <h1 align="center">xscreen</h1>
 
-<p align="center"><strong>Capture, annotate, and save without leaving your workflow.</strong></p>
-<p align="center">Portable screenshot studio for Windows 10 and 11 · x64 · No installer</p>
+<p align="center">
+  <strong>Capture, annotate, and share without leaving your workflow.</strong>
+</p>
 
 <p align="center">
-  <a href="https://github.com/TheRaven815/xscreen/releases/latest">Download latest release</a>
-  · <a href="#quick-start">Quick start</a>
-  · <a href="#shortcuts">Shortcuts</a>
-  · <a href="#build-from-source">Build from source</a>
+  Portable screenshot studio for Windows 10 &amp; 11 · Native Rust · Single x64 EXE · No installer
 </p>
+
+<p align="center">
+  <a href="https://github.com/TheRaven815/xscreen/releases/latest">
+    <img src="https://img.shields.io/github/v/release/TheRaven815/xscreen?style=flat-square&color=0e70c0" alt="Latest release" />
+  </a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-24262b?style=flat-square" alt="Windows 10 and 11 x64" />
+  <img src="https://img.shields.io/badge/built%20with-Rust-24262b?style=flat-square&logo=rust&logoColor=white" alt="Built with Rust" />
+  <img src="https://img.shields.io/badge/UI-English%20%C2%B7%20T%C3%BCrk%C3%A7e-24262b?style=flat-square" alt="English and Turkish UI" />
+  <img src="https://img.shields.io/badge/telemetry-none-238636?style=flat-square" alt="Zero telemetry" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/TheRaven815/xscreen/releases/latest"><strong>Download Latest Release</strong></a>
+  &nbsp;·&nbsp; <a href="#highlights">Highlights</a>
+  &nbsp;·&nbsp; <a href="#screenshots">Screenshots</a>
+  &nbsp;·&nbsp; <a href="#quick-start">Quick Start</a>
+  &nbsp;·&nbsp; <a href="#keyboard-shortcuts">Shortcuts</a>
+  &nbsp;·&nbsp; <a href="#build-from-source">Build from Source</a>
+</p>
+
+<br />
+
+<p align="center">
+  <img src="assets/screenshots/editor-dark.png" alt="xscreen Image Editor in Dark mode with annotations, mosaic blur, step numbers, arrow, and selected shape handles" width="960" />
+  <br />
+  <sub><em>Non-destructive Image Editor — live object selection, rotation handle, mosaic redaction, step markers, highlighter, and contextual property bar.</em></sub>
+</p>
+
+---
+
+## Highlights
+
+- **Instant Multi-Monitor Capture** — Freezes all connected displays with per-monitor DPI v2 and HDR awareness. Drag to select, hold `Alt` to snap to window bounds, refine with edge/corner handles, and enable the optional zoomed pixel magnifier with HEX color readout.
+- **Annotate in Place or in the Studio Editor** — Draw directly on the floating capture overlay (powered by crisp SDF vector icons) or press `Ctrl+E` to continue in **Editor** with every shape still selectable and editable.
+- **11 Non-Destructive Tools + Crop** — Select (`V`), Arrow (`A`), Line (`L`), Rectangle (`R`), Ellipse (`E`), Triangle, Pen (`P`), Highlighter (`H`, independent color), Text (`T`, in-place re-editing), Step Numbers (`N`, custom start `1–999`), and Blur (`B`: Soft, Mosaic, Heavy). Includes Word-style **shape rotation** with live degree badges, **`Shift` snapping** (`15°` rotation, `0°/45°/90°` lines/arrows/strokes, `1:1` squares/circles), and rule-of-thirds **Crop (`C`)** that preserves editable annotations.
+- **Album & Zoomable Lightbox** — Browse saved captures in a virtualized adaptive grid with live filename search, hover quick actions (`Edit`, `Copy`, `Open`, `Delete`), and a full-resolution zoomable **Lightbox** (`←` / `→` navigation and instant `Ctrl+C` copy).
+- **Live Shortcut Recorder, Themes & Bilingual UI** — Bind any global capture shortcut (`Win`/`Ctrl`/`Alt`/`Shift` + key) directly in Settings, switch seamlessly between **Dark** and **Light** themes, and toggle **English / Türkçe** across the Studio, capture overlay, and system tray menu.
+- **Portable, Lightweight & Private** — Runs as a single statically linked `x64` executable with no installer, single-instance window activation, Windows EcoQoS and automatic idle memory trimming in the tray, zero telemetry, and SHA-256 verified in-app updates.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/album-dark.png" alt="xscreen Album view in Dark mode" />
+      <br />
+      <strong>Album</strong><br />
+      <sub>Adaptive thumbnail grid with live search, file sizes, and hover quick actions.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/lightbox-dark.png" alt="xscreen Album Lightbox full-resolution preview" />
+      <br />
+      <strong>Zoomable Lightbox</strong><br />
+      <sub>Click any capture for full-resolution preview, arrow navigation, copy, or one-click Edit.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/settings-light.png" alt="xscreen Settings in Light mode" />
+      <br />
+      <strong>Light Mode &amp; Settings</strong><br />
+      <sub>Live global shortcut recorder, pixel magnifier, cursor capture, storage, and in-app updates.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/editor-light-tr.png" alt="xscreen Editor in Light mode and Turkish language" />
+      <br />
+      <strong>Bilingual UI (English &amp; Türkçe)</strong><br />
+      <sub>Instant language and theme sync across Studio, capture toolbar, and tray menu.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Download
 
-Open [Releases](https://github.com/TheRaven815/xscreen/releases), download **`xscreen-windows-x64.exe`** under **Assets**, and run it. xscreen starts in the Windows notification area. Right-click its icon to open **Album**, **Editor**, or **Settings**. Closing the Studio window leaves xscreen running; choose **Exit** in the tray menu to quit.
+1. Open [Releases](https://github.com/TheRaven815/xscreen/releases/latest) and download **`xscreen-windows-x64.exe`** under **Assets**.
+2. Run the executable directly — no installation required.
+3. xscreen starts quietly in the Windows system tray:
+   - **Left-click** the tray icon to start a capture immediately.
+   - **Right-click** the tray icon to open **Album**, **Editor**, **Settings**, or **Exit**.
+   - Closing the Studio window keeps xscreen running in the tray with minimal memory usage.
 
-To verify the download, run `Get-FileHash .\xscreen-windows-x64.exe -Algorithm SHA256` in PowerShell and compare the result with `SHA256SUMS.txt` from the same release.
+### Verify download integrity
 
-### Update xscreen
+```powershell
+Get-FileHash .\xscreen-windows-x64.exe -Algorithm SHA256
+```
 
-In **Settings → Updates**, select **Check for updates**. If a newer stable release is available, you can read its release notes and download it. xscreen verifies the download against the release’s SHA-256 checksum. Select **Install and restart** to replace your portable EXE in place. Finish any active capture and save or discard Editor changes first. Your settings and screenshots stay where they are.
+Compare the output against `SHA256SUMS.txt` attached to the same GitHub Release.
 
-If the EXE is in a folder you cannot write to, download the new EXE from **Releases**, exit xscreen from the tray, and replace it manually.
+### In-app updates
 
-## Quick start
+Open **Settings → Updates** and click **Check for updates**. When a newer stable release is available, you can inspect its release notes, download it with automatic SHA-256 verification, and select **Install and restart** to replace your portable EXE in place while preserving all settings and captures.
 
-1. Press `Print Screen` to freeze your displays, then drag to select a region. Hold `Alt` to snap to the window under the pointer.
-2. Add annotations directly in the overlay, or press `Ctrl+E` to continue in **Editor** with your drawings still editable.
-3. Copy your selection with `Enter` in the overlay or `Ctrl+C` in Editor. Use `Ctrl+S` to save a PNG. Open saved screenshots again from **Album**.
+> If the executable lives in a read-only folder, download the new EXE from [Releases](https://github.com/TheRaven815/xscreen/releases), choose **Exit** from the tray menu, and replace the file manually.
 
-## What you can do
+## Quick Start
 
-- **Capture across monitors.** Resize your selection with edge and corner handles. Use the optional pixel magnifier and color readout for precise crops.
-- **Edit annotations after drawing.** Select, move, resize, recolor, duplicate, or remove arrows, shapes, pen strokes, highlights, text, numbered markers, and blur or mosaic regions. Undo and redo changes as you work.
-- **Work with existing images.** Open a saved image from Album or paste one from the clipboard. Zoom, pan, crop, overwrite the PNG, or save a separate copy. Editor asks before discarding unsaved work on `Esc`.
-- **Make it yours.** Choose a global shortcut, save folder, cursor visibility, and Windows startup behavior. Use light or dark mode in English or Türkçe.
+1. **Capture** — Press `Print Screen` (or your custom shortcut) to freeze all monitors and drag a selection. Hold `Alt` to snap to the window under your pointer.
+2. **Annotate** — Mark up directly in the capture overlay, or press `Ctrl+E` to open the selection in **Editor** with all annotations still editable.
+3. **Copy or Save** — Press `Enter` to copy, `Ctrl+C` during capture to copy and save to Album simultaneously, or `Ctrl+S` to save a PNG. Revisit and re-edit any capture anytime from **Album**.
 
-## Shortcuts
+## Keyboard Shortcuts
+
+### Capture Overlay
+
+| Shortcut | Action |
+| --- | --- |
+| `Print Screen` | Start capture globally *(customizable via live recorder in Settings)* |
+| `Alt` (hold) | Snap selection to window bounds under cursor |
+| `Shift` (hold) | Snap lines/arrows/freehand to `0°/45°/90°`, `1:1` shapes, or `15°` rotation |
+| `Enter` | Copy selected region to clipboard *(or edit selected text)* |
+| `Ctrl+C` | Copy to clipboard and save PNG to Album |
+| `Ctrl+S` | Save selected region as PNG |
+| `Ctrl+E` | Open selection in Studio **Editor** with editable annotations |
+| `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / Redo annotation |
+| `F2` / Double-click | Edit selected text annotation |
+| `Delete` / `Backspace` | Delete selected annotation |
+| `Esc` | Cancel active edit, clear selection, or close overlay |
+
+### Studio Editor & Lightbox
 
 | Shortcut | Where | Action |
 | --- | --- | --- |
-| `Print Screen` | Anywhere | Start capture with the default shortcut |
-| `Alt` (hold) | Capture | Snap to window bounds |
-| `Enter` | Capture | Copy selected region |
-| `Ctrl+E` | Capture | Open selection in Editor |
+| `V` | Editor | Select / move / resize / rotate tool |
+| `A` / `L` / `R` / `E` | Editor | Arrow / Line / Rectangle / Ellipse |
+| `P` / `H` / `T` / `N` / `B` | Editor | Pen / Highlighter / Text / Step Number / Blur & Mosaic |
+| `C` | Editor | Toggle non-destructive Crop (`Enter` applies) |
+| `Space + Drag` / Middle-drag | Editor | Pan canvas |
+| `Mouse Wheel` | Editor | Zoom around cursor (`10%–800%`) |
 | `Ctrl+V` | Editor | Paste image from clipboard |
-| `V` / `C` | Editor | Select tool / Crop tool |
-| `Ctrl+C` | Editor | Copy edited image |
-| `Ctrl+S` | Capture / Editor | Save PNG |
-| `Ctrl+Shift+S` | Editor | Save separate PNG copy |
-| `Ctrl+Z` / `Ctrl+Y` | Capture / Editor | Undo / Redo |
-| `Esc` | Editor | Exit active edit mode or return to Album; prompts if changes are unsaved |
+| `Ctrl+C` | Editor / Lightbox | Copy image to clipboard |
+| `Ctrl+S` / `Ctrl+Shift+S` | Editor | Overwrite PNG / Save separate PNG copy |
+| `Ctrl+D` | Editor | Duplicate selected shape |
+| `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Editor | Undo / Redo |
+| `←` / `→` | Lightbox | Previous / Next screenshot in Album |
+| `Esc` | Editor / Lightbox | Exit active tool, close preview, or return to Album *(prompts if unsaved)* |
 
-If Windows or another app already uses `Print Screen`, choose a different shortcut in **Settings**.
+> If Windows or another application already claims `Print Screen`, click the shortcut field in **Settings → Capture & Shortcut** to record any custom key combination.
 
-## Privacy and storage
+## Privacy and Storage
 
-xscreen does not upload screenshots or send telemetry. Update checks and downloads contact GitHub only when you request them. Captures save to your configured folder (`Pictures\xscreen` by default). Settings and diagnostic logs stay under `%APPDATA%\xscreen`. Copying an image puts it on the Windows clipboard.
+- **Zero telemetry & offline by default** — xscreen never uploads screenshots or collects analytics. Network requests happen only when you explicitly check for or download an update from GitHub Releases.
+- **Screenshots** — Saved locally to `Pictures\xscreen` by default (configurable in Settings).
+- **Configuration & logs** — Stored locally under `%APPDATA%\xscreen` (`config.json` and a size-capped `error.log`).
+- **Clipboard** — Copying places both standard bitmap (`CF_DIBV5`) and optional lossless PNG data on the Windows clipboard.
 
-## Build from source
+## Build from Source
 
-Use Windows with the stable Rust MSVC toolchain, Visual Studio C++ Build Tools, and a Windows SDK.
+Requires Windows with the stable Rust MSVC toolchain, Visual Studio C++ Build Tools, and a Windows SDK.
 
 ```powershell
 cargo run --locked
@@ -71,7 +167,10 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-To build a portable x64 executable with a static C runtime:
+<details>
+<summary><strong>Build a portable release EXE &amp; publish a GitHub Release</strong></summary>
+
+### Portable x64 release build (static CRT)
 
 ```powershell
 $env:CARGO_ENCODED_RUSTFLAGS = @(
@@ -84,17 +183,19 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 ```
 
-Output: `target\x86_64-pc-windows-msvc\release\xscreen.exe`. Build on a clean CI runner or remap any additional local Cargo and Rust paths before sharing. Do not publish `.pdb` files or the whole build directory.
+Output binary: `target\x86_64-pc-windows-msvc\release\xscreen.exe`. Build on a clean CI runner or remap any additional local Cargo and Rust paths before sharing. Do not publish `.pdb` files or the build directory.
 
-Optional [Windows smoke tests](tests/) interact with the desktop and clipboard. Review generated screenshots before sharing them.
+Optional [Windows smoke tests](tests/) interact with the desktop and clipboard; review generated screenshots before sharing them.
 
-## Publish a release
+### Publish a release
 
-Push a stable version tag (`vMAJOR.MINOR.PATCH`) on a commit that contains the [release workflow](.github/workflows/release.yml). Use a new version for each release:
+Push a stable version tag (`vMAJOR.MINOR.PATCH`) on a commit containing the [release workflow](.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.2.0 -m "xscreen v0.2.0"
-git push origin v0.2.0
+git tag -a v0.2.4 -m "xscreen v0.2.4"
+git push origin v0.2.4
 ```
 
-GitHub Actions uses the tag as the app and EXE version, tests the tagged code, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, and `SHA256SUMS.txt`. Ordinary branch pushes do not create releases. Follow progress in the repository’s [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).
+GitHub Actions stamps the tag version into the binary, runs tests, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, and `SHA256SUMS.txt`. Track runs in the [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).
+
+</details>
