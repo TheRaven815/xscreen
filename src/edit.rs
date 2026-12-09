@@ -167,6 +167,21 @@ pub const MARKER_WIDTH: f32 = 20.0;
 pub const MARKER_ALPHA: u8 = 128;
 pub const MARKER_YELLOW: Rgba = Rgba::rgb(255, 255, 0);
 
+pub const NUMBER_DEFAULT_SIZE: f32 = 24.0;
+pub const NUMBER_MIN_SIZE: f32 = 16.0;
+pub const NUMBER_MAX_SIZE: f32 = 120.0;
+
+pub fn number_font_size(badge_size: f32, n: u32) -> f32 {
+    let factor = if n >= 100 {
+        0.40
+    } else if n >= 10 {
+        0.48
+    } else {
+        0.52
+    };
+    (badge_size * factor).max(6.0)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Arrow {
@@ -225,6 +240,7 @@ pub enum Shape {
         at: (i32, i32),
         n: u32,
         color: Rgba,
+        size: f32,
     },
     Blur {
         a: (i32, i32),
@@ -397,6 +413,19 @@ impl Shape {
             *n = next.clamp(1, 999);
         }
     }
+
+    pub fn number_size(&self) -> Option<f32> {
+        match self {
+            Self::Number { size, .. } => Some(*size),
+            _ => None,
+        }
+    }
+
+    pub fn set_number_size(&mut self, next: f32) {
+        if let Self::Number { size, .. } = self {
+            *size = next.clamp(NUMBER_MIN_SIZE, NUMBER_MAX_SIZE);
+        }
+    }
 }
 
 pub fn rotate_pt(p: (f32, f32), c: (f32, f32), angle: f32) -> (f32, f32) {
@@ -495,6 +524,7 @@ pub struct Editor {
     pub color: Rgba,
     pub marker_color: Rgba,
     pub width: f32,
+    pub number_size: f32,
     pub filled: bool,
     pub blur: BlurKind,
     pub shapes: Vec<Shape>,
@@ -519,6 +549,7 @@ impl Default for Editor {
             color: PALETTE[0],
             marker_color: MARKER_YELLOW,
             width: WIDTHS[1],
+            number_size: NUMBER_DEFAULT_SIZE,
             filled: false,
             blur: BlurKind::Soft,
             shapes: Vec::new(),
@@ -601,6 +632,9 @@ impl Editor {
             if let Some(w) = shape.stroke_width() {
                 self.width = w;
             }
+            if let Some(sz) = shape.number_size() {
+                self.number_size = sz;
+            }
             if let Some(f) = shape.filled() {
                 self.filled = f;
             }
@@ -681,6 +715,18 @@ impl Editor {
             self.shapes[idx].set_number_value(clamped);
         } else {
             self.next_number = clamped;
+        }
+    }
+
+    pub fn apply_number_size(&mut self, size: f32) {
+        let clamped = size.clamp(NUMBER_MIN_SIZE, NUMBER_MAX_SIZE);
+        self.number_size = clamped;
+        if let Some(idx) = self.selected
+            && idx < self.shapes.len()
+            && matches!(self.shapes[idx], Shape::Number { .. })
+        {
+            self.record_coalesced_prop(idx);
+            self.shapes[idx].set_number_size(clamped);
         }
     }
 
@@ -1024,6 +1070,7 @@ impl Editor {
             at,
             n,
             color: self.color,
+            size: self.number_size,
         });
     }
 
@@ -1143,12 +1190,15 @@ pub fn shape_bounds(shape: &Shape, text_layout: TextLayout<'_>) -> Option<Region
             })
         }
         Shape::Text { .. } => text_layout.bounds(shape),
-        Shape::Number { at, .. } => Some(Region {
-            x: at.0 - 13,
-            y: at.1 - 13,
-            width: 26,
-            height: 26,
-        }),
+        Shape::Number { at, size, .. } => {
+            let r = (*size * 0.5).ceil().max(1.0) as i32 + 1;
+            Some(Region {
+                x: at.0 - r,
+                y: at.1 - r,
+                width: (r * 2) as u32,
+                height: (r * 2) as u32,
+            })
+        }
     }
 }
 
@@ -1233,7 +1283,21 @@ pub fn shape_handles(shape: &Shape, text_layout: TextLayout<'_>) -> Vec<(ShapeHa
                 (ShapeHandle::BottomLeft, (l, b)),
             ]
         }
-        Shape::Number { .. } => Vec::new(),
+        Shape::Number { .. } => {
+            let Some(r) = shape_bounds(shape, text_layout) else {
+                return Vec::new();
+            };
+            let l = r.x;
+            let t = r.y;
+            let rr = r.x + r.width as i32;
+            let b = r.y + r.height as i32;
+            vec![
+                (ShapeHandle::TopLeft, (l, t)),
+                (ShapeHandle::TopRight, (rr, t)),
+                (ShapeHandle::BottomRight, (rr, b)),
+                (ShapeHandle::BottomLeft, (l, b)),
+            ]
+        }
     }
 }
 
@@ -1393,10 +1457,10 @@ pub fn hit_shape(
                     && p.1 >= b.y - pad
                     && p.1 <= b.y + b.height as i32 + pad
             }),
-            Shape::Number { at, .. } => {
+            Shape::Number { at, size, .. } => {
                 let dx = (p.0 - at.0) as f32;
                 let dy = (p.1 - at.1) as f32;
-                dx.hypot(dy) <= 13.0 + tol
+                dx.hypot(dy) <= *size * 0.5 + 1.0 + tol
             }
             Shape::Blur { a, b, .. } => {
                 let r = norm_rect(*a, *b);
@@ -1620,7 +1684,13 @@ pub fn resize_shape_from_origin_opts(
                 }
             }
         }
-        Shape::Number { .. } => {}
+        Shape::Number { at, size, .. } => {
+            let d_start = ((start_mouse.0 - at.0) as f32)
+                .hypot((start_mouse.1 - at.1) as f32)
+                .max(4.0);
+            let d_cur = ((current_mouse.0 - at.0) as f32).hypot((current_mouse.1 - at.1) as f32);
+            *size = (*size * (d_cur / d_start)).clamp(NUMBER_MIN_SIZE, NUMBER_MAX_SIZE);
+        }
     }
     out
 }
@@ -2032,12 +2102,32 @@ fn apply_shapes(
                     bake_text(bgra, width, height, map(*at), text, *color, size, font);
                 }
             }
-            Shape::Number { at, n, color } => {
+            Shape::Number { at, n, color, size } => {
                 let c = map(*at);
-                let radius = if scale == 1 { 12 } else { (12 / scale).max(2) };
+                let radius = if scale == 1 {
+                    (*size * 0.5).max(2.0)
+                } else {
+                    (*size * 0.5 / scale as f32).max(2.0)
+                };
                 fill_circle(bgra, width, height, c, radius, *color);
                 if scale == 1 {
-                    stamp_digits(bgra, width, height, c, *n, color.contrast_text());
+                    let ink = color.contrast_text();
+                    let label = n.to_string();
+                    if let Some(ref font) = font {
+                        bake_centered_text(
+                            bgra,
+                            width,
+                            height,
+                            c,
+                            &label,
+                            ink,
+                            number_font_size(*size, *n),
+                            font,
+                        );
+                    } else {
+                        let px_scale = (*size / NUMBER_DEFAULT_SIZE).round().max(1.0) as i32;
+                        stamp_digits(bgra, width, height, c, *n, ink, px_scale);
+                    }
                 }
             }
             Shape::Blur { a, b, kind } => {
@@ -2148,6 +2238,59 @@ pub fn segoe_ui_bytes() -> Option<&'static [u8]> {
 
 fn ui_font() -> Option<FontRef<'static>> {
     segoe_ui_bytes().and_then(|bytes| FontRef::try_from_slice(bytes).ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_centered_text(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    center: (i32, i32),
+    text: &str,
+    color: Rgba,
+    size: f32,
+    font: &FontRef<'_>,
+) {
+    let scale = PxScale::from(size.max(6.0));
+    let scaled = font.as_scaled(scale);
+    let mut caret = 0.0_f32;
+    let mut outlined_glyphs = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for ch in text.chars() {
+        let id = font.glyph_id(ch);
+        let glyph = id.with_scale_and_position(scale, point(caret, 0.0));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let b = outlined.px_bounds();
+            min_x = min_x.min(b.min.x);
+            max_x = max_x.max(b.max.x);
+            min_y = min_y.min(b.min.y);
+            max_y = max_y.max(b.max.y);
+            outlined_glyphs.push(outlined);
+        }
+        caret += scaled.h_advance(id);
+    }
+    if outlined_glyphs.is_empty() {
+        return;
+    }
+    let ox = (center.0 as f32 - (min_x + max_x) * 0.5).round() as i32;
+    let oy = (center.1 as f32 - (min_y + max_y) * 0.5).round() as i32;
+    for outlined in outlined_glyphs {
+        let bounds = outlined.px_bounds();
+        outlined.draw(|x, y, coverage| {
+            put_coverage(
+                bgra,
+                width,
+                height,
+                ox + bounds.min.x as i32 + x as i32,
+                oy + bounds.min.y as i32 + y as i32,
+                color,
+                coverage,
+            );
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2602,11 +2745,11 @@ fn stroke_ellipse(bgra: &mut [u8], width: i32, height: i32, r: Region, color: Rg
     }
 }
 
-fn fill_circle(bgra: &mut [u8], width: i32, height: i32, c: (i32, i32), radius: i32, color: Rgba) {
-    let r = radius as f32;
+fn fill_circle(bgra: &mut [u8], width: i32, height: i32, c: (i32, i32), radius: f32, color: Rgba) {
+    let r = radius.max(0.5);
     let r_outer = r + 0.5;
     let r_inner = (r - 0.5).max(0.0);
-    let pad = radius + 1;
+    let pad = r_outer.ceil() as i32;
     for y in (c.1 - pad).max(0)..=(c.1 + pad).min(height - 1) {
         for x in (c.0 - pad).max(0)..=(c.0 + pad).min(width - 1) {
             let d = ((x - c.0) as f32).hypot((y - c.1) as f32);
@@ -2933,18 +3076,38 @@ pub fn pixelate_region(bgra: &mut [u8], width: i32, height: i32, r: Region, bloc
     }
 }
 
-fn stamp_digits(bgra: &mut [u8], width: i32, height: i32, center: (i32, i32), n: u32, ink: Rgba) {
+fn stamp_digits(
+    bgra: &mut [u8],
+    width: i32,
+    height: i32,
+    center: (i32, i32),
+    n: u32,
+    ink: Rgba,
+    px_scale: i32,
+) {
+    let s = px_scale.max(1);
     let digits = n.to_string();
-    let glyph_w = 4;
-    let total = digits.len() as i32 * glyph_w - 1;
+    let glyph_w = 4 * s;
+    let total = digits.len() as i32 * glyph_w - s;
     let mut x = center.0 - total / 2;
-    let y = center.1 - 2;
+    let y = center.1 - (5 * s) / 2;
     for ch in digits.bytes() {
         let bits = DIGITS[usize::from(ch - b'0')];
         for (row, bits) in bits.iter().enumerate() {
             for col in 0..3i32 {
                 if bits & (1 << (2 - col)) != 0 {
-                    put(bgra, width, height, x + col, y + row as i32, ink);
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            put(
+                                bgra,
+                                width,
+                                height,
+                                x + col * s + dx,
+                                y + row as i32 * s + dy,
+                                ink,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2987,6 +3150,7 @@ mod tests {
                 at: (n as i32, 0),
                 n: n as u32,
                 color: PALETTE[0],
+                size: NUMBER_DEFAULT_SIZE,
             });
         }
         assert_eq!(ed.shapes.len(), HISTORY_LIMIT);
@@ -3522,5 +3686,108 @@ mod tests {
         ed.select_shape_index(Some(0));
         ed.apply_number(42);
         assert!(matches!(ed.shapes[0], Shape::Number { n: 42, .. }));
+    }
+
+    #[test]
+    fn number_size_controls_placement_selection_handles_hit_test_and_bake() {
+        let ctx = egui::Context::default();
+        let layout = TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let mut ed = Editor::default();
+        assert_eq!(ed.number_size, NUMBER_DEFAULT_SIZE);
+
+        ed.apply_number_size(60.0);
+        ed.place_number((80, 80));
+        assert!(matches!(
+            ed.shapes[0],
+            Shape::Number {
+                at: (80, 80),
+                n: 1,
+                size,
+                ..
+            } if (size - 60.0).abs() < 1e-4
+        ));
+
+        // Hit-test scales with badge radius (30px + 1px), so 25px away hits while 45px away misses.
+        assert_eq!(hit_shape(&ed.shapes, (105, 80), 2.0, layout), Some(0));
+        assert_eq!(hit_shape(&ed.shapes, (125, 80), 2.0, layout), None);
+
+        // Selecting a number exposes 4 corner handles and supports drag-resizing + undo.
+        ed.select_shape_index(Some(0));
+        let handles = shape_handles(&ed.shapes[0], layout);
+        assert_eq!(handles.len(), 4);
+        let (_, br) = handles
+            .iter()
+            .copied()
+            .find(|(h, _)| *h == ShapeHandle::BottomRight)
+            .expect("BottomRight handle");
+        assert_eq!(
+            hit_shape_handle(&ed.shapes[0], br, 6, layout),
+            Some(ShapeHandle::BottomRight)
+        );
+        let resized = resize_shape_from_origin(
+            &ed.shapes[0],
+            ShapeHandle::BottomRight,
+            br,
+            (br.0 + 15, br.1 + 15),
+            layout,
+        );
+        assert!(
+            resized.number_size().unwrap() > 80.0,
+            "dragging corner outward must enlarge badge"
+        );
+
+        // Slider/property edit on selected number updates size and supports undo.
+        ed.apply_number_size(40.0);
+        assert_eq!(ed.shapes[0].number_size(), Some(40.0));
+        ed.undo();
+        assert_eq!(ed.shapes[0].number_size(), Some(60.0));
+
+        // Selecting another smaller number syncs editor.number_size.
+        ed.select_shape_index(None);
+        ed.apply_number_size(20.0);
+        ed.place_number((20, 20));
+        ed.select_shape_index(Some(0));
+        assert_eq!(ed.number_size, 60.0);
+
+        // Baking a 60px badge fills pixels at distance 26 from center and stamps contrast ink inside.
+        let mut bgra = vec![0u8; 160 * 160 * 4];
+        let badge = Shape::Number {
+            at: (80, 80),
+            n: 8,
+            color: Rgba::rgb(220, 20, 20),
+            size: 60.0,
+        };
+        bake(
+            &mut bgra,
+            Region {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 160,
+            },
+            &[badge],
+        );
+        let ring_px = (80 * 160 + 106) * 4;
+        assert!(
+            bgra[ring_px + 2] > 180 && bgra[ring_px + 1] < 60,
+            "pixel 26px from center must be filled with red badge color"
+        );
+        let outside_px = (80 * 160 + 118) * 4;
+        assert_eq!(bgra[outside_px + 2], 0, "pixel outside 30px radius must remain empty");
+
+        let mut has_contrast_ink = false;
+        for y in 65..95 {
+            for x in 65..95 {
+                let i = (y * 160 + x) * 4;
+                if bgra[i] > 180 && bgra[i + 1] > 180 && bgra[i + 2] > 180 {
+                    has_contrast_ink = true;
+                    break;
+                }
+            }
+        }
+        assert!(has_contrast_ink, "baked large badge must render white digit ink inside");
     }
 }

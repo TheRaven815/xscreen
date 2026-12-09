@@ -916,10 +916,16 @@ pub fn hash_shape(shape: &Shape, hasher: &mut impl Hasher) {
             hr(color, hasher);
             size.to_bits().hash(hasher);
         }
-        Shape::Number { at, n, color } => {
+        Shape::Number {
+            at,
+            n,
+            color,
+            size,
+        } => {
             at.hash(hasher);
             n.hash(hasher);
             hr(color, hasher);
+            size.to_bits().hash(hasher);
         }
         Shape::Blur { a, b, kind } => {
             a.hash(hasher);

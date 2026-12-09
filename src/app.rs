@@ -398,6 +398,8 @@ pub struct App {
     pub(crate) album: crate::album::Album,
     pub(crate) studio: ImageStudio,
     updater: crate::update::Updater,
+    last_update_ui_tag: u8,
+    scroll_updates_frames: u8,
     install_requested: bool,
     installs: Option<mpsc::Sender<(crate::update::Staged, crate::i18n::Lang)>>,
     capture_exports: Vec<thread::JoinHandle<()>>,
@@ -420,10 +422,11 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         installs: mpsc::Sender<(crate::update::Staged, crate::i18n::Lang)>,
+        launch_mode: crate::update::LaunchMode,
     ) -> Result<Self, String> {
         ui::install_fonts(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
-        let native = Native::start(cc.egui_ctx.clone(), sender)?;
+        let native = Native::start(cc.egui_ctx.clone(), sender, launch_mode)?;
         let _ = thread::Builder::new()
             .name("xscreen-capture-warmup".into())
             .spawn(crate::capture::prewarm);
@@ -461,6 +464,8 @@ impl App {
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
             updater: crate::update::Updater::default(),
+            last_update_ui_tag: 0,
+            scroll_updates_frames: 0,
             install_requested: false,
             installs: Some(installs),
             capture_exports: Vec::new(),
@@ -1527,6 +1532,9 @@ impl eframe::App for App {
                                         text_layout,
                                         shift,
                                     );
+                                    if let Shape::Number { size, .. } = updated {
+                                        self.editor.number_size = size;
+                                    }
                                     if let Some(sh) = self.editor.shapes.get_mut(*index) {
                                         *sh = updated;
                                     }
@@ -1580,6 +1588,13 @@ impl eframe::App for App {
                         }
                     }
 
+                    let selected_is_number = self
+                        .editor
+                        .selected
+                        .and_then(|i| self.editor.shapes.get(i))
+                        .is_some_and(|sh| matches!(sh, Shape::Number { .. }));
+                    let number_size_ctx =
+                        self.editor.tool == Tool::Number || selected_is_number;
                     let width_tool = matches!(
                         self.editor.tool,
                         Tool::Select
@@ -1592,15 +1607,21 @@ impl eframe::App for App {
                             | Tool::Text
                     );
                     if self.editing
-                        && width_tool
+                        && (width_tool || number_size_ctx)
                         && is_cursor_on_this_monitor
                         && !popup_was_open
                         && !egui::Popup::is_any_open(viewport_ctx)
                         && (!ui_hit || self.editor.text_at.is_some())
                         && scroll != 0.0
                     {
-                        let next = (self.editor.width + scroll.signum()).clamp(1.0, 24.0);
-                        self.editor.set_width(next);
+                        if number_size_ctx {
+                            let next = (self.editor.number_size + scroll.signum() * 2.0)
+                                .clamp(edit::NUMBER_MIN_SIZE, edit::NUMBER_MAX_SIZE);
+                            self.editor.apply_number_size(next);
+                        } else {
+                            let next = (self.editor.width + scroll.signum()).clamp(1.0, 24.0);
+                            self.editor.set_width(next);
+                        }
                         viewport_ctx.request_repaint();
                     }
 
@@ -2024,7 +2045,8 @@ impl eframe::App for App {
                                     | Tool::Triangle
                                     | Tool::Pen => self.editor.width / scale,
                                     Tool::Marker => edit::MARKER_WIDTH / scale,
-                                    Tool::Select | Tool::Number | Tool::Blur => 0.0,
+                                    Tool::Number => self.editor.number_size / scale,
+                                    Tool::Select | Tool::Blur => 0.0,
                                 };
                                 if diameter > 0.0 {
                                     let center = egui::pos2(
@@ -2312,7 +2334,7 @@ impl eframe::App for App {
                                             if let Some(resp) = &number_resp {
                                                 egui::Popup::from_response(resp)
                                                     .gap(6.0)
-                                                    .width(190.0)
+                                                    .width(216.0)
                                                     .open_memory(number_popup.then_some(
                                                         egui::SetOpenCommand::Toggle,
                                                     ))
@@ -2324,7 +2346,7 @@ impl eframe::App for App {
                                                         egui::vec2(8.0, 6.0),
                                                     ))
                                                     .show(|ui| {
-                                                        ui.set_min_width(174.0);
+                                                        ui.set_min_width(200.0);
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 5.0;
                                                             ui.label(
@@ -2382,6 +2404,42 @@ impl eframe::App for App {
                                                             {
                                                                 self.editor.set_next_number(1);
                                                             }
+                                                        });
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    i18n.prop_stroke(),
+                                                                )
+                                                                .size(11.5)
+                                                                .color(palette.muted),
+                                                            );
+                                                            let mut sz = self.editor.number_size;
+                                                            let sl = ui.add(
+                                                                egui::Slider::new(
+                                                                    &mut sz,
+                                                                    edit::NUMBER_MIN_SIZE
+                                                                        ..=edit::NUMBER_MAX_SIZE,
+                                                                )
+                                                                .show_value(false),
+                                                            );
+                                                            if sl.changed() {
+                                                                self.editor
+                                                                    .apply_number_size(sz.round());
+                                                            }
+                                                            if sl.drag_stopped() {
+                                                                self.editor.break_coalesce();
+                                                            }
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{:.0} px",
+                                                                    self.editor.number_size.round()
+                                                                ))
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(palette.text),
+                                                            );
                                                         });
                                                     });
                                             }
@@ -2642,7 +2700,7 @@ impl eframe::App for App {
             && !self.album.copying
             && !matches!(
                 self.updater,
-                crate::update::Updater::Checking(_) | crate::update::Updater::Downloading(_, _)
+                crate::update::Updater::Checking(_) | crate::update::Updater::Downloading(_, _, _)
             );
 
         if is_tray_idle {
@@ -4099,11 +4157,16 @@ pub(super) fn paint_shape_mapped(
             };
             painter.galley(map(*at), text_layout.galley(text, *size), color_of(*color));
         }
-        Shape::Number { at, n, color } => {
+        Shape::Number {
+            at,
+            n,
+            color,
+            size,
+        } => {
             let c = map(*at);
-            let radius = (12.0 * px_to_ui).max(4.0);
+            let radius = (*size * 0.5 * px_to_ui).max(4.0);
             painter.circle_filled(c, radius, color_of(*color));
-            let font_px = if *n >= 100 { 9.5 } else { 12.0 };
+            let font_px = edit::number_font_size(*size, *n);
             painter.text(
                 c,
                 egui::Align2::CENTER_CENTER,
@@ -4305,6 +4368,8 @@ mod tests {
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
             updater: crate::update::Updater::default(),
+            last_update_ui_tag: 0,
+            scroll_updates_frames: 0,
             install_requested: false,
             installs: Some(mpsc::channel().0),
             capture_exports: Vec::new(),
@@ -4798,6 +4863,141 @@ mod tests {
                 modifiers: 6,
                 key: 0x53,
             }
+        );
+    }
+
+    #[test]
+    fn settings_updates_expansion_scrolls_status_and_progress_bar_above_status_bar() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Settings;
+        let status_bar_top = 660.0 - 24.0;
+
+        fn walk_shapes(
+            shapes: &[egui::epaint::ClippedShape],
+            f: &mut impl FnMut(&egui::Shape, egui::Rect),
+        ) {
+            fn visit(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                f: &mut impl FnMut(&egui::Shape, egui::Rect),
+            ) {
+                if let egui::Shape::Vec(items) = shape {
+                    for item in items {
+                        visit(item, clip, f);
+                    }
+                } else {
+                    f(shape, clip);
+                }
+            }
+            for cs in shapes {
+                visit(&cs.shape, cs.clip_rect, f);
+            }
+        }
+        let find_text = |out: &egui::FullOutput, needle: &str| -> Option<(egui::Rect, egui::Rect)> {
+            let mut found = None;
+            walk_shapes(&out.shapes, &mut |shape, clip| {
+                if found.is_none()
+                    && let egui::Shape::Text(t) = shape
+                    && t.galley.text().contains(needle)
+                {
+                    found = Some((t.visual_bounding_rect(), clip));
+                }
+            });
+            found
+        };
+
+        let mut sim_time = 0.0_f64;
+        let mut run_frame = |app: &mut App| -> egui::FullOutput {
+            sim_time += 0.05;
+            let mut input = studio_raw_input();
+            input.time = Some(sim_time);
+            ctx.run(input, |ctx| ui::show(app, ctx))
+        };
+
+        // Initial Idle frames
+        for _ in 0..2 {
+            let _ = run_frame(&mut app);
+        }
+
+        // Transition to Checking (simulates clicking "Check for updates")
+        let (_check_tx, check_rx) = mpsc::channel();
+        app.updater = crate::update::Updater::Checking(check_rx);
+        let mut out = run_frame(&mut app);
+        for _ in 0..10 {
+            out = run_frame(&mut app);
+        }
+        let mut texts = Vec::new();
+        walk_shapes(&out.shapes, &mut |shape, clip| {
+            if let egui::Shape::Text(t) = shape {
+                texts.push((t.galley.text().to_owned(), t.visual_bounding_rect(), clip));
+            }
+        });
+        let (checking_rect, checking_clip) = find_text(&out, "Checking GitHub")
+            .unwrap_or_else(|| panic!("checking status text must render; saw: {texts:?}"));
+        assert!(
+            checking_rect.max.y <= status_bar_top && checking_rect.max.y <= checking_clip.max.y,
+            "checking status {checking_rect:?} must be completely visible above status bar ({status_bar_top}) and clip {checking_clip:?}"
+        );
+
+        // Transition to Available (with Release notes below status)
+        let release = crate::update::Release::for_test("v0.2.3", 5 * 1024 * 1024);
+        app.updater = crate::update::Updater::Available(release.clone(), None);
+        for _ in 0..10 {
+            out = run_frame(&mut app);
+        }
+        let (avail_rect, avail_clip) =
+            find_text(&out, "v0.2.3 is available").expect("available status must render");
+        let (notes_rect, notes_clip) =
+            find_text(&out, "Release notes").expect("release notes link must render");
+        assert!(
+            avail_rect.max.y <= status_bar_top && avail_rect.max.y <= avail_clip.max.y,
+            "available status {avail_rect:?} must not be clipped by status bar"
+        );
+        assert!(
+            notes_rect.max.y <= status_bar_top && notes_rect.max.y <= notes_clip.max.y,
+            "release notes {notes_rect:?} must not be clipped by status bar"
+        );
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay);
+        assert!(
+            delay.is_some_and(|d| d >= std::time::Duration::from_millis(500)),
+            "steady-state Available updates view must not spin repaints: {delay:?}"
+        );
+
+        // Transition to Downloading with 45% progress
+        let progress = crate::update::DownloadProgress::new(release.bytes());
+        progress.set_downloaded((release.bytes() * 45) / 100);
+        let (_dl_tx, dl_rx) = mpsc::channel();
+        app.updater = crate::update::Updater::Downloading(release, progress, dl_rx);
+        for _ in 0..10 {
+            out = run_frame(&mut app);
+        }
+        let (pct_rect, pct_clip) =
+            find_text(&out, "45%").expect("download percentage must render");
+        assert!(
+            pct_rect.max.y <= status_bar_top && pct_rect.max.y <= pct_clip.max.y,
+            "download percentage {pct_rect:?} must be visible above status bar"
+        );
+        let mut bar_fill = None;
+        walk_shapes(&out.shapes, &mut |shape, clip| {
+            if bar_fill.is_none()
+                && let egui::Shape::Rect(r) = shape
+                && (r.rect.height() - 7.0).abs() < 0.5
+                && r.fill == Color32::from_rgb(64, 160, 245)
+            {
+                bar_fill = Some((r.rect, clip));
+            }
+        });
+        let (bar_rect, bar_clip) = bar_fill.expect("download progress bar fill must render");
+        assert!(
+            bar_rect.width() > 100.0
+                && bar_rect.max.y <= status_bar_top
+                && bar_rect.max.y <= bar_clip.max.y,
+            "progress bar {bar_rect:?} must be wide and completely visible above status bar"
         );
     }
 }

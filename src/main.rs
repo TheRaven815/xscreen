@@ -23,6 +23,8 @@ fn main() {
         native::InstanceLock::Acquired(guard) => guard,
         native::InstanceLock::AlreadyRunning => return,
     };
+    let launch_mode = update::detect_launch_mode();
+    startup::sync_if_set();
     // Pencere veya GDI çağrısından önce; winit'in varsayılanına bağlı kalma.
     unsafe {
         use windows::Win32::UI::HiDpi::*;
@@ -78,7 +80,7 @@ fn main() {
         "xscreen",
         options,
         Box::new(move |cc| {
-            let app = app::App::new(cc, updates)?;
+            let app = app::App::new(cc, updates, launch_mode)?;
             update::cleanup_after_start();
             Ok(Box::new(app))
         }),

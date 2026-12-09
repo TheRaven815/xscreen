@@ -17,9 +17,48 @@ use super::{is_sha256, is_windows_x64_exe};
 
 const APPLY: &str = "--xscreen-apply-update";
 const CLEANUP: &str = "--xscreen-cleanup-update";
+const ROLLBACK: &str = "--xscreen-update-failed";
 const HELPER: &str = "xscreen-update-helper.exe";
 const BACKUP: &str = "previous.exe";
 const REPARSE_POINT: u32 = 0x400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    Manual,
+    Autostart,
+    Updated,
+    UpdateRollback,
+}
+
+pub fn detect_launch_mode() -> LaunchMode {
+    launch_mode_from_args(std::env::args_os().skip(1))
+}
+
+pub(crate) fn launch_mode_from_args<I, S>(args: I) -> LaunchMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    if args.iter().any(|a| a.as_os_str() == OsStr::new(ROLLBACK)) {
+        return LaunchMode::UpdateRollback;
+    }
+    if args
+        .iter()
+        .any(|a| a.as_os_str() == OsStr::new(crate::startup::AUTOSTART_ARG))
+    {
+        return LaunchMode::Autostart;
+    }
+    if args.first().map(OsString::as_os_str) == Some(OsStr::new(CLEANUP))
+        && args.get(1).is_some_and(|name| stage_name(name))
+    {
+        return LaunchMode::Updated;
+    }
+    LaunchMode::Manual
+}
 
 pub fn install_after_exit(staged: Staged, lang: Lang) {
     let helper = staged.dir.path().join(HELPER);
@@ -45,7 +84,7 @@ pub fn install_after_exit(staged: Staged, lang: Lang) {
         Err(error) => {
             tracing::error!(%error, "update helper could not start");
             show_failure(lang, None, None);
-            let _ = Command::new(&staged.target).spawn();
+            let _ = Command::new(&staged.target).arg(ROLLBACK).spawn();
         }
     }
 }
@@ -70,7 +109,7 @@ pub fn helper_mode() -> Option<bool> {
             Err(failure) => {
                 show_failure(lang, Some(&failure.error), failure.backup.as_deref());
                 if failure.backup.is_none() {
-                    let _ = restart(&stage, &target);
+                    let _ = restart_after_failure(&stage, &target);
                 }
                 Err(failure.error)
             }
@@ -174,6 +213,15 @@ fn restart(stage: &Path, target: &Path) -> io::Result<()> {
     Command::new(target)
         .arg(CLEANUP)
         .arg(stage.file_name().ok_or_else(invalid_stage)?)
+        .spawn()?;
+    Ok(())
+}
+
+fn restart_after_failure(stage: &Path, target: &Path) -> io::Result<()> {
+    Command::new(target)
+        .arg(CLEANUP)
+        .arg(stage.file_name().ok_or_else(invalid_stage)?)
+        .arg(ROLLBACK)
         .spawn()?;
     Ok(())
 }
@@ -342,5 +390,31 @@ mod tests {
         ] {
             assert!(!single_name(OsStr::new(path)), "{path:?}");
         }
+    }
+
+    #[test]
+    fn launch_mode_distinguishes_manual_autostart_updated_and_rollback() {
+        let valid_stage = format!("{STAGE_PREFIX}AbCdEf012345");
+        assert_eq!(launch_mode_from_args::<[&str; 0], _>([]), LaunchMode::Manual);
+        assert_eq!(
+            launch_mode_from_args([crate::startup::AUTOSTART_ARG]),
+            LaunchMode::Autostart
+        );
+        assert_eq!(
+            launch_mode_from_args([CLEANUP, valid_stage.as_str()]),
+            LaunchMode::Updated
+        );
+        assert_eq!(
+            launch_mode_from_args([CLEANUP, valid_stage.as_str(), ROLLBACK]),
+            LaunchMode::UpdateRollback
+        );
+        assert_eq!(
+            launch_mode_from_args([ROLLBACK]),
+            LaunchMode::UpdateRollback
+        );
+        assert_eq!(
+            launch_mode_from_args([CLEANUP, "not-a-valid-stage"]),
+            LaunchMode::Manual
+        );
     }
 }

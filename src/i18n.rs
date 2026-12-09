@@ -720,4 +720,38 @@ impl Strings {
     pub fn tray_exit(&self) -> &'static str {
         self.pick("Exit", "Çıkış")
     }
+
+    // Tray notifications
+    pub fn notify_started(&self, hotkey: &str) -> String {
+        match self.lang {
+            Lang::En => format!(
+                "xscreen is ready. Press {hotkey} or click the tray icon to take a screenshot."
+            ),
+            Lang::Tr => format!(
+                "xscreen hazır. Ekran görüntüsü almak için {hotkey} tuşuna basabilir veya tepsi simgesine tıklayabilirsin."
+            ),
+        }
+    }
+    pub fn notify_updated(&self, version: &str) -> String {
+        match self.lang {
+            Lang::En => format!("Updated to v{version}. xscreen is ready in the system tray."),
+            Lang::Tr => format!("v{version} sürümüne güncellendi. xscreen sistem tepsisinde hazır."),
+        }
+    }
+    pub fn notify_hotkey_fallback(&self, fallback: &str) -> String {
+        match self.lang {
+            Lang::En => format!(
+                "Shortcut in use. {fallback} is active. Exclusive fullscreen games need the tray menu."
+            ),
+            Lang::Tr => format!(
+                "Kısayol kullanımda. {fallback} etkinleştirildi. Tam ekran oyunlar için tepsi menüsünü kullanabilirsin."
+            ),
+        }
+    }
+    pub fn notify_hotkey_none(&self) -> &'static str {
+        self.pick(
+            "Shortcuts are in use. Pick another from the tray Settings menu.",
+            "Kısayollar kullanımda. Tepsideki Ayarlar menüsünden başka bir kısayol seçebilirsin.",
+        )
+    }
 }

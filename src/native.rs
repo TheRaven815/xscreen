@@ -1707,6 +1707,7 @@ impl Native {
     pub fn start(
         context: egui::Context,
         events: mpsc::Sender<Event>,
+        launch_mode: crate::update::LaunchMode,
     ) -> std::result::Result<Self, String> {
         let (ready, result) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || unsafe {
@@ -1762,33 +1763,26 @@ impl Native {
                 let _ = ChangeWindowMessageFilterEx(hwnd, ACTIVATE, MSGFLT_ALLOW, None);
                 add_tray_icon(hwnd, icon);
                 let hotkey = config.hotkey;
-                if !config.greeted {
-                    let mut marked = config;
-                    marked.greeted = true;
-                    if marked.save().is_ok() {
-                        notify(
-                            hwnd,
-                            &format!("{} is active. Capture from the tray icon.", hotkey.label()),
-                        );
-                    }
-                }
                 let fallback = Hotkey {
                     modifiers: MOD_CONTROL.0,
                     ..Hotkey::default()
                 };
-                if state.register(hwnd, hotkey).is_err() {
-                    if hotkey == fallback || state.register(hwnd, fallback).is_err() {
-                        state.send(Event::Hotkey(None));
-                        notify(
-                            hwnd,
-                            "Shortcuts are in use. Pick another from the tray Settings menu.",
-                        );
-                    } else {
-                        notify(
-                            hwnd,
-                            "Shortcut in use. Ctrl+Print Screen is active. Exclusive fullscreen games need the tray menu.",
-                        );
-                    }
+                let hotkey_init = if state.register(hwnd, hotkey).is_ok() {
+                    StartupHotkey::Primary(hotkey)
+                } else if hotkey != fallback && state.register(hwnd, fallback).is_ok() {
+                    StartupHotkey::Fallback(fallback)
+                } else {
+                    state.send(Event::Hotkey(None));
+                    StartupHotkey::None
+                };
+                let s = Strings::new(config.lang);
+                if let Some(message) = startup_notification(
+                    launch_mode,
+                    hotkey_init,
+                    &s,
+                    crate::update::CURRENT_VERSION,
+                ) {
+                    notify(hwnd, &message);
                 }
                 let _ = ready.send(Ok(hwnd.0 as usize));
                 let mut message = MSG::default();
@@ -2008,6 +2002,35 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
         if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             tracing::warn!("Shell_NotifyIconW(NIM_ADD) deferred until TaskbarCreated");
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupHotkey {
+    Primary(Hotkey),
+    Fallback(Hotkey),
+    None,
+}
+
+fn startup_notification(
+    launch_mode: crate::update::LaunchMode,
+    hotkey: StartupHotkey,
+    s: &Strings,
+    version: &str,
+) -> Option<String> {
+    use crate::update::LaunchMode;
+    match launch_mode {
+        LaunchMode::Updated => Some(s.notify_updated(version)),
+        LaunchMode::Manual => Some(match hotkey {
+            StartupHotkey::Primary(hk) => s.notify_started(&hk.label()),
+            StartupHotkey::Fallback(hk) => s.notify_hotkey_fallback(&hk.label()),
+            StartupHotkey::None => s.notify_hotkey_none().to_owned(),
+        }),
+        LaunchMode::Autostart | LaunchMode::UpdateRollback => match hotkey {
+            StartupHotkey::Primary(_) => None,
+            StartupHotkey::Fallback(hk) => Some(s.notify_hotkey_fallback(&hk.label())),
+            StartupHotkey::None => Some(s.notify_hotkey_none().to_owned()),
+        },
     }
 }
 
@@ -2293,5 +2316,54 @@ mod tests {
         );
         assert_eq!(egui_key_to_vk(egui::Key::S), Some(0x53));
         assert_eq!(egui_key_to_vk(egui::Key::F24), Some(0x87));
+    }
+
+    #[test]
+    fn startup_notification_matches_launch_mode_rules() {
+        use crate::update::LaunchMode;
+        let primary = StartupHotkey::Primary(Hotkey::default());
+        let fallback = StartupHotkey::Fallback(Hotkey {
+            modifiers: MOD_CONTROL.0,
+            ..Hotkey::default()
+        });
+        let en = Strings::new(Lang::En);
+        let tr = Strings::new(Lang::Tr);
+
+        // Manual launch notifies user with active hotkey
+        let manual_en = startup_notification(LaunchMode::Manual, primary, &en, "0.2.4").unwrap();
+        assert!(manual_en.contains("Print Screen"));
+        let manual_tr = startup_notification(LaunchMode::Manual, primary, &tr, "0.2.4").unwrap();
+        assert!(manual_tr.contains("Print Screen"));
+
+        // Windows autostart stays completely silent when hotkey registers normally
+        assert_eq!(
+            startup_notification(LaunchMode::Autostart, primary, &en, "0.2.4"),
+            None
+        );
+        assert_eq!(
+            startup_notification(LaunchMode::Autostart, primary, &tr, "0.2.4"),
+            None
+        );
+
+        // Post-update restart shows ONLY the updated notification (not the manual launch message)
+        let updated_en = startup_notification(LaunchMode::Updated, primary, &en, "0.2.4").unwrap();
+        assert!(updated_en.contains("v0.2.4"));
+        assert_ne!(updated_en, manual_en);
+        let updated_tr = startup_notification(LaunchMode::Updated, primary, &tr, "0.2.4").unwrap();
+        assert!(updated_tr.contains("v0.2.4"));
+        assert_ne!(updated_tr, manual_tr);
+
+        // Rollback after failed update does not fire a manual launch notification
+        assert_eq!(
+            startup_notification(LaunchMode::UpdateRollback, primary, &en, "0.2.4"),
+            None
+        );
+
+        // Hotkey conflict still notifies on fallback/none
+        assert!(startup_notification(LaunchMode::Manual, fallback, &en, "0.2.4").is_some());
+        assert!(
+            startup_notification(LaunchMode::Autostart, StartupHotkey::None, &tr, "0.2.4")
+                .is_some()
+        );
     }
 }

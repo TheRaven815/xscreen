@@ -1,8 +1,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::Deserialize;
@@ -12,7 +16,9 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 mod install;
-pub use install::{cleanup_after_start, helper_mode, install_after_exit};
+pub use install::{
+    LaunchMode, cleanup_after_start, detect_launch_mode, helper_mode, install_after_exit,
+};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/TheRaven815/xscreen/releases/latest";
@@ -61,12 +67,61 @@ impl Release {
         &self.tag
     }
 
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub fn notes_url(&self) -> String {
         format!("{RELEASES}/tag/{}", self.tag)
     }
 
     fn asset_url(&self, name: &str) -> String {
         format!("{RELEASES}/download/{}/{name}", self.tag)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(tag: &str, bytes: u64) -> Self {
+        Self {
+            tag: tag.into(),
+            bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadProgress {
+    downloaded: Arc<AtomicU64>,
+    total: u64,
+}
+
+impl DownloadProgress {
+    pub fn new(total: u64) -> Self {
+        Self {
+            downloaded: Arc::new(AtomicU64::new(0)),
+            total,
+        }
+    }
+
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.downloaded() as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_downloaded(&self, bytes: u64) {
+        self.downloaded.store(bytes, Ordering::Relaxed);
     }
 }
 
@@ -125,7 +180,7 @@ pub enum Updater {
     Current,
     CheckFailed(Failure),
     Available(Release, Option<Failure>),
-    Downloading(Release, Job<Staged>),
+    Downloading(Release, DownloadProgress, Job<Staged>),
     Ready(Staged),
 }
 
@@ -133,7 +188,7 @@ impl Updater {
     pub fn check(&mut self, ctx: &egui::Context) {
         if matches!(
             self,
-            Self::Checking(_) | Self::Downloading(_, _) | Self::Ready(_)
+            Self::Checking(_) | Self::Downloading(_, _, _) | Self::Ready(_)
         ) {
             return;
         }
@@ -148,8 +203,11 @@ impl Updater {
             return;
         };
         let candidate = release.clone();
-        match background(ctx, move || download(candidate)) {
-            Ok(job) => *self = Self::Downloading(release.clone(), job),
+        let progress = DownloadProgress::new(release.bytes);
+        let counter = Arc::clone(&progress.downloaded);
+        let repaint_ctx = ctx.clone();
+        match background(ctx, move || download(candidate, counter, repaint_ctx)) {
+            Ok(job) => *self = Self::Downloading(release.clone(), progress, job),
             Err(failure) => *self = Self::Available(release.clone(), Some(failure)),
         }
     }
@@ -185,7 +243,7 @@ impl Updater {
                 Ok(Checked::Available(release)) => Self::Available(release, None),
                 Err(failure) => Self::CheckFailed(failure),
             }),
-            Self::Downloading(release, job) => receive(job).map(|result| match result {
+            Self::Downloading(release, _, job) => receive(job).map(|result| match result {
                 Ok(staged) => Self::Ready(staged),
                 Err(failure) => Self::Available(release.clone(), Some(failure)),
             }),
@@ -347,7 +405,11 @@ fn storage(error: io::Error) -> Failure {
     Failure::Storage
 }
 
-fn download(release: Release) -> Result<Staged, Failure> {
+fn download(
+    release: Release,
+    progress: Arc<AtomicU64>,
+    ctx: egui::Context,
+) -> Result<Staged, Failure> {
     let target = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(storage)?;
@@ -368,7 +430,14 @@ fn download(release: Release) -> Result<Staged, Failure> {
         .create_new(true)
         .open(dir.path().join(PAYLOAD))
         .map_err(storage)?;
-    write_verified(&mut source, &mut dest, release.bytes, &sha256)?;
+    let mut last_repaint = Instant::now() - Duration::from_millis(100);
+    write_verified(&mut source, &mut dest, release.bytes, &sha256, |bytes| {
+        progress.store(bytes, Ordering::Relaxed);
+        if bytes >= release.bytes || last_repaint.elapsed() >= Duration::from_millis(40) {
+            last_repaint = Instant::now();
+            ctx.request_repaint();
+        }
+    })?;
     Ok(Staged {
         dir,
         target,
@@ -382,6 +451,7 @@ fn write_verified(
     dest: &mut File,
     size: u64,
     expected: &str,
+    mut on_progress: impl FnMut(u64),
 ) -> Result<(), Failure> {
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
@@ -397,6 +467,7 @@ fn write_verified(
         }
         hash.update(&buf[..n]);
         dest.write_all(&buf[..n]).map_err(storage)?;
+        on_progress(bytes);
     }
     if bytes != size || format!("{:x}", hash.finalize()) != expected {
         return Err(Failure::Integrity);
@@ -529,17 +600,36 @@ mod tests {
         exe[86] = 2;
         exe[88..90].copy_from_slice(&[0x0b, 0x02]);
         let verify = |data: &[u8], len, hash: &str| {
-            write_verified(data, &mut tempfile::tempfile().unwrap(), len, hash)
+            let mut reported = Vec::new();
+            let res = write_verified(data, &mut tempfile::tempfile().unwrap(), len, hash, |n| {
+                reported.push(n);
+            });
+            (res, reported)
         };
         let hash = format!("{:x}", Sha256::digest(exe));
-        assert_eq!(verify(&exe, 128, &hash), Ok(()));
-        assert_eq!(verify(&exe, 127, &hash), Err(Failure::Integrity));
-        assert_eq!(verify(&exe, 129, &hash), Err(Failure::Integrity));
-        assert_eq!(verify(&exe, 128, &"0".repeat(64)), Err(Failure::Integrity));
+        let (res, reported) = verify(&exe, 128, &hash);
+        assert_eq!(res, Ok(()));
+        assert_eq!(reported.last().copied(), Some(128));
+        assert_eq!(verify(&exe, 127, &hash).0, Err(Failure::Integrity));
+        assert_eq!(verify(&exe, 129, &hash).0, Err(Failure::Integrity));
+        assert_eq!(verify(&exe, 128, &"0".repeat(64)).0, Err(Failure::Integrity));
         exe[68..70].copy_from_slice(&[0x4c, 0x01]); // x86
         assert_eq!(
-            verify(&exe, 128, &format!("{:x}", Sha256::digest(exe))),
+            verify(&exe, 128, &format!("{:x}", Sha256::digest(exe))).0,
             Err(Failure::Integrity)
         );
+    }
+
+    #[test]
+    fn download_progress_tracks_bytes_and_clamps_fraction() {
+        let progress = DownloadProgress::new(1000);
+        assert_eq!(progress.downloaded(), 0);
+        assert_eq!(progress.total(), 1000);
+        assert_eq!(progress.fraction(), 0.0);
+        progress.set_downloaded(250);
+        assert!((progress.fraction() - 0.25).abs() < 1e-6);
+        progress.set_downloaded(1500);
+        assert_eq!(progress.fraction(), 1.0);
+        assert_eq!(DownloadProgress::new(0).fraction(), 0.0);
     }
 }

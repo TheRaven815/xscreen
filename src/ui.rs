@@ -969,22 +969,34 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Page::Settings => {
                     egui::ScrollArea::vertical()
+                        .id_salt("settings_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             egui::Frame::NONE
-                                .inner_margin(Margin::symmetric(18, 14))
+                                .inner_margin(Margin {
+                                    left: 18,
+                                    right: 18,
+                                    top: 14,
+                                    bottom: 24,
+                                })
                                 .show(ui, |ui| {
                                     let avail_w = ui.available_width();
                                     let col_w = avail_w.min(660.0);
                                     let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(pad_x);
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(col_w, ui.available_height()),
-                                            egui::Layout::top_down(egui::Align::LEFT),
-                                            |ui| settings_view(app, ui, p, &s),
-                                        );
-                                    });
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::TOP),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            if pad_x > 0.0 {
+                                                ui.add_space(pad_x);
+                                            }
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(col_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| settings_view(app, ui, p, &s),
+                                            );
+                                        },
+                                    );
                                 });
                         });
                 }
@@ -3102,6 +3114,41 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                     }
 
                     if show_number {
+                        if show_color {
+                            bar_divider(ui, 22.0, p);
+                        }
+                        if !compact_row2 {
+                            ui.label(
+                                RichText::new(s.prop_stroke())
+                                    .size(CAPTION_SIZE)
+                                    .color(p.muted),
+                            );
+                        }
+                        let mut sz = sel_shape
+                            .as_ref()
+                            .and_then(|sh| sh.number_size())
+                            .unwrap_or(app.studio.editor.number_size);
+                        let sl = compact_slider(
+                            ui,
+                            &mut sz,
+                            edit::NUMBER_MIN_SIZE..=edit::NUMBER_MAX_SIZE,
+                            if compact_row2 { 64.0 } else { 88.0 },
+                            s.prop_stroke(),
+                            p,
+                        );
+                        if sl.changed() {
+                            app.studio.editor.apply_number_size(sz.round());
+                        }
+                        if sl.drag_stopped() {
+                            app.studio.editor.break_coalesce();
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0} px", sz.round()))
+                                .monospace()
+                                .size(CAPTION_SIZE)
+                                .color(p.text),
+                        );
+
                         bar_divider(ui, 22.0, p);
                         let editing_selected = matches!(sel_shape, Some(Shape::Number { .. }));
                         let lbl = if editing_selected {
@@ -3637,6 +3684,9 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                             text_layout,
                             shift,
                         );
+                        if let Shape::Number { size, .. } = updated {
+                            app.studio.editor.number_size = size;
+                        }
                         if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
                             *sh = updated;
                         }
@@ -4187,7 +4237,37 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         });
     });
 
-    settings_group(ui, s.sec_updates(), p, |ui| updates_view(app, ui, p, s));
+    let updates_resp = settings_group(ui, s.sec_updates(), p, |ui| updates_view(app, ui, p, s));
+    let tag = update_ui_tag(app);
+    if tag != app.last_update_ui_tag {
+        if tag != 0 {
+            app.scroll_updates_frames = 3;
+        }
+        app.last_update_ui_tag = tag;
+    }
+    if app.scroll_updates_frames > 0 {
+        ui.scroll_to_rect(updates_resp.rect.expand2(egui::vec2(0.0, 20.0)), None);
+        app.scroll_updates_frames -= 1;
+        if app.scroll_updates_frames > 0 {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn update_ui_tag(app: &App) -> u8 {
+    use crate::update::Updater;
+    match &app.updater {
+        Updater::Idle => 0,
+        Updater::Checking(_) => 1,
+        Updater::NoRelease => 2,
+        Updater::Current => 3,
+        Updater::CheckFailed(_) => 4,
+        Updater::Available(_, None) => 5,
+        Updater::Available(_, Some(_)) => 6,
+        Updater::Downloading(_, _, _) => 7,
+        Updater::Ready(_) if app.can_install_update() => 8,
+        Updater::Ready(_) => 9,
+    }
 }
 
 fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
@@ -4196,30 +4276,33 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     app.updater.poll();
     let busy = matches!(
         app.updater,
-        Updater::Checking(_) | Updater::Downloading(_, _)
+        Updater::Checking(_) | Updater::Downloading(_, _, _)
     );
     let ready = matches!(app.updater, Updater::Ready(_));
     let can_install = !ready || app.can_install_update();
-    let (status, error, notes) = match &app.updater {
-        Updater::Idle => (None, None, None),
-        Updater::Checking(_) => (Some(s.update_checking().into()), None, None),
-        Updater::NoRelease => (Some(s.update_no_release().into()), None, None),
-        Updater::Current => (Some(s.update_current().into()), None, None),
-        Updater::CheckFailed(failure) => (None, Some(*failure), None),
+    let (status, error, notes, download_progress) = match &app.updater {
+        Updater::Idle => (None, None, None, None),
+        Updater::Checking(_) => (Some(s.update_checking().into()), None, None, None),
+        Updater::NoRelease => (Some(s.update_no_release().into()), None, None, None),
+        Updater::Current => (Some(s.update_current().into()), None, None, None),
+        Updater::CheckFailed(failure) => (None, Some(*failure), None, None),
         Updater::Available(release, failure) => (
             Some(s.update_available(release.tag())),
             *failure,
             Some(release.notes_url()),
+            None,
         ),
-        Updater::Downloading(release, _) => (
+        Updater::Downloading(release, progress, _) => (
             Some(s.update_downloading(release.tag())),
             None,
             Some(release.notes_url()),
+            Some((progress.downloaded(), progress.total(), progress.fraction())),
         ),
         Updater::Ready(staged) => (
             Some(s.update_ready(staged.release().tag())),
             None,
             Some(staged.release().notes_url()),
+            None,
         ),
     };
 
@@ -4234,6 +4317,7 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let installed = s.update_installed(CURRENT_VERSION);
     let mut activate = false;
     let mut cancel = false;
+    let mut recheck = false;
     let controls = |ui: &mut egui::Ui| {
         activate = compact_btn(
             ui,
@@ -4250,9 +4334,7 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             cancel = compact_btn(ui, None, Some(label), label, true, BtnKind::Subtle, p).clicked();
         } else if download {
             let label = s.update_check();
-            if compact_btn(ui, None, Some(label), label, true, BtnKind::Subtle, p).clicked() {
-                app.updater.check(ui.ctx());
-            }
+            recheck = compact_btn(ui, None, Some(label), label, true, BtnKind::Subtle, p).clicked();
         }
     };
     let installed = RichText::new(installed).size(BODY_SIZE).color(p.text);
@@ -4266,12 +4348,42 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         });
     }
     if let Some(status) = status {
-        ui.horizontal_wrapped(|ui| {
-            if busy {
-                ui.add(egui::Spinner::new().size(11.0).color(p.accent_bright));
+        if let Some((downloaded, total, frac)) = download_progress {
+            let progress_label = format_download_progress(downloaded, total, frac);
+            if ui.available_width() < 420.0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Spinner::new().size(11.0).color(p.accent_bright));
+                    ui.label(RichText::new(status).size(CAPTION_SIZE).color(p.muted));
+                });
+                ui.label(
+                    RichText::new(progress_label)
+                        .monospace()
+                        .size(CAPTION_SIZE)
+                        .color(p.muted),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(11.0).color(p.accent_bright));
+                    ui.label(RichText::new(status).size(CAPTION_SIZE).color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(progress_label)
+                                .monospace()
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                    });
+                });
             }
-            ui.label(RichText::new(status).size(CAPTION_SIZE).color(p.muted));
-        });
+            update_progress_bar(ui, frac, p);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if busy {
+                    ui.add(egui::Spinner::new().size(11.0).color(p.accent_bright));
+                }
+                ui.label(RichText::new(status).size(CAPTION_SIZE).color(p.muted));
+            });
+        }
     }
     if let Some(error) = error {
         ui.label(
@@ -4299,17 +4411,68 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             RELEASES,
         );
     }
-    if cancel {
+    if recheck {
+        app.updater.check(ui.ctx());
+        app.scroll_updates_frames = 3;
+    } else if cancel {
         app.updater.cancel_ready();
     } else if activate {
         if ready {
             app.install_requested = true;
         } else if download {
             app.updater.download(ui.ctx());
+            app.scroll_updates_frames = 3;
         } else {
             app.updater.check(ui.ctx());
+            app.scroll_updates_frames = 3;
         }
     }
+}
+
+fn format_download_progress(downloaded: u64, total: u64, frac: f32) -> String {
+    let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if total >= 1024 * 1024 {
+        let mb = 1024.0 * 1024.0;
+        format!(
+            "{pct}%  ·  {:.1} / {:.1} MB",
+            downloaded as f64 / mb,
+            total as f64 / mb
+        )
+    } else if total > 0 {
+        format!(
+            "{pct}%  ·  {} / {} KB",
+            downloaded / 1024,
+            total.div_ceil(1024)
+        )
+    } else {
+        format!("{pct}%")
+    }
+}
+
+fn update_progress_bar(ui: &mut egui::Ui, fraction: f32, p: Palette) {
+    let frac = fraction.clamp(0.0, 1.0);
+    let width = ui.available_width().max(48.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 7.0), egui::Sense::hover());
+    let radius = 3.5;
+    let track_fill = if p.light { p.bg } else { p.canvas };
+    ui.painter().rect_filled(rect, radius, track_fill);
+    let fill_w = rect.width() * frac;
+    if fill_w > 0.5 {
+        let fill_rect = Rect::from_min_size(
+            rect.min,
+            egui::vec2(fill_w.max(radius * 2.0).min(rect.width()), rect.height()),
+        );
+        ui.painter().rect_filled(fill_rect, radius, p.accent_bright);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, p.line),
+        egui::StrokeKind::Inside,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::slider(false, (frac * 100.0).round() as f64, "Download progress")
+    });
 }
 
 fn hotkey_recorder_btn(
@@ -4373,7 +4536,12 @@ fn hotkey_recorder_btn(
     resp
 }
 
-fn settings_group(ui: &mut egui::Ui, heading: &str, p: Palette, body: impl FnOnce(&mut egui::Ui)) {
+fn settings_group(
+    ui: &mut egui::Ui,
+    heading: &str,
+    p: Palette,
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(
@@ -4392,7 +4560,8 @@ fn settings_group(ui: &mut egui::Ui, heading: &str, p: Palette, body: impl FnOnc
                 ui.spacing_mut().item_spacing.y = 8.0;
                 body(ui);
             });
-    });
+    })
+    .response
 }
 
 fn setting_row(
