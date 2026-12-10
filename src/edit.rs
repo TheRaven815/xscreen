@@ -1721,26 +1721,6 @@ pub fn crop_bgra(
     Some((out, [cw as u32, ch as u32]))
 }
 
-pub fn toolbar_anchor(
-    sel_local: (f32, f32, f32, f32),
-    screen: (f32, f32),
-    bar_h: f32,
-    gap: f32,
-) -> ((f32, f32), bool) {
-    let (x, y, w, h) = sel_local;
-    let sh = screen.1;
-    let right = x + w;
-    let below = y + h + gap;
-    let above = y - gap;
-    if below + bar_h <= sh {
-        ((right, below), false)
-    } else if above - bar_h >= 0.0 {
-        ((right, above), true)
-    } else {
-        ((right, (sh - 4.0).max(0.0)), true)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct ArrowGeometry {
     pub tip: (f32, f32),
@@ -3131,16 +3111,6 @@ const DIGITS: [[u8; 5]; 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn toolbar_anchor_flips_above_when_below_clips() {
-        let below = toolbar_anchor((10.0, 10.0, 80.0, 40.0), (400.0, 300.0), 44.0, 8.0);
-        assert_eq!(below, ((90.0, 58.0), false));
-        let above = toolbar_anchor((10.0, 260.0, 80.0, 30.0), (400.0, 300.0), 44.0, 8.0);
-        assert_eq!(above, ((90.0, 252.0), true));
-        let pinned = toolbar_anchor((10.0, 5.0, 380.0, 290.0), (400.0, 300.0), 44.0, 8.0);
-        assert_eq!(pinned, ((390.0, 296.0), true));
-    }
 
     #[test]
     fn undo_redo_caps_at_limit_and_drops_redo_on_push() {

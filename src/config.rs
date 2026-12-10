@@ -1,6 +1,313 @@
 use crate::{i18n::Lang, native::Hotkey};
 use std::path::{Path, PathBuf};
 
+/// Capture overlay toolbar anchor corner relative to the selection rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToolbarCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl ToolbarCorner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top_left",
+            Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim() {
+            "top_left" => Some(Self::TopLeft),
+            "top_right" => Some(Self::TopRight),
+            "bottom_left" => Some(Self::BottomLeft),
+            "bottom_right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+/// Customizable tool or action button on the screenshot capture overlay toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaptureToolItem {
+    Select,
+    Arrow,
+    Line,
+    Shapes,
+    Pen,
+    Marker,
+    Text,
+    Number,
+    Blur,
+    Color,
+    Undo,
+    Redo,
+    Studio,
+    Copy,
+    Save,
+    Close,
+}
+
+impl CaptureToolItem {
+    pub const ALL: [Self; 16] = [
+        Self::Select,
+        Self::Arrow,
+        Self::Line,
+        Self::Shapes,
+        Self::Pen,
+        Self::Marker,
+        Self::Text,
+        Self::Number,
+        Self::Blur,
+        Self::Color,
+        Self::Undo,
+        Self::Redo,
+        Self::Studio,
+        Self::Copy,
+        Self::Save,
+        Self::Close,
+    ];
+
+    pub const ANNOTATION_ITEMS: [Self; 10] = [
+        Self::Select,
+        Self::Arrow,
+        Self::Line,
+        Self::Shapes,
+        Self::Pen,
+        Self::Marker,
+        Self::Text,
+        Self::Number,
+        Self::Blur,
+        Self::Color,
+    ];
+
+    pub const ACTION_ITEMS: [Self; 6] = [
+        Self::Undo,
+        Self::Redo,
+        Self::Studio,
+        Self::Copy,
+        Self::Save,
+        Self::Close,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Arrow => "arrow",
+            Self::Line => "line",
+            Self::Shapes => "shapes",
+            Self::Pen => "pen",
+            Self::Marker => "marker",
+            Self::Text => "text",
+            Self::Number => "number",
+            Self::Blur => "blur",
+            Self::Color => "color",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::Studio => "studio",
+            Self::Copy => "copy",
+            Self::Save => "save",
+            Self::Close => "close",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim() {
+            "select" => Some(Self::Select),
+            "arrow" => Some(Self::Arrow),
+            "line" => Some(Self::Line),
+            "shapes" => Some(Self::Shapes),
+            "pen" => Some(Self::Pen),
+            "marker" => Some(Self::Marker),
+            "text" => Some(Self::Text),
+            "number" => Some(Self::Number),
+            "blur" => Some(Self::Blur),
+            "color" => Some(Self::Color),
+            "undo" => Some(Self::Undo),
+            "redo" => Some(Self::Redo),
+            "studio" => Some(Self::Studio),
+            "copy" => Some(Self::Copy),
+            "save" => Some(Self::Save),
+            "close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_index(self) -> usize {
+        Self::ALL.iter().position(|&item| item == self).unwrap_or(0)
+    }
+
+    /// Logical divider group used to draw separators between unrelated tool clusters.
+    pub fn group(self) -> u8 {
+        match self {
+            Self::Select
+            | Self::Arrow
+            | Self::Line
+            | Self::Shapes
+            | Self::Pen
+            | Self::Marker
+            | Self::Text
+            | Self::Number
+            | Self::Blur => 0,
+            Self::Color => 1,
+            Self::Undo | Self::Redo => 2,
+            Self::Studio | Self::Copy | Self::Save => 3,
+            Self::Close => 4,
+        }
+    }
+}
+
+/// Where a capture toolbar item is placed around the chosen corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarSlot {
+    Horizontal,
+    Vertical,
+    Hidden,
+}
+
+/// Persistent capture overlay toolbar customization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureToolbarConfig {
+    pub corner: ToolbarCorner,
+    pub horizontal: Vec<CaptureToolItem>,
+    pub vertical: Vec<CaptureToolItem>,
+}
+
+impl Default for CaptureToolbarConfig {
+    fn default() -> Self {
+        Self {
+            corner: ToolbarCorner::BottomRight,
+            horizontal: CaptureToolItem::ALL.to_vec(),
+            vertical: Vec::new(),
+        }
+    }
+}
+
+impl CaptureToolbarConfig {
+    /// Lightshot-style L-layout around the given corner:
+    /// annotation tools + color + undo/redo on the vertical bar, export/close actions on the horizontal bar.
+    pub fn l_layout(corner: ToolbarCorner) -> Self {
+        Self {
+            corner,
+            horizontal: vec![
+                CaptureToolItem::Studio,
+                CaptureToolItem::Copy,
+                CaptureToolItem::Save,
+                CaptureToolItem::Close,
+            ],
+            vertical: vec![
+                CaptureToolItem::Select,
+                CaptureToolItem::Arrow,
+                CaptureToolItem::Line,
+                CaptureToolItem::Shapes,
+                CaptureToolItem::Pen,
+                CaptureToolItem::Marker,
+                CaptureToolItem::Text,
+                CaptureToolItem::Number,
+                CaptureToolItem::Blur,
+                CaptureToolItem::Color,
+                CaptureToolItem::Undo,
+                CaptureToolItem::Redo,
+            ],
+        }
+    }
+
+    pub fn slot(&self, item: CaptureToolItem) -> ToolbarSlot {
+        if self.horizontal.contains(&item) {
+            ToolbarSlot::Horizontal
+        } else if self.vertical.contains(&item) {
+            ToolbarSlot::Vertical
+        } else {
+            ToolbarSlot::Hidden
+        }
+    }
+
+    pub fn set_slot(&mut self, item: CaptureToolItem, slot: ToolbarSlot) {
+        self.horizontal.retain(|&x| x != item);
+        self.vertical.retain(|&x| x != item);
+        let target = match slot {
+            ToolbarSlot::Horizontal => &mut self.horizontal,
+            ToolbarSlot::Vertical => &mut self.vertical,
+            ToolbarSlot::Hidden => return,
+        };
+        let rank = item.canonical_index();
+        let pos = target
+            .iter()
+            .position(|x| x.canonical_index() > rank)
+            .unwrap_or(target.len());
+        target.insert(pos, item);
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.horizontal.is_empty() && self.vertical.is_empty()
+    }
+
+    fn normalize(&mut self) {
+        let mut seen = Vec::with_capacity(CaptureToolItem::ALL.len());
+        self.horizontal.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(*item);
+                true
+            }
+        });
+        self.vertical.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(*item);
+                true
+            }
+        });
+    }
+}
+
+fn encode_items(items: &[CaptureToolItem]) -> String {
+    items
+        .iter()
+        .map(|item| item.code())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_items(raw: &str) -> Vec<CaptureToolItem> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    raw.split(',')
+        .filter_map(CaptureToolItem::from_code)
+        .collect()
+}
+
 /// Kalıcı ayar. `%APPDATA%/xscreen/config.json`. Bozuksa varsayılan, eski dosya `.bak`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -16,6 +323,7 @@ pub struct Config {
     pub greeted: bool,
     pub light_theme: bool,
     pub lang: Lang,
+    pub capture_toolbar: CaptureToolbarConfig,
 }
 
 impl Default for Config {
@@ -31,6 +339,7 @@ impl Default for Config {
             greeted: false,
             light_theme: false,
             lang: Lang::En,
+            capture_toolbar: CaptureToolbarConfig::default(),
         }
     }
 }
@@ -69,7 +378,7 @@ impl Config {
 
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\"\n}}\n",
+            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
             self.hotkey.modifiers,
             self.hotkey.key,
             json_escape(&self.save_dir),
@@ -81,6 +390,9 @@ impl Config {
             bool_json(self.greeted),
             bool_json(self.light_theme),
             self.lang.code(),
+            self.capture_toolbar.corner.code(),
+            encode_items(&self.capture_toolbar.horizontal),
+            encode_items(&self.capture_toolbar.vertical),
         )
     }
 }
@@ -142,9 +454,21 @@ fn parse(text: &str) -> Option<Config> {
             "copy_and_save" => config.copy_and_save = parse_bool(value)?,
             "greeted" => config.greeted = parse_bool(value)?,
             "light_theme" => config.light_theme = parse_bool(value)?,
+            "toolbar_corner" => {
+                if let Some(corner) = ToolbarCorner::from_code(&unescape(value)?) {
+                    config.capture_toolbar.corner = corner;
+                }
+            }
+            "toolbar_horizontal" => {
+                config.capture_toolbar.horizontal = decode_items(&unescape(value)?);
+            }
+            "toolbar_vertical" => {
+                config.capture_toolbar.vertical = decode_items(&unescape(value)?);
+            }
             _ => {}
         }
     }
+    config.capture_toolbar.normalize();
     if !saw_key || !config.hotkey.is_valid() {
         return None;
     }
@@ -268,6 +592,7 @@ mod tests {
             greeted: true,
             light_theme: true,
             lang: Lang::Tr,
+            capture_toolbar: CaptureToolbarConfig::l_layout(ToolbarCorner::TopLeft),
         };
         let parsed = parse(&config.to_json()).unwrap();
         assert_eq!(parsed, config);
@@ -314,5 +639,60 @@ mod tests {
         assert!(parse(r#"{ "hotkey_key": 91 }"#).is_none()); // VK_LWIN
         assert!(parse(r#"{ "hotkey_key": 256 }"#).is_none());
         assert!(parse(r#"{ "hotkey_modifiers": 32, "hotkey_key": 83 }"#).is_none());
+    }
+
+    #[test]
+    fn capture_toolbar_customization_roundtrip_dedupe_and_reset() {
+        let mut tb = CaptureToolbarConfig::default();
+        assert!(tb.is_default());
+        assert_eq!(tb.corner, ToolbarCorner::BottomRight);
+        assert_eq!(tb.slot(CaptureToolItem::Pen), ToolbarSlot::Horizontal);
+
+        tb.corner = ToolbarCorner::TopRight;
+        tb.set_slot(CaptureToolItem::Pen, ToolbarSlot::Vertical);
+        tb.set_slot(CaptureToolItem::Arrow, ToolbarSlot::Vertical);
+        tb.set_slot(CaptureToolItem::Blur, ToolbarSlot::Hidden);
+        assert!(!tb.is_default());
+        assert_eq!(tb.slot(CaptureToolItem::Pen), ToolbarSlot::Vertical);
+        assert_eq!(tb.slot(CaptureToolItem::Blur), ToolbarSlot::Hidden);
+        // Canonical ordering preserved inside vertical bar (Arrow before Pen)
+        assert_eq!(tb.vertical, vec![CaptureToolItem::Arrow, CaptureToolItem::Pen]);
+
+        let cfg = Config {
+            capture_toolbar: tb.clone(),
+            ..Config::default()
+        };
+        let parsed = parse(&cfg.to_json()).unwrap();
+        assert_eq!(parsed.capture_toolbar, tb);
+
+        // Duplicate entries across horizontal/vertical and unknown tokens normalize cleanly
+        let messy = r#"{
+            "hotkey_key": 44,
+            "toolbar_corner": "bottom_left",
+            "toolbar_horizontal": "copy,save,copy,unknown_tool",
+            "toolbar_vertical": "pen,copy,text,pen"
+        }"#;
+        let parsed_messy = parse(messy).unwrap();
+        assert_eq!(parsed_messy.capture_toolbar.corner, ToolbarCorner::BottomLeft);
+        assert_eq!(
+            parsed_messy.capture_toolbar.horizontal,
+            vec![CaptureToolItem::Copy, CaptureToolItem::Save]
+        );
+        assert_eq!(
+            parsed_messy.capture_toolbar.vertical,
+            vec![CaptureToolItem::Pen, CaptureToolItem::Text]
+        );
+
+        // Empty bars stay empty instead of snapping back to defaults
+        let empty = r#"{
+            "hotkey_key": 44,
+            "toolbar_horizontal": "",
+            "toolbar_vertical": ""
+        }"#;
+        let parsed_empty = parse(empty).unwrap();
+        assert!(parsed_empty.capture_toolbar.is_empty());
+
+        tb.reset();
+        assert!(tb.is_default());
     }
 }

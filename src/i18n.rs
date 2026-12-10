@@ -698,6 +698,98 @@ impl Strings {
         )
     }
 
+    // Capture Toolbar Customization
+    pub fn sec_capture_toolbar(&self) -> &'static str {
+        self.pick("Capture Toolbar", "Yakalama Araç Çubuğu")
+    }
+    pub fn desc_capture_toolbar(&self) -> &'static str {
+        self.pick(
+            "Pick an anchor corner, assign tools to its horizontal or vertical bar, or hide unused buttons.",
+            "Bir köşe seçin, araçları o köşenin yatay veya dikey çubuğuna yerleştirin ya da istemediklerinizi gizleyin.",
+        )
+    }
+    pub fn toolbar_corner_label(&self) -> &'static str {
+        self.pick("Anchor corner", "Çubuk köşesi")
+    }
+    pub fn toolbar_corner_tl(&self) -> &'static str {
+        self.pick("Top-Left", "Sol Üst")
+    }
+    pub fn toolbar_corner_tr(&self) -> &'static str {
+        self.pick("Top-Right", "Sağ Üst")
+    }
+    pub fn toolbar_corner_bl(&self) -> &'static str {
+        self.pick("Bottom-Left", "Sol Alt")
+    }
+    pub fn toolbar_corner_br(&self) -> &'static str {
+        self.pick("Bottom-Right", "Sağ Alt")
+    }
+    pub fn toolbar_slot_horizontal(&self) -> &'static str {
+        self.pick("Horiz", "Yatay")
+    }
+    pub fn toolbar_slot_vertical(&self) -> &'static str {
+        self.pick("Vert", "Dikey")
+    }
+    pub fn toolbar_slot_hidden(&self) -> &'static str {
+        self.pick("Hide", "Gizli")
+    }
+    pub fn toolbar_preset_l(&self) -> &'static str {
+        self.pick("L-Layout", "L Düzeni")
+    }
+    pub fn toolbar_preset_l_tip(&self) -> &'static str {
+        self.pick(
+            "Place drawing tools vertically and actions horizontally at the selected corner",
+            "Çizim araçlarını dikey, işlem tuşlarını yatay çubuğa yerleştir",
+        )
+    }
+    pub fn toolbar_reset(&self) -> &'static str {
+        self.pick("Reset", "Sıfırla")
+    }
+    pub fn toolbar_reset_tip(&self) -> &'static str {
+        self.pick(
+            "Reset capture toolbar corner and tools to defaults",
+            "Araç çubuğu köşesini ve tüm araçları varsayılana sıfırla",
+        )
+    }
+    pub fn toolbar_group_annotations(&self) -> &'static str {
+        self.pick("Annotation tools", "Çizim araçları")
+    }
+    pub fn toolbar_group_actions(&self) -> &'static str {
+        self.pick("History & actions", "Geçmiş ve işlemler")
+    }
+    pub fn toolbar_preview_hint(&self) -> &'static str {
+        self.pick(
+            "Click any corner on the preview to switch anchor",
+            "Köşeyi değiştirmek için önizlemedeki köşelerden birine tıklayın",
+        )
+    }
+    pub fn toolbar_all_hidden_hint(&self) -> &'static str {
+        self.pick(
+            "All buttons are hidden. Shortcuts (Enter, Ctrl+S, Ctrl+E, Esc) still work.",
+            "Tüm tuşlar gizli. Kısayollar (Enter, Ctrl+S, Ctrl+E, Esc) çalışmaya devam eder.",
+        )
+    }
+    pub fn capture_item_label(&self, item: crate::config::CaptureToolItem) -> &'static str {
+        use crate::config::CaptureToolItem;
+        match item {
+            CaptureToolItem::Select => self.pick("Select / Move", "Seç / Taşı"),
+            CaptureToolItem::Arrow => self.pick("Arrow", "Ok"),
+            CaptureToolItem::Line => self.pick("Line", "Çizgi"),
+            CaptureToolItem::Shapes => self.pick("Shapes", "Şekiller"),
+            CaptureToolItem::Pen => self.pick("Pen", "Kalem"),
+            CaptureToolItem::Marker => self.pick("Highlighter", "Fosforlu Kalem"),
+            CaptureToolItem::Text => self.pick("Text", "Metin"),
+            CaptureToolItem::Number => self.pick("Step Number", "Adım Numarası"),
+            CaptureToolItem::Blur => self.pick("Blur / Mosaic", "Bulanıklaştır"),
+            CaptureToolItem::Color => self.pick("Color", "Renk"),
+            CaptureToolItem::Undo => self.pick("Undo", "Geri Al"),
+            CaptureToolItem::Redo => self.pick("Redo", "İleri Al"),
+            CaptureToolItem::Studio => self.pick("Open in Editor", "Editör'de Aç"),
+            CaptureToolItem::Copy => self.pick("Copy", "Kopyala"),
+            CaptureToolItem::Save => self.pick("Save", "Kaydet"),
+            CaptureToolItem::Close => self.pick("Cancel / Close", "İptal / Kapat"),
+        }
+    }
+
     // Tray menu
     pub fn tray_capture(&self) -> &'static str {
         self.pick("Start / cancel capture", "Yakalama başlat / iptal")

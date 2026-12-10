@@ -1,6 +1,6 @@
 use crate::{
     capture::{Capture, CursorSnapshot, DesktopCapture, Frame, Region},
-    config::Config,
+    config::{CaptureToolItem, CaptureToolbarConfig, Config, ToolbarCorner},
     edit::{self, BlurKind, Editor, Shape, Tool},
     i18n::Strings,
     icons::{self, Glyph},
@@ -393,7 +393,8 @@ pub struct App {
     folder_draft: String,
     error: Option<String>,
     applying: bool,
-    toolbar_size: (f32, f32),
+    toolbar_h_measured: Option<((usize, usize), egui::Vec2)>,
+    toolbar_v_measured: Option<((usize, usize), egui::Vec2)>,
     pub(crate) page: Page,
     pub(crate) album: crate::album::Album,
     pub(crate) studio: ImageStudio,
@@ -459,7 +460,8 @@ impl App {
             folder_draft,
             error: None,
             applying: false,
-            toolbar_size: (0.0, TOOLBAR_H),
+            toolbar_h_measured: None,
+            toolbar_v_measured: None,
             page: Page::Album,
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
@@ -1130,6 +1132,19 @@ impl eframe::App for App {
                 w
             };
 
+            let toolbar_monitor = self
+                .selection
+                .filter(|s| s.width >= 8 && s.height >= 8)
+                .and_then(|sel| {
+                    select_toolbar_monitor(&self.overlay, sel, self.config.capture_toolbar.corner)
+                });
+            let (bar_h_entries, bar_v_entries) = build_capture_bar_entries(
+                &self.config.capture_toolbar,
+                self.editor.selected.is_some(),
+            );
+            let bar_h_key = bar_entries_key(&bar_h_entries);
+            let bar_v_key = bar_entries_key(&bar_v_entries);
+
             for (index, overlay) in self.overlay.iter_mut().enumerate() {
                 let Overlay {
                     bounds,
@@ -1747,10 +1762,13 @@ impl eframe::App for App {
                     } else {
                         None
                     };
-                    let toolbar_placement = if matches!(self.drag, DragState::Idle) && !alt {
+                    let toolbar_layout = if matches!(self.drag, DragState::Idle)
+                        && !alt
+                        && toolbar_monitor == Some(index)
+                    {
                         self.selection
                             .filter(|s| s.width >= 8 && s.height >= 8)
-                            .and_then(|sel| {
+                            .map(|sel| {
                                 let local = (
                                     (sel.x - bounds.x) as f32 / scale,
                                     (sel.y - bounds.y) as f32 / scale,
@@ -1759,39 +1777,39 @@ impl eframe::App for App {
                                 );
                                 let screen =
                                     (bounds.width as f32 / scale, bounds.height as f32 / scale);
-                                let gap = 8.0;
-                                let bar_h = self.toolbar_size.1.max(TOOLBAR_H);
-                                let ((ax, ay), above) =
-                                    edit::toolbar_anchor(local, screen, bar_h, gap);
-                                let on_this = local.0 < screen.0
-                                    && local.0 + local.2 > 0.0
-                                    && local.1 < screen.1
-                                    && local.1 + local.3 > 0.0
-                                    && ay >= 0.0
-                                    && ay < screen.1;
-                                on_this.then(|| {
-                                    let bar_w = if self.toolbar_size.0 > 1.0 {
-                                        self.toolbar_size.0
-                                    } else {
-                                        430.0
-                                    };
-                                    let max_x = ax.clamp(bar_w.min(screen.0), screen.0);
-                                    let min_x = (max_x - bar_w).max(0.0);
-                                    let min_y = if above {
-                                        (ay - bar_h).max(0.0)
-                                    } else {
-                                        ay.min((screen.1 - bar_h).max(0.0))
-                                    };
-                                    let rect = egui::Rect::from_min_size(
-                                        egui::pos2(min_x, min_y),
-                                        egui::vec2(bar_w, bar_h),
-                                    );
-                                    (ax, ay, above, rect)
-                                })
+                                let h_size = (!bar_h_entries.is_empty()).then(|| {
+                                    self.toolbar_h_measured
+                                        .filter(|(k, _)| *k == bar_h_key)
+                                        .map(|(_, sz)| (sz.x, sz.y))
+                                        .unwrap_or_else(|| estimate_bar_size(&bar_h_entries, false))
+                                });
+                                let v_size = (!bar_v_entries.is_empty()).then(|| {
+                                    self.toolbar_v_measured
+                                        .filter(|(k, _)| *k == bar_v_key)
+                                        .map(|(_, sz)| (sz.x, sz.y))
+                                        .unwrap_or_else(|| estimate_bar_size(&bar_v_entries, true))
+                                });
+                                compute_capture_bars_layout(
+                                    local,
+                                    screen,
+                                    self.config.capture_toolbar.corner,
+                                    h_size,
+                                    v_size,
+                                    8.0,
+                                )
                             })
                     } else {
                         None
                     };
+                    let mut toolbar_rects = Vec::with_capacity(2);
+                    if let Some(layout) = toolbar_layout {
+                        if let Some(r) = layout.horizontal {
+                            toolbar_rects.push(r);
+                        }
+                        if let Some(r) = layout.vertical {
+                            toolbar_rects.push(r);
+                        }
+                    }
 
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(
                         viewport_ctx,
@@ -1944,7 +1962,7 @@ impl eframe::App for App {
                                         local_rect,
                                         badge_size,
                                         screen_rect,
-                                        toolbar_placement.map(|(_, _, _, r)| r),
+                                        &toolbar_rects,
                                     );
                                     let badge_rect =
                                         egui::Rect::from_min_size(badge_pos, badge_size);
@@ -2182,447 +2200,142 @@ impl eframe::App for App {
                         },
                     );
 
-                    // Capture Floating Toolbar
+                    // Capture Floating Toolbars (Horizontal + Vertical anchored to chosen corner)
                     if matches!(self.drag, DragState::Idle)
                         && self
                             .selection
                             .is_some_and(|s| s.width >= 8 && s.height >= 8)
                     {
                         let screen = (bounds.width as f32 / scale, bounds.height as f32 / scale);
-                        if let Some((ax, ay, above, _)) = toolbar_placement {
-                            let tools = egui::Area::new(egui::Id::new(("tools", index)))
-                                .order(egui::Order::Foreground)
-                                .movable(false)
-                                .fixed_pos(egui::pos2(ax, ay))
-                                .pivot(if above {
-                                    egui::Align2::RIGHT_BOTTOM
-                                } else {
-                                    egui::Align2::RIGHT_TOP
-                                })
-                                .show(viewport_ctx, |ui| {
-                                    let shadow_idx = ui.painter().add(egui::Shape::Noop);
-                                    let resp = floating_surface_frame(
-                                        palette,
-                                        TOOLBAR_RADIUS,
-                                        egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
-                                    )
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(1.5, 0.0);
-                                        ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
-                                        ui.horizontal(|ui| {
-                                            let mut shape_popup = false;
-                                            let mut number_popup = false;
-                                            let mut number_resp = None;
-                                            let mut blur_popup = false;
-                                            let mut blur_resp = None;
-
-                                            // 1. Select / Move / Edit drawn objects
-                                            for tool in [Tool::Select, Tool::Arrow, Tool::Line] {
-                                                let selected =
-                                                    self.editing && self.editor.tool == tool;
-                                                let tip = tool.label_i18n(&i18n);
-                                                let resp = tool_icon(
-                                                    ui, tool, selected, false, tip, palette,
-                                                );
-                                                if resp.clicked() {
-                                                    self.editor.commit_text();
-                                                    self.editor.select_tool(tool);
-                                                    self.editing = true;
-                                                }
-                                            }
-
-                                            // 2. Shapes submenu
-                                            let shape_selected =
-                                                self.editing && self.editor.tool.is_shape();
-                                            let shape_tip =
-                                                self.editor.shape_tool.label_i18n(&i18n);
-                                            let shape_resp = tool_icon(
-                                                ui,
-                                                self.editor.shape_tool,
-                                                shape_selected,
-                                                true,
-                                                shape_tip,
-                                                palette,
-                                            );
-                                            if shape_resp.secondary_clicked()
-                                                || (shape_selected && shape_resp.clicked())
-                                            {
-                                                shape_popup = true;
-                                            } else if shape_resp.clicked() {
-                                                self.editor.commit_text();
-                                                self.editor.select_shape(self.editor.shape_tool);
-                                                self.editing = true;
-                                            }
-                                            egui::Popup::from_response(&shape_resp)
-                                                .gap(6.0)
-                                                .width(156.0)
-                                                .open_memory(
-                                                    shape_popup
-                                                        .then_some(egui::SetOpenCommand::Toggle),
-                                                )
-                                                .frame(floating_popup_frame(
-                                                    palette,
-                                                    egui::vec2(5.0, 5.0),
-                                                ))
-                                                .show(|ui| {
-                                                    ui.set_min_width(144.0);
-                                                    ui.spacing_mut().item_spacing =
-                                                        egui::vec2(0.0, 2.0);
-                                                    for kind in Tool::SHAPES {
-                                                        if shape_option(
-                                                            ui,
-                                                            kind,
-                                                            self.editor.shape_tool == kind,
-                                                            &i18n,
-                                                            palette,
-                                                        ) {
-                                                            self.editor.commit_text();
-                                                            self.editor.select_shape(kind);
-                                                            self.editing = true;
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                });
-
-                                            // 3. Pen, Marker, Text, Number, Blur
-                                            for tool in [
-                                                Tool::Pen,
-                                                Tool::Marker,
-                                                Tool::Text,
-                                                Tool::Number,
-                                                Tool::Blur,
-                                            ] {
-                                                let selected =
-                                                    self.editing && self.editor.tool == tool;
-                                                let tip_owned;
-                                                let tip = if tool == Tool::Number {
-                                                    tip_owned = format!(
-                                                        "{} (#{})",
-                                                        tool.label_i18n(&i18n),
-                                                        self.editor.next_number
-                                                    );
-                                                    tip_owned.as_str()
-                                                } else {
-                                                    tool.label_i18n(&i18n)
-                                                };
-                                                let has_sub =
-                                                    matches!(tool, Tool::Number | Tool::Blur);
-                                                let resp = tool_icon(
-                                                    ui, tool, selected, has_sub, tip, palette,
-                                                );
-                                                if tool == Tool::Blur
-                                                    && (resp.secondary_clicked()
-                                                        || (selected && resp.clicked()))
-                                                {
-                                                    blur_popup = true;
-                                                } else if tool == Tool::Number
-                                                    && (resp.secondary_clicked()
-                                                        || (selected && resp.clicked()))
-                                                {
-                                                    number_popup = true;
-                                                } else if resp.clicked() {
-                                                    self.editor.commit_text();
-                                                    self.editor.select_tool(tool);
-                                                    self.editing = true;
-                                                }
-                                                if tool == Tool::Blur {
-                                                    blur_resp = Some(resp);
-                                                } else if tool == Tool::Number {
-                                                    number_resp = Some(resp);
-                                                }
-                                            }
-                                            if let Some(resp) = &number_resp {
-                                                egui::Popup::from_response(resp)
-                                                    .gap(6.0)
-                                                    .width(216.0)
-                                                    .open_memory(number_popup.then_some(
-                                                        egui::SetOpenCommand::Toggle,
-                                                    ))
-                                                    .close_behavior(
-                                                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                                                    )
-                                                    .frame(floating_popup_frame(
-                                                        palette,
-                                                        egui::vec2(8.0, 6.0),
-                                                    ))
-                                                    .show(|ui| {
-                                                        ui.set_min_width(200.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    i18n.prop_number_start(),
-                                                                )
-                                                                .size(11.5)
-                                                                .color(palette.muted),
-                                                            );
-                                                            if ui
-                                                                .add_sized(
-                                                                    [22.0, 22.0],
-                                                                    egui::Button::new("−"),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                let next = self
-                                                                    .editor
-                                                                    .next_number
-                                                                    .saturating_sub(1)
-                                                                    .max(1);
-                                                                self.editor.set_next_number(next);
-                                                            }
-                                                            let mut val = self.editor.next_number;
-                                                            let dv = ui.add(
-                                                                egui::DragValue::new(&mut val)
-                                                                    .range(1..=999)
-                                                                    .speed(0.2),
-                                                            );
-                                                            if dv.changed() {
-                                                                self.editor.set_next_number(val);
-                                                            }
-                                                            if ui
-                                                                .add_sized(
-                                                                    [22.0, 22.0],
-                                                                    egui::Button::new("+"),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                self.editor.set_next_number(
-                                                                    self.editor.next_number + 1,
-                                                                );
-                                                            }
-                                                            if self.editor.next_number != 1
-                                                                && ui
-                                                                    .add_sized(
-                                                                        [22.0, 22.0],
-                                                                        egui::Button::new("1"),
-                                                                    )
-                                                                    .on_hover_text(
-                                                                        i18n.prop_number_reset_tip(
-                                                                        ),
-                                                                    )
-                                                                    .clicked()
-                                                            {
-                                                                self.editor.set_next_number(1);
-                                                            }
-                                                        });
-                                                        ui.add_space(4.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    i18n.prop_stroke(),
-                                                                )
-                                                                .size(11.5)
-                                                                .color(palette.muted),
-                                                            );
-                                                            let mut sz = self.editor.number_size;
-                                                            let sl = ui.add(
-                                                                egui::Slider::new(
-                                                                    &mut sz,
-                                                                    edit::NUMBER_MIN_SIZE
-                                                                        ..=edit::NUMBER_MAX_SIZE,
-                                                                )
-                                                                .show_value(false),
-                                                            );
-                                                            if sl.changed() {
-                                                                self.editor
-                                                                    .apply_number_size(sz.round());
-                                                            }
-                                                            if sl.drag_stopped() {
-                                                                self.editor.break_coalesce();
-                                                            }
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{:.0} px",
-                                                                    self.editor.number_size.round()
-                                                                ))
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(palette.text),
-                                                            );
-                                                        });
-                                                    });
-                                            }
-                                            if let Some(resp) = &blur_resp {
-                                                egui::Popup::from_response(resp)
-                                                    .gap(6.0)
-                                                    .width(176.0)
-                                                    .open_memory(
-                                                        blur_popup.then_some(
-                                                            egui::SetOpenCommand::Toggle,
-                                                        ),
-                                                    )
-                                                    .frame(floating_popup_frame(
-                                                        palette,
-                                                        egui::vec2(5.0, 5.0),
-                                                    ))
-                                                    .show(|ui| {
-                                                        ui.set_min_width(164.0);
-                                                        ui.spacing_mut().item_spacing =
-                                                            egui::vec2(0.0, 2.0);
-                                                        for kind in [
-                                                            BlurKind::Soft,
-                                                            BlurKind::Mosaic,
-                                                            BlurKind::Heavy,
-                                                        ] {
-                                                            if blur_option(
-                                                                ui,
-                                                                kind,
-                                                                self.editor.blur == kind,
-                                                                &i18n,
-                                                                palette,
-                                                            ) {
-                                                                self.editor.select_blur(kind);
-                                                                self.editing = true;
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                    });
-                                            }
-
-                                            // Color picker (updates selected shape too!)
-                                            let tool = self.editing.then_some(self.editor.tool);
-                                            if tool != Some(Tool::Blur) {
-                                                bar_sep(ui, palette);
-                                                let current = self.editor.active_color();
-                                                let mut picked = current;
-                                                color_chip(
-                                                    ui,
-                                                    &mut picked,
-                                                    &mut self.editor.custom,
-                                                    &mut self.editor.custom_open,
-                                                    i18n.color_tip(),
-                                                    palette,
-                                                );
-                                                if picked != current {
-                                                    self.editor.apply_color(picked);
-                                                }
-                                            }
-
-                                            bar_sep(ui, palette);
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Undo,
-                                                self.editor.can_undo(),
-                                                i18n.undo_tip(),
-                                                CellStyle::Default,
-                                                palette,
-                                            ) {
-                                                edit_action = Some(EditAction::Undo);
-                                            }
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Redo,
-                                                self.editor.can_redo(),
-                                                i18n.redo_tip(),
-                                                CellStyle::Default,
-                                                palette,
-                                            ) {
-                                                edit_action = Some(EditAction::Redo);
-                                            }
-                                            if self.editor.selected.is_some()
-                                                && icon_btn(
-                                                    ui,
-                                                    Icon::Delete,
-                                                    true,
-                                                    i18n.prop_delete_item(),
-                                                    CellStyle::Danger,
-                                                    palette,
-                                                )
-                                            {
-                                                edit_action = Some(EditAction::DeleteSelected);
-                                            }
-
-                                            bar_sep(ui, palette);
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Studio,
-                                                true,
-                                                &format!("{} · Ctrl+E", i18n.tab_editor()),
-                                                CellStyle::Default,
-                                                palette,
-                                            ) {
-                                                open_studio = true;
-                                            }
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Copy,
-                                                true,
-                                                &format!("{} · Enter", i18n.copy_image()),
-                                                CellStyle::Primary,
-                                                palette,
-                                            ) {
-                                                copy = true;
-                                            }
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Save,
-                                                true,
-                                                i18n.save_tip(),
-                                                CellStyle::Default,
-                                                palette,
-                                            ) {
-                                                save = true;
-                                            }
-                                            bar_sep(ui, palette);
-                                            if icon_btn(
-                                                ui,
-                                                Icon::Close,
-                                                true,
-                                                &format!("{} · Esc", i18n.cancel()),
-                                                CellStyle::Danger,
-                                                palette,
-                                            ) {
-                                                close = true;
-                                            }
-                                        });
-                                    });
-                                    ui.painter().set(
-                                        shadow_idx,
-                                        contact_shadow_shape(
-                                            resp.response.rect,
-                                            TOOLBAR_RADIUS,
+                        if let Some(layout) = toolbar_layout {
+                            let mut actions = ToolbarActions::default();
+                            if let Some(h_rect) = layout.horizontal {
+                                let tools = egui::Area::new(egui::Id::new(("tools_h", index)))
+                                    .order(egui::Order::Foreground)
+                                    .movable(false)
+                                    .fixed_pos(h_rect.min)
+                                    .pivot(egui::Align2::LEFT_TOP)
+                                    .show(viewport_ctx, |ui| {
+                                        let shadow_idx = ui.painter().add(egui::Shape::Noop);
+                                        let resp = floating_surface_frame(
                                             palette,
-                                        ),
-                                    );
-                                });
-                            self.toolbar_size =
-                                (tools.response.rect.width(), tools.response.rect.height());
+                                            TOOLBAR_RADIUS,
+                                            egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
+                                        )
+                                        .show(ui, |ui| {
+                                            render_capture_bar_entries(
+                                                ui,
+                                                &bar_h_entries,
+                                                false,
+                                                &mut self.editor,
+                                                &mut self.editing,
+                                                &i18n,
+                                                palette,
+                                                &mut actions,
+                                            );
+                                        });
+                                        ui.painter().set(
+                                            shadow_idx,
+                                            contact_shadow_shape(
+                                                resp.response.rect,
+                                                TOOLBAR_RADIUS,
+                                                palette,
+                                            ),
+                                        );
+                                    });
+                                self.toolbar_h_measured =
+                                    Some((bar_h_key, tools.response.rect.size()));
+                            }
+                            if let Some(v_rect) = layout.vertical {
+                                let tools = egui::Area::new(egui::Id::new(("tools_v", index)))
+                                    .order(egui::Order::Foreground)
+                                    .movable(false)
+                                    .fixed_pos(v_rect.min)
+                                    .pivot(egui::Align2::LEFT_TOP)
+                                    .show(viewport_ctx, |ui| {
+                                        let shadow_idx = ui.painter().add(egui::Shape::Noop);
+                                        let resp = floating_surface_frame(
+                                            palette,
+                                            TOOLBAR_RADIUS,
+                                            egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
+                                        )
+                                        .show(ui, |ui| {
+                                            render_capture_bar_entries(
+                                                ui,
+                                                &bar_v_entries,
+                                                true,
+                                                &mut self.editor,
+                                                &mut self.editing,
+                                                &i18n,
+                                                palette,
+                                                &mut actions,
+                                            );
+                                        });
+                                        ui.painter().set(
+                                            shadow_idx,
+                                            contact_shadow_shape(
+                                                resp.response.rect,
+                                                TOOLBAR_RADIUS,
+                                                palette,
+                                            ),
+                                        );
+                                    });
+                                self.toolbar_v_measured =
+                                    Some((bar_v_key, tools.response.rect.size()));
+                            }
+                            if actions.open_studio {
+                                open_studio = true;
+                            }
+                            if actions.copy {
+                                copy = true;
+                            }
+                            if actions.save {
+                                save = true;
+                            }
+                            if actions.close {
+                                close = true;
+                            }
+                            if let Some(act) = actions.edit_action {
+                                edit_action = Some(act);
+                            }
+                        }
 
-                            if self.editing
-                                && let Some(at) = self.editor.text_at
+                        if self.editing
+                            && let Some(at) = self.editor.text_at
+                            && bounds.x <= at.0
+                            && at.0 < bounds.x + bounds.width as i32
+                            && bounds.y <= at.1
+                            && at.1 < bounds.y + bounds.height as i32
+                        {
+                            let font = self.editor.text_size() / scale;
+                            let ink = self.editor.color;
+                            let ink = Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
+                            let pos = egui::pos2(
+                                (at.0 - bounds.x) as f32 / scale,
+                                (at.1 - bounds.y) as f32 / scale,
+                            );
+                            let resp = studio::live_text_input(
+                                viewport_ctx,
+                                egui::Id::new(("text", index)),
+                                pos,
+                                egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(screen.0, screen.1),
+                                ),
+                                &mut self.editor.text,
+                                font,
+                                ink,
+                                palette.accent,
+                                i18n.text_placeholder(),
+                            );
+                            if resp.lost_focus()
+                                && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
                             {
-                                let font = self.editor.text_size() / scale;
-                                let ink = self.editor.color;
-                                let ink =
-                                    Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
-                                let pos = egui::pos2(
-                                    (at.0 - bounds.x) as f32 / scale,
-                                    (at.1 - bounds.y) as f32 / scale,
-                                );
-                                let resp = studio::live_text_input(
-                                    viewport_ctx,
-                                    egui::Id::new(("text", index)),
-                                    pos,
-                                    egui::Rect::from_min_size(
-                                        egui::Pos2::ZERO,
-                                        egui::vec2(screen.0, screen.1),
-                                    ),
-                                    &mut self.editor.text,
-                                    font,
-                                    ink,
-                                    palette.accent,
-                                    i18n.text_placeholder(),
-                                );
-                                if resp.lost_focus()
-                                    && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    self.editor.commit_text();
-                                } else if self.editor.text_at.is_some()
-                                    && !egui::Popup::is_any_open(viewport_ctx)
-                                {
-                                    resp.request_focus();
-                                }
+                                self.editor.commit_text();
+                            } else if self.editor.text_at.is_some()
+                                && !egui::Popup::is_any_open(viewport_ctx)
+                            {
+                                resp.request_focus();
                             }
                         }
                     }
@@ -2754,6 +2467,575 @@ enum EditAction {
     DeleteSelected,
 }
 
+#[derive(Default)]
+struct ToolbarActions {
+    open_studio: bool,
+    copy: bool,
+    save: bool,
+    close: bool,
+    edit_action: Option<EditAction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarEntry {
+    Item(CaptureToolItem),
+    DeleteSelected,
+}
+
+impl BarEntry {
+    fn group(self) -> u8 {
+        match self {
+            Self::Item(item) => item.group(),
+            Self::DeleteSelected => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CaptureBarsLayout {
+    horizontal: Option<egui::Rect>,
+    vertical: Option<egui::Rect>,
+}
+
+fn select_toolbar_monitor(
+    overlays: &[Overlay],
+    sel: Region,
+    corner: ToolbarCorner,
+) -> Option<usize> {
+    let ax = if corner.is_right() {
+        sel.x + sel.width as i32 - 1
+    } else {
+        sel.x
+    };
+    let ay = if corner.is_bottom() {
+        sel.y + sel.height as i32 - 1
+    } else {
+        sel.y
+    };
+    if let Some(idx) = overlays.iter().position(|ov| {
+        ov.bounds.x <= ax
+            && ax < ov.bounds.x + ov.bounds.width as i32
+            && ov.bounds.y <= ay
+            && ay < ov.bounds.y + ov.bounds.height as i32
+    }) {
+        return Some(idx);
+    }
+    overlays
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ov)| {
+            let inter = intersect(ov.bounds, sel)?;
+            Some((idx, u64::from(inter.width) * u64::from(inter.height)))
+        })
+        .max_by_key(|&(_, area)| area)
+        .map(|(idx, _)| idx)
+}
+
+fn build_capture_bar_entries(
+    cfg: &CaptureToolbarConfig,
+    has_selected: bool,
+) -> (Vec<BarEntry>, Vec<BarEntry>) {
+    let mut h: Vec<BarEntry> = cfg.horizontal.iter().copied().map(BarEntry::Item).collect();
+    let mut v: Vec<BarEntry> = cfg.vertical.iter().copied().map(BarEntry::Item).collect();
+    if has_selected {
+        let mut inserted = false;
+        for anchor in [
+            CaptureToolItem::Redo,
+            CaptureToolItem::Undo,
+            CaptureToolItem::Select,
+        ] {
+            if let Some(pos) = h.iter().position(|&e| e == BarEntry::Item(anchor)) {
+                h.insert(pos + 1, BarEntry::DeleteSelected);
+                inserted = true;
+                break;
+            }
+            if let Some(pos) = v.iter().position(|&e| e == BarEntry::Item(anchor)) {
+                v.insert(pos + 1, BarEntry::DeleteSelected);
+                inserted = true;
+                break;
+            }
+        }
+        if !inserted {
+            if !h.is_empty() {
+                h.push(BarEntry::DeleteSelected);
+            } else if !v.is_empty() {
+                v.push(BarEntry::DeleteSelected);
+            }
+        }
+    }
+    (h, v)
+}
+
+fn bar_entries_key(entries: &[BarEntry]) -> (usize, usize) {
+    let mut seps = 0usize;
+    let mut prev = None;
+    for entry in entries {
+        let g = entry.group();
+        if prev.is_some_and(|pg| pg != g) {
+            seps += 1;
+        }
+        prev = Some(g);
+    }
+    (entries.len(), seps)
+}
+
+fn estimate_bar_size(entries: &[BarEntry], vertical: bool) -> (f32, f32) {
+    let (count, seps) = bar_entries_key(entries);
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let widgets = count + seps;
+    let main = count as f32 * TOOL_SIZE
+        + seps as f32 * SEP_W
+        + widgets.saturating_sub(1) as f32 * 1.5
+        + TOOLBAR_PAD * 2.0
+        + 2.0;
+    let cross = TOOLBAR_H;
+    if vertical {
+        (cross, main)
+    } else {
+        (main, cross)
+    }
+}
+
+fn compute_capture_bars_layout(
+    sel_local: (f32, f32, f32, f32),
+    screen: (f32, f32),
+    corner: ToolbarCorner,
+    h_size: Option<(f32, f32)>,
+    v_size: Option<(f32, f32)>,
+    gap: f32,
+) -> CaptureBarsLayout {
+    let (sx, sy, sw_sel, sh_sel) = sel_local;
+    let sel_l = sx;
+    let sel_t = sy;
+    let sel_r = sx + sw_sel;
+    let sel_b = sy + sh_sel;
+    let (sw, sh) = screen;
+    let margin = 4.0;
+    let clamp_x = |x: f32, w: f32| x.clamp(margin, (sw - w - margin).max(margin));
+    let clamp_y = |y: f32, h: f32| y.clamp(margin, (sh - h - margin).max(margin));
+
+    let horizontal = h_size.map(|(hw, hh)| {
+        let below = sel_b + gap;
+        let above = sel_t - gap - hh;
+        let hy = if corner.is_bottom() {
+            if below + hh <= sh - margin {
+                below
+            } else if above >= margin {
+                above
+            } else {
+                clamp_y(sel_b.min(sh) - hh - margin, hh)
+            }
+        } else if above >= margin {
+            above
+        } else if below + hh <= sh - margin {
+            below
+        } else {
+            clamp_y(sel_t.max(0.0) + margin, hh)
+        };
+        let hx = if corner.is_right() {
+            clamp_x(sel_r - hw, hw)
+        } else {
+            clamp_x(sel_l, hw)
+        };
+        egui::Rect::from_min_size(egui::pos2(hx, hy), egui::vec2(hw, hh))
+    });
+
+    let mut vertical = v_size.map(|(vw, vh)| {
+        let right = sel_r + gap;
+        let left = sel_l - gap - vw;
+        let vx = if corner.is_right() {
+            if right + vw <= sw - margin {
+                right
+            } else if left >= margin {
+                left
+            } else {
+                clamp_x(sel_r.min(sw) - vw - margin, vw)
+            }
+        } else if left >= margin {
+            left
+        } else if right + vw <= sw - margin {
+            right
+        } else {
+            clamp_x(sel_l.max(0.0) + margin, vw)
+        };
+        let vy = if corner.is_bottom() {
+            clamp_y(sel_b - vh, vh)
+        } else {
+            clamp_y(sel_t, vh)
+        };
+        egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh))
+    });
+
+    // If both bars exist and would overlap (e.g., fullscreen selection where both clamped inside),
+    // shift the vertical bar cleanly above or below the horizontal bar.
+    if let (Some(hr), Some(vr)) = (horizontal, vertical)
+        && hr.expand(2.0).intersects(vr)
+    {
+        let vh = vr.height();
+        let prefer_above = hr.center().y >= sh * 0.5;
+        let above_y = hr.min.y - gap - vh;
+        let below_y = hr.max.y + gap;
+        let next_y = if prefer_above {
+            if above_y >= margin {
+                above_y
+            } else if below_y + vh <= sh - margin {
+                below_y
+            } else {
+                clamp_y(above_y, vh)
+            }
+        } else if below_y + vh <= sh - margin {
+            below_y
+        } else if above_y >= margin {
+            above_y
+        } else {
+            clamp_y(below_y, vh)
+        };
+        vertical = Some(egui::Rect::from_min_size(
+            egui::pos2(vr.min.x, next_y),
+            vr.size(),
+        ));
+    }
+
+    CaptureBarsLayout {
+        horizontal,
+        vertical,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_capture_bar_entries(
+    ui: &mut egui::Ui,
+    entries: &[BarEntry],
+    vertical: bool,
+    editor: &mut Editor,
+    editing: &mut bool,
+    i18n: &Strings,
+    palette: CapturePalette,
+    actions: &mut ToolbarActions,
+) {
+    ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+    let body = |ui: &mut egui::Ui| {
+        let mut prev_group: Option<u8> = None;
+        for &entry in entries {
+            let group = entry.group();
+            if prev_group.is_some_and(|pg| pg != group) {
+                if vertical {
+                    bar_sep_h(ui, palette);
+                } else {
+                    bar_sep(ui, palette);
+                }
+            }
+            prev_group = Some(group);
+
+            match entry {
+                BarEntry::Item(CaptureToolItem::Select) => {
+                    render_simple_tool_btn(ui, Tool::Select, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Arrow) => {
+                    render_simple_tool_btn(ui, Tool::Arrow, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Line) => {
+                    render_simple_tool_btn(ui, Tool::Line, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Shapes) => {
+                    let mut shape_popup = false;
+                    let shape_selected = *editing && editor.tool.is_shape();
+                    let shape_tip = editor.shape_tool.label_i18n(i18n);
+                    let shape_resp = tool_icon(
+                        ui,
+                        editor.shape_tool,
+                        shape_selected,
+                        true,
+                        shape_tip,
+                        palette,
+                    );
+                    if shape_resp.secondary_clicked()
+                        || (shape_selected && shape_resp.clicked())
+                    {
+                        shape_popup = true;
+                    } else if shape_resp.clicked() {
+                        editor.commit_text();
+                        editor.select_shape(editor.shape_tool);
+                        *editing = true;
+                    }
+                    egui::Popup::from_response(&shape_resp)
+                        .gap(6.0)
+                        .width(156.0)
+                        .open_memory(shape_popup.then_some(egui::SetOpenCommand::Toggle))
+                        .frame(floating_popup_frame(palette, egui::vec2(5.0, 5.0)))
+                        .show(|ui| {
+                            ui.set_min_width(144.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                            for kind in Tool::SHAPES {
+                                if shape_option(
+                                    ui,
+                                    kind,
+                                    editor.shape_tool == kind,
+                                    i18n,
+                                    palette,
+                                ) {
+                                    editor.commit_text();
+                                    editor.select_shape(kind);
+                                    *editing = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+                BarEntry::Item(CaptureToolItem::Pen) => {
+                    render_simple_tool_btn(ui, Tool::Pen, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Marker) => {
+                    render_simple_tool_btn(ui, Tool::Marker, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Text) => {
+                    render_simple_tool_btn(ui, Tool::Text, editor, editing, i18n, palette);
+                }
+                BarEntry::Item(CaptureToolItem::Number) => {
+                    let mut number_popup = false;
+                    let selected = *editing && editor.tool == Tool::Number;
+                    let tip = format!("{} (#{})", Tool::Number.label_i18n(i18n), editor.next_number);
+                    let resp = tool_icon(ui, Tool::Number, selected, true, &tip, palette);
+                    if resp.secondary_clicked() || (selected && resp.clicked()) {
+                        number_popup = true;
+                    } else if resp.clicked() {
+                        editor.commit_text();
+                        editor.select_tool(Tool::Number);
+                        *editing = true;
+                    }
+                    egui::Popup::from_response(&resp)
+                        .gap(6.0)
+                        .width(216.0)
+                        .open_memory(number_popup.then_some(egui::SetOpenCommand::Toggle))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .frame(floating_popup_frame(palette, egui::vec2(8.0, 6.0)))
+                        .show(|ui| {
+                            ui.set_min_width(200.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    egui::RichText::new(i18n.prop_number_start())
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                                if ui.add_sized([22.0, 22.0], egui::Button::new("−")).clicked() {
+                                    let next = editor.next_number.saturating_sub(1).max(1);
+                                    editor.set_next_number(next);
+                                }
+                                let mut val = editor.next_number;
+                                let dv = ui.add(
+                                    egui::DragValue::new(&mut val).range(1..=999).speed(0.2),
+                                );
+                                if dv.changed() {
+                                    editor.set_next_number(val);
+                                }
+                                if ui.add_sized([22.0, 22.0], egui::Button::new("+")).clicked() {
+                                    editor.set_next_number(editor.next_number + 1);
+                                }
+                                if editor.next_number != 1
+                                    && ui
+                                        .add_sized([22.0, 22.0], egui::Button::new("1"))
+                                        .on_hover_text(i18n.prop_number_reset_tip())
+                                        .clicked()
+                                {
+                                    editor.set_next_number(1);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    egui::RichText::new(i18n.prop_stroke())
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                                let mut sz = editor.number_size;
+                                let sl = ui.add(
+                                    egui::Slider::new(
+                                        &mut sz,
+                                        edit::NUMBER_MIN_SIZE..=edit::NUMBER_MAX_SIZE,
+                                    )
+                                    .show_value(false),
+                                );
+                                if sl.changed() {
+                                    editor.apply_number_size(sz.round());
+                                }
+                                if sl.drag_stopped() {
+                                    editor.break_coalesce();
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0} px",
+                                        editor.number_size.round()
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.text),
+                                );
+                            });
+                        });
+                }
+                BarEntry::Item(CaptureToolItem::Blur) => {
+                    let mut blur_popup = false;
+                    let selected = *editing && editor.tool == Tool::Blur;
+                    let tip = Tool::Blur.label_i18n(i18n);
+                    let resp = tool_icon(ui, Tool::Blur, selected, true, tip, palette);
+                    if resp.secondary_clicked() || (selected && resp.clicked()) {
+                        blur_popup = true;
+                    } else if resp.clicked() {
+                        editor.commit_text();
+                        editor.select_tool(Tool::Blur);
+                        *editing = true;
+                    }
+                    egui::Popup::from_response(&resp)
+                        .gap(6.0)
+                        .width(176.0)
+                        .open_memory(blur_popup.then_some(egui::SetOpenCommand::Toggle))
+                        .frame(floating_popup_frame(palette, egui::vec2(5.0, 5.0)))
+                        .show(|ui| {
+                            ui.set_min_width(164.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                            for kind in [BlurKind::Soft, BlurKind::Mosaic, BlurKind::Heavy] {
+                                if blur_option(ui, kind, editor.blur == kind, i18n, palette) {
+                                    editor.select_blur(kind);
+                                    *editing = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+                BarEntry::Item(CaptureToolItem::Color) => {
+                    let current = editor.active_color();
+                    let mut picked = current;
+                    color_chip(
+                        ui,
+                        &mut picked,
+                        &mut editor.custom,
+                        &mut editor.custom_open,
+                        i18n.color_tip(),
+                        palette,
+                    );
+                    if picked != current {
+                        editor.apply_color(picked);
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Undo) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Undo,
+                        editor.can_undo(),
+                        i18n.undo_tip(),
+                        CellStyle::Default,
+                        palette,
+                    ) {
+                        actions.edit_action = Some(EditAction::Undo);
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Redo) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Redo,
+                        editor.can_redo(),
+                        i18n.redo_tip(),
+                        CellStyle::Default,
+                        palette,
+                    ) {
+                        actions.edit_action = Some(EditAction::Redo);
+                    }
+                }
+                BarEntry::DeleteSelected => {
+                    if icon_btn(
+                        ui,
+                        Icon::Delete,
+                        true,
+                        i18n.prop_delete_item(),
+                        CellStyle::Danger,
+                        palette,
+                    ) {
+                        actions.edit_action = Some(EditAction::DeleteSelected);
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Studio) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Studio,
+                        true,
+                        &format!("{} · Ctrl+E", i18n.tab_editor()),
+                        CellStyle::Default,
+                        palette,
+                    ) {
+                        actions.open_studio = true;
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Copy) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Copy,
+                        true,
+                        &format!("{} · Enter", i18n.copy_image()),
+                        CellStyle::Primary,
+                        palette,
+                    ) {
+                        actions.copy = true;
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Save) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Save,
+                        true,
+                        i18n.save_tip(),
+                        CellStyle::Default,
+                        palette,
+                    ) {
+                        actions.save = true;
+                    }
+                }
+                BarEntry::Item(CaptureToolItem::Close) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Close,
+                        true,
+                        &format!("{} · Esc", i18n.cancel()),
+                        CellStyle::Danger,
+                        palette,
+                    ) {
+                        actions.close = true;
+                    }
+                }
+            }
+        }
+    };
+
+    if vertical {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.5);
+        ui.vertical(body);
+    } else {
+        ui.spacing_mut().item_spacing = egui::vec2(1.5, 0.0);
+        ui.horizontal(body);
+    }
+}
+
+fn render_simple_tool_btn(
+    ui: &mut egui::Ui,
+    tool: Tool,
+    editor: &mut Editor,
+    editing: &mut bool,
+    i18n: &Strings,
+    palette: CapturePalette,
+) {
+    let selected = *editing && editor.tool == tool;
+    let tip = tool.label_i18n(i18n);
+    let resp = tool_icon(ui, tool, selected, false, tip, palette);
+    if resp.clicked() {
+        editor.commit_text();
+        editor.select_tool(tool);
+        *editing = true;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Undo,
@@ -2843,7 +3125,7 @@ fn dimension_badge_pos(
     sel_local: egui::Rect,
     badge_size: egui::Vec2,
     screen: egui::Rect,
-    toolbar_rect: Option<egui::Rect>,
+    toolbar_rects: &[egui::Rect],
 ) -> egui::Pos2 {
     let gap = 8.0;
     let margin = 6.0;
@@ -2866,26 +3148,52 @@ fn dimension_badge_pos(
             && r.min.y >= screen.min.y + margin - 0.5
             && r.max.y <= screen.max.y - margin + 0.5
     };
-    let clear_of_toolbar = |pos: egui::Pos2| {
-        toolbar_rect
-            .is_none_or(|tb| !egui::Rect::from_min_size(pos, badge_size).intersects(tb.expand(4.0)))
+    let clear_of_toolbars = |pos: egui::Pos2| {
+        let candidate = egui::Rect::from_min_size(pos, badge_size);
+        toolbar_rects
+            .iter()
+            .all(|tb| !candidate.intersects(tb.expand(4.0)))
     };
 
     let above_left = egui::pos2(
         clamp_x(sel_local.min.x),
         sel_local.min.y - badge_size.y - gap,
     );
+    let above_right = egui::pos2(
+        clamp_x(sel_local.max.x - badge_size.x),
+        sel_local.min.y - badge_size.y - gap,
+    );
     let below_left = egui::pos2(clamp_x(sel_local.min.x), sel_local.max.y + gap);
-    let inside_top = egui::pos2(clamp_x(sel_local.min.x + 8.0), sel_local.min.y + 8.0);
-    let mut candidates = vec![above_left, below_left, inside_top];
-    if let Some(tb) = toolbar_rect {
+    let below_right = egui::pos2(
+        clamp_x(sel_local.max.x - badge_size.x),
+        sel_local.max.y + gap,
+    );
+    let inside_top_left = egui::pos2(clamp_x(sel_local.min.x + 8.0), sel_local.min.y + 8.0);
+    let inside_top_right = egui::pos2(
+        clamp_x(sel_local.max.x - badge_size.x - 8.0),
+        sel_local.min.y + 8.0,
+    );
+    let inside_bottom_left = egui::pos2(
+        clamp_x(sel_local.min.x + 8.0),
+        sel_local.max.y - badge_size.y - 8.0,
+    );
+    let mut candidates = vec![
+        above_left,
+        above_right,
+        below_left,
+        below_right,
+        inside_top_left,
+        inside_top_right,
+        inside_bottom_left,
+    ];
+    for tb in toolbar_rects {
         candidates.push(egui::pos2(
             clamp_x(tb.min.x - badge_size.x - gap),
             clamp_y(sel_local.min.y - badge_size.y - gap),
         ));
     }
     for pos in candidates {
-        if fits_screen(pos) && clear_of_toolbar(pos) {
+        if fits_screen(pos) && clear_of_toolbars(pos) {
             return pos;
         }
     }
@@ -3402,6 +3710,18 @@ fn bar_sep(ui: &mut egui::Ui, p: CapturePalette) {
         [
             egui::pos2(x, rect.top() + 6.0),
             egui::pos2(x, rect.bottom() - 6.0),
+        ],
+        egui::Stroke::new(1.0_f32, p.edge),
+    );
+}
+
+fn bar_sep_h(ui: &mut egui::Ui, p: CapturePalette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(TOOL_SIZE, SEP_W), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 6.0, y),
+            egui::pos2(rect.right() - 6.0, y),
         ],
         egui::Stroke::new(1.0_f32, p.edge),
     );
@@ -4309,7 +4629,7 @@ mod tests {
         let sel = egui::Rect::from_min_size(egui::pos2(300.0, 720.0), egui::vec2(180.0, 60.0));
         let badge_size = egui::vec2(76.0, 24.0);
         let toolbar = egui::Rect::from_min_size(egui::pos2(100.0, 676.0), egui::vec2(380.0, 36.0));
-        let pos = dimension_badge_pos(sel, badge_size, screen, Some(toolbar));
+        let pos = dimension_badge_pos(sel, badge_size, screen, &[toolbar]);
         let badge = egui::Rect::from_min_size(pos, badge_size);
         assert!(
             !badge.intersects(toolbar),
@@ -4363,7 +4683,8 @@ mod tests {
             folder_draft: String::new(),
             error: None,
             applying: false,
-            toolbar_size: (0.0, TOOLBAR_H),
+            toolbar_h_measured: None,
+            toolbar_v_measured: None,
             page: Page::Album,
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
@@ -4999,5 +5320,211 @@ mod tests {
                 && bar_rect.max.y <= bar_clip.max.y,
             "progress bar {bar_rect:?} must be wide and completely visible above status bar"
         );
+    }
+
+    #[test]
+    fn capture_bars_layout_supports_all_four_corners_edge_flips_and_fullscreen() {
+        let screen = (1920.0, 1080.0);
+        let sel = (400.0, 250.0, 497.0, 520.0);
+        let h_sz = (140.0, TOOLBAR_H);
+        let v_sz = (TOOLBAR_H, 240.0);
+        let gap = 8.0;
+
+        for corner in ToolbarCorner::ALL {
+            let layout = compute_capture_bars_layout(sel, screen, corner, Some(h_sz), Some(v_sz), gap);
+            let hr = layout.horizontal.expect("horizontal rect");
+            let vr = layout.vertical.expect("vertical rect");
+            assert!(
+                !hr.intersects(vr),
+                "horizontal {hr:?} and vertical {vr:?} must not intersect for {corner:?}"
+            );
+            if corner.is_bottom() {
+                assert!((hr.min.y - (sel.1 + sel.3 + gap)).abs() < 0.5);
+                assert!((vr.max.y - (sel.1 + sel.3)).abs() < 0.5);
+            } else {
+                assert!((hr.max.y - (sel.1 - gap)).abs() < 0.5);
+                assert!((vr.min.y - sel.1).abs() < 0.5);
+            }
+            if corner.is_right() {
+                assert!((hr.max.x - (sel.0 + sel.2)).abs() < 0.5);
+                assert!((vr.min.x - (sel.0 + sel.2 + gap)).abs() < 0.5);
+            } else {
+                assert!((hr.min.x - sel.0).abs() < 0.5);
+                assert!((vr.max.x - (sel.0 - gap)).abs() < 0.5);
+            }
+        }
+
+        // Edge flips: near bottom-right edge, horizontal flips above and vertical flips left
+        let near_br = (1760.0, 1020.0, 150.0, 50.0);
+        let flipped = compute_capture_bars_layout(
+            near_br,
+            screen,
+            ToolbarCorner::BottomRight,
+            Some(h_sz),
+            Some(v_sz),
+            gap,
+        );
+        let fhr = flipped.horizontal.unwrap();
+        let fvr = flipped.vertical.unwrap();
+        assert!(fhr.max.y <= near_br.1, "horizontal flips above when below clips");
+        assert!(fvr.max.x <= near_br.0, "vertical flips left when right clips");
+
+        // Fullscreen selection: both bars stay inside screen and do not overlap
+        let full = (0.0, 0.0, 1920.0, 1080.0);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        for corner in ToolbarCorner::ALL {
+            let layout =
+                compute_capture_bars_layout(full, screen, corner, Some(h_sz), Some(v_sz), gap);
+            let hr = layout.horizontal.expect("fullscreen horizontal rect");
+            let vr = layout.vertical.expect("fullscreen vertical rect");
+            assert!(screen_rect.contains_rect(hr), "hr {hr:?} must stay on screen");
+            assert!(screen_rect.contains_rect(vr), "vr {vr:?} must stay on screen");
+            assert!(
+                !hr.intersects(vr),
+                "fullscreen bars must not overlap for {corner:?}: hr={hr:?}, vr={vr:?}"
+            );
+        }
+
+        // Top-left L-layout: dimension badge moves clear of both horizontal and vertical bars
+        let tl_layout = compute_capture_bars_layout(
+            sel,
+            screen,
+            ToolbarCorner::TopLeft,
+            Some(h_sz),
+            Some(v_sz),
+            gap,
+        );
+        let rects = [tl_layout.horizontal.unwrap(), tl_layout.vertical.unwrap()];
+        let badge_sz = egui::vec2(82.0, 24.0);
+        let sel_rect = egui::Rect::from_min_size(egui::pos2(sel.0, sel.1), egui::vec2(sel.2, sel.3));
+        let badge_pos = dimension_badge_pos(sel_rect, badge_sz, screen_rect, &rects);
+        let badge = egui::Rect::from_min_size(badge_pos, badge_sz);
+        for tb in rects {
+            assert!(!badge.intersects(tb), "badge {badge:?} must avoid {tb:?}");
+        }
+    }
+
+    #[test]
+    fn capture_bar_entries_respect_hidden_items_and_attach_contextual_delete() {
+        let mut cfg = CaptureToolbarConfig::l_layout(ToolbarCorner::BottomRight);
+        cfg.set_slot(CaptureToolItem::Blur, crate::config::ToolbarSlot::Hidden);
+        cfg.set_slot(CaptureToolItem::Redo, crate::config::ToolbarSlot::Hidden);
+
+        let (h, v) = build_capture_bar_entries(&cfg, false);
+        assert!(!h.contains(&BarEntry::Item(CaptureToolItem::Blur)));
+        assert!(!v.contains(&BarEntry::Item(CaptureToolItem::Blur)));
+        assert!(!h.contains(&BarEntry::DeleteSelected));
+        assert!(!v.contains(&BarEntry::DeleteSelected));
+
+        // When a shape is selected and Redo is hidden, DeleteSelected attaches right after Undo on the vertical bar
+        let (h2, v2) = build_capture_bar_entries(&cfg, true);
+        assert!(!h2.contains(&BarEntry::DeleteSelected));
+        let undo_idx = v2
+            .iter()
+            .position(|&e| e == BarEntry::Item(CaptureToolItem::Undo))
+            .expect("Undo present on vertical bar");
+        assert_eq!(v2.get(undo_idx + 1), Some(&BarEntry::DeleteSelected));
+
+        // When all tools are hidden, neither bar renders
+        let empty = CaptureToolbarConfig {
+            corner: ToolbarCorner::BottomRight,
+            horizontal: Vec::new(),
+            vertical: Vec::new(),
+        };
+        let (eh, ev) = build_capture_bar_entries(&empty, true);
+        assert!(eh.is_empty() && ev.is_empty());
+    }
+
+    #[test]
+    fn capture_toolbar_renders_vertical_and_horizontal_bars_without_panic() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let cfg = CaptureToolbarConfig::l_layout(ToolbarCorner::BottomLeft);
+        let (h_entries, v_entries) = build_capture_bar_entries(&cfg, true);
+        let mut editor = Editor::default();
+        let mut editing = true;
+        let i18n = Strings::new(crate::i18n::Lang::Tr);
+        let palette = capture_palette(false);
+
+        let mut h_size = egui::Vec2::ZERO;
+        let mut v_size = egui::Vec2::ZERO;
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(studio_raw_input(), |ctx| {
+                let mut actions = ToolbarActions::default();
+                let h_area = egui::Area::new(egui::Id::new("test_h"))
+                    .fixed_pos(egui::pos2(200.0, 400.0))
+                    .show(ctx, |ui| {
+                        render_capture_bar_entries(
+                            ui,
+                            &h_entries,
+                            false,
+                            &mut editor,
+                            &mut editing,
+                            &i18n,
+                            palette,
+                            &mut actions,
+                        );
+                    });
+                let v_area = egui::Area::new(egui::Id::new("test_v"))
+                    .fixed_pos(egui::pos2(140.0, 120.0))
+                    .show(ctx, |ui| {
+                        render_capture_bar_entries(
+                            ui,
+                            &v_entries,
+                            true,
+                            &mut editor,
+                            &mut editing,
+                            &i18n,
+                            palette,
+                            &mut actions,
+                        );
+                    });
+                h_size = h_area.response.rect.size();
+                v_size = v_area.response.rect.size();
+            });
+        }
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!primitives.is_empty());
+        assert!(
+            h_size.x > h_size.y,
+            "horizontal bar should be wider than tall: {h_size:?}"
+        );
+        assert!(
+            v_size.y > v_size.x,
+            "vertical bar should be taller than wide: {v_size:?}"
+        );
+    }
+
+    #[test]
+    fn settings_capture_toolbar_customization_renders_cleanly_in_all_themes_and_languages() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Settings;
+        for (light, lang, cfg) in [
+            (false, crate::i18n::Lang::En, CaptureToolbarConfig::default()),
+            (
+                true,
+                crate::i18n::Lang::Tr,
+                CaptureToolbarConfig::l_layout(ToolbarCorner::TopLeft),
+            ),
+            (
+                false,
+                crate::i18n::Lang::Tr,
+                CaptureToolbarConfig {
+                    corner: ToolbarCorner::BottomLeft,
+                    horizontal: Vec::new(),
+                    vertical: Vec::new(),
+                },
+            ),
+        ] {
+            app.config.light_theme = light;
+            app.config.lang = lang;
+            app.config.capture_toolbar = cfg;
+            let out = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+            let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(!primitives.is_empty());
+        }
     }
 }

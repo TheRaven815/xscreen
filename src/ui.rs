@@ -1,6 +1,7 @@
 use super::{App, Page};
 use crate::{
     capture::Region,
+    config::{CaptureToolItem, CaptureToolbarConfig, ToolbarCorner, ToolbarSlot},
     edit::{self, BlurKind, Rgba, Shape, Tool},
     i18n::{Lang, Strings},
     studio::{self, CropDrag, ShapeDrag},
@@ -4165,7 +4166,12 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         });
     });
 
-    // Section 3: Storage & Clipboard
+    // Section 3: Capture Toolbar Customization
+    settings_group(ui, s.sec_capture_toolbar(), p, |ui| {
+        capture_toolbar_settings_view(app, ui, p, s);
+    });
+
+    // Section 4: Storage & Clipboard
     settings_group(ui, s.sec_storage(), p, |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -4670,4 +4676,677 @@ fn file_size(bytes: u64) -> String {
     } else {
         format!("{} KB", bytes.div_ceil(1024))
     }
+}
+
+fn draw_capture_item_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    item: CaptureToolItem,
+    ink: Color32,
+    muted_swatch: bool,
+) {
+    use crate::icons::Glyph;
+    let size = rect.width().min(rect.height());
+    let glyph = match item {
+        CaptureToolItem::Select => Glyph::Select,
+        CaptureToolItem::Arrow => Glyph::Arrow,
+        CaptureToolItem::Line => Glyph::Line,
+        CaptureToolItem::Shapes => Glyph::Rect,
+        CaptureToolItem::Pen => Glyph::Pen,
+        CaptureToolItem::Marker => Glyph::Marker,
+        CaptureToolItem::Text => Glyph::Text,
+        CaptureToolItem::Number => Glyph::Number,
+        CaptureToolItem::Blur => Glyph::Blur,
+        CaptureToolItem::Color => {
+            let sw = (size * 0.72).clamp(6.0, 12.0);
+            let sw_rect = Rect::from_center_size(rect.center(), egui::vec2(sw, sw));
+            let fill = if muted_swatch {
+                with_alpha(Color32::from_rgb(229, 83, 75), 110)
+            } else {
+                Color32::from_rgb(229, 83, 75)
+            };
+            painter.rect_filled(sw_rect, 2.0, fill);
+            painter.rect_stroke(
+                sw_rect,
+                2.0,
+                Stroke::new(1.0_f32, with_alpha(ink, 170)),
+                egui::StrokeKind::Inside,
+            );
+            return;
+        }
+        CaptureToolItem::Undo => Glyph::Undo,
+        CaptureToolItem::Redo => Glyph::Redo,
+        CaptureToolItem::Studio => Glyph::Studio,
+        CaptureToolItem::Copy => Glyph::Copy,
+        CaptureToolItem::Save => Glyph::Save,
+        CaptureToolItem::Close => Glyph::Close,
+    };
+    crate::icons::paint_glyph(painter, rect, size, glyph, ink);
+}
+
+fn corner_label(corner: ToolbarCorner, s: &Strings) -> &'static str {
+    match corner {
+        ToolbarCorner::TopLeft => s.toolbar_corner_tl(),
+        ToolbarCorner::TopRight => s.toolbar_corner_tr(),
+        ToolbarCorner::BottomLeft => s.toolbar_corner_bl(),
+        ToolbarCorner::BottomRight => s.toolbar_corner_br(),
+    }
+}
+
+fn capture_toolbar_settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    let mut changed = false;
+
+    // Header description + quick L-Layout preset & Reset actions
+    let is_l_preset = app.config.capture_toolbar
+        == CaptureToolbarConfig::l_layout(app.config.capture_toolbar.corner);
+    let is_default = app.config.capture_toolbar.is_default();
+    let mut actions_ui = |ui: &mut egui::Ui, changed: &mut bool| {
+        if compact_btn(
+            ui,
+            Some(UiIcon::Refresh),
+            Some(s.toolbar_reset()),
+            s.toolbar_reset_tip(),
+            !is_default,
+            BtnKind::Subtle,
+            p,
+        )
+        .on_hover_text(s.toolbar_reset_tip())
+        .clicked()
+        {
+            app.config.capture_toolbar.reset();
+            *changed = true;
+        }
+        if compact_btn(
+            ui,
+            None,
+            Some(s.toolbar_preset_l()),
+            s.toolbar_preset_l_tip(),
+            true,
+            if is_l_preset {
+                BtnKind::ActiveTool
+            } else {
+                BtnKind::Subtle
+            },
+            p,
+        )
+        .on_hover_text(s.toolbar_preset_l_tip())
+        .clicked()
+        {
+            let corner = app.config.capture_toolbar.corner;
+            app.config.capture_toolbar = CaptureToolbarConfig::l_layout(corner);
+            *changed = true;
+        }
+    };
+
+    if ui.available_width() < 460.0 {
+        ui.label(
+            RichText::new(s.desc_capture_toolbar())
+                .size(CAPTION_SIZE)
+                .color(p.muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            actions_ui(ui, &mut changed);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            let desc_w = (ui.available_width() - 190.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(desc_w, CONTROL_H + 4.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(s.desc_capture_toolbar())
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                actions_ui(ui, &mut changed);
+            });
+        });
+    }
+
+    // Live interactive corner + horizontal/vertical bar preview
+    if capture_toolbar_preview(ui, &mut app.config.capture_toolbar, p, s) {
+        changed = true;
+    }
+
+    // Explicit corner selector row
+    setting_row(
+        ui,
+        s.toolbar_corner_label(),
+        if app.config.capture_toolbar.is_empty() {
+            s.toolbar_all_hidden_hint()
+        } else {
+            s.toolbar_preview_hint()
+        },
+        p,
+        |ui| {
+            for &corner in ToolbarCorner::ALL.iter().rev() {
+                let title = corner_label(corner, s);
+                let active = app.config.capture_toolbar.corner == corner;
+                if compact_btn(
+                    ui,
+                    None,
+                    Some(title),
+                    title,
+                    true,
+                    if active {
+                        BtnKind::ActiveTool
+                    } else {
+                        BtnKind::Subtle
+                    },
+                    p,
+                )
+                .clicked()
+                    && !active
+                {
+                    app.config.capture_toolbar.corner = corner;
+                    changed = true;
+                }
+            }
+        },
+    );
+
+    row_sep(ui, p);
+
+    // Per-tool Horizontal / Vertical / Hidden controls
+    if render_toolbar_item_group(
+        ui,
+        s.toolbar_group_annotations(),
+        &CaptureToolItem::ANNOTATION_ITEMS,
+        &mut app.config.capture_toolbar,
+        p,
+        s,
+    ) {
+        changed = true;
+    }
+    ui.add_space(4.0);
+    if render_toolbar_item_group(
+        ui,
+        s.toolbar_group_actions(),
+        &CaptureToolItem::ACTION_ITEMS,
+        &mut app.config.capture_toolbar,
+        p,
+        s,
+    ) {
+        changed = true;
+    }
+
+    if changed {
+        app.persist();
+    }
+}
+
+fn capture_toolbar_preview(
+    ui: &mut egui::Ui,
+    tb: &mut CaptureToolbarConfig,
+    p: Palette,
+    s: &Strings,
+) -> bool {
+    let mut changed = false;
+    let avail_w = ui.available_width().max(240.0);
+    let preview_h = 196.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, preview_h), egui::Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+
+    // Darkened screen backdrop
+    let backdrop = if p.light {
+        Color32::from_rgb(196, 202, 212)
+    } else {
+        Color32::from_rgb(16, 17, 20)
+    };
+    painter.rect_filled(rect, RADIUS_MD, backdrop);
+    painter.rect_stroke(
+        rect,
+        RADIUS_MD,
+        Stroke::new(1.0_f32, p.line),
+        egui::StrokeKind::Inside,
+    );
+
+    // Selection box centered inside the preview
+    let sel_w = (avail_w * 0.44).clamp(132.0, 240.0);
+    let sel_h = 112.0;
+    let sel = Rect::from_center_size(rect.center(), egui::vec2(sel_w, sel_h));
+
+    let sel_fill = if p.light {
+        Color32::from_rgb(244, 246, 250)
+    } else {
+        Color32::from_rgb(42, 46, 54)
+    };
+    painter.rect_filled(sel, 0.0, sel_fill);
+
+    // Subtle decorative silhouette inside the simulated screenshot
+    let ridge_col = if p.light {
+        Color32::from_rgba_unmultiplied(120, 134, 152, 42)
+    } else {
+        Color32::from_rgba_unmultiplied(210, 220, 235, 22)
+    };
+    let ridge = [
+        egui::pos2(sel.left() + 8.0, sel.bottom() - 8.0),
+        egui::pos2(
+            sel.left() + sel.width() * 0.30,
+            sel.top() + sel.height() * 0.44,
+        ),
+        egui::pos2(
+            sel.left() + sel.width() * 0.48,
+            sel.top() + sel.height() * 0.62,
+        ),
+        egui::pos2(
+            sel.left() + sel.width() * 0.68,
+            sel.top() + sel.height() * 0.30,
+        ),
+        egui::pos2(sel.right() - 8.0, sel.bottom() - 8.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        vec![ridge[0], ridge[1], ridge[2]],
+        ridge_col,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![ridge[0], ridge[2], ridge[3], ridge[4]],
+        ridge_col,
+        Stroke::NONE,
+    ));
+
+    // Selection outline
+    let border_col = if p.light {
+        Color32::from_rgb(44, 52, 64)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+    };
+    painter.rect_stroke(
+        sel,
+        0.0,
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    // Tiny dimension badge opposite the chosen corner's vertical edge
+    let badge_w = 50.0;
+    let badge_h = 15.0;
+    let badge_pos = match tb.corner {
+        ToolbarCorner::BottomRight => egui::pos2(sel.left(), sel.top() - badge_h - 5.0),
+        ToolbarCorner::BottomLeft => egui::pos2(sel.right() - badge_w, sel.top() - badge_h - 5.0),
+        ToolbarCorner::TopRight => egui::pos2(sel.left(), sel.bottom() + 5.0),
+        ToolbarCorner::TopLeft => egui::pos2(sel.right() - badge_w, sel.bottom() + 5.0),
+    };
+    let badge_rect = Rect::from_min_size(badge_pos, egui::vec2(badge_w, badge_h));
+    painter.rect_filled(badge_rect, 3.0, p.bar);
+    painter.rect_stroke(
+        badge_rect,
+        3.0,
+        Stroke::new(1.0_f32, p.line),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "497×520",
+        egui::FontId::monospace(9.0),
+        p.muted,
+    );
+
+    // Mini Horizontal Bar preview
+    let gap = 6.0;
+    if !tb.horizontal.is_empty() {
+        let count = tb.horizontal.len();
+        let max_w = (rect.width() - 16.0).max(60.0);
+        let pad = 3.0;
+        let cell = ((max_w - pad * 2.0) / count as f32).clamp(11.0, 15.0);
+        let bar_w = (count as f32 * cell + pad * 2.0).min(max_w);
+        let bar_h = 20.0;
+        let hy = if tb.corner.is_bottom() {
+            sel.bottom() + gap
+        } else {
+            sel.top() - gap - bar_h
+        };
+        let hx = if tb.corner.is_right() {
+            (sel.right() - bar_w).clamp(rect.left() + 6.0, rect.right() - bar_w - 6.0)
+        } else {
+            sel.left()
+                .clamp(rect.left() + 6.0, rect.right() - bar_w - 6.0)
+        };
+        let h_rect = Rect::from_min_size(egui::pos2(hx, hy), egui::vec2(bar_w, bar_h));
+        painter.rect_filled(h_rect, 4.0, p.bar);
+        painter.rect_stroke(
+            h_rect,
+            4.0,
+            Stroke::new(1.0_f32, p.accent_bright),
+            egui::StrokeKind::Inside,
+        );
+        let icon_sz = (cell - 3.0).clamp(8.5, 11.5);
+        for (i, &item) in tb.horizontal.iter().enumerate() {
+            let cx = h_rect.left() + pad + (i as f32 + 0.5) * cell;
+            let cell_r = Rect::from_center_size(
+                egui::pos2(cx, h_rect.center().y),
+                egui::vec2(icon_sz, icon_sz),
+            );
+            let ink = if item == CaptureToolItem::Copy {
+                let pill = Rect::from_center_size(
+                    egui::pos2(cx, h_rect.center().y),
+                    egui::vec2(cell - 1.0, bar_h - 4.0),
+                );
+                painter.rect_filled(pill, 2.5, p.accent);
+                p.accent_fg
+            } else {
+                p.text
+            };
+            draw_capture_item_icon(&painter, cell_r, item, ink, false);
+        }
+    }
+
+    // Mini Vertical Bar preview
+    if !tb.vertical.is_empty() {
+        let count = tb.vertical.len();
+        let max_h = (sel_h + 32.0).min(rect.height() - 12.0).max(52.0);
+        let pad = 3.0;
+        let cell = ((max_h - pad * 2.0) / count as f32).clamp(9.0, 14.0);
+        let bar_h = (count as f32 * cell + pad * 2.0).min(rect.height() - 12.0);
+        let bar_w = 20.0;
+        let vx = if tb.corner.is_right() {
+            sel.right() + gap
+        } else {
+            sel.left() - gap - bar_w
+        };
+        let vy = if tb.corner.is_bottom() {
+            (sel.bottom() - bar_h).clamp(rect.top() + 6.0, rect.bottom() - bar_h - 6.0)
+        } else {
+            sel.top()
+                .clamp(rect.top() + 6.0, rect.bottom() - bar_h - 6.0)
+        };
+        let v_rect = Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(bar_w, bar_h));
+        painter.rect_filled(v_rect, 4.0, p.bar);
+        painter.rect_stroke(
+            v_rect,
+            4.0,
+            Stroke::new(1.0_f32, p.accent_bright),
+            egui::StrokeKind::Inside,
+        );
+        let icon_sz = (cell - 2.0).clamp(8.0, 11.0);
+        for (i, &item) in tb.vertical.iter().enumerate() {
+            let cy = v_rect.top() + pad + (i as f32 + 0.5) * cell;
+            let cell_r = Rect::from_center_size(
+                egui::pos2(v_rect.center().x, cy),
+                egui::vec2(icon_sz, icon_sz),
+            );
+            let ink = if item == CaptureToolItem::Copy {
+                let pill = Rect::from_center_size(
+                    egui::pos2(v_rect.center().x, cy),
+                    egui::vec2(bar_w - 4.0, cell - 1.0),
+                );
+                painter.rect_filled(pill, 2.5, p.accent);
+                p.accent_fg
+            } else {
+                p.text
+            };
+            draw_capture_item_icon(&painter, cell_r, item, ink, false);
+        }
+    }
+
+    // Interactive 4 corner anchor targets directly on the selection rectangle
+    let corners = [
+        (ToolbarCorner::TopLeft, sel.left_top(), (1.0_f32, 1.0_f32)),
+        (
+            ToolbarCorner::TopRight,
+            sel.right_top(),
+            (-1.0_f32, 1.0_f32),
+        ),
+        (
+            ToolbarCorner::BottomLeft,
+            sel.left_bottom(),
+            (1.0_f32, -1.0_f32),
+        ),
+        (
+            ToolbarCorner::BottomRight,
+            sel.right_bottom(),
+            (-1.0_f32, -1.0_f32),
+        ),
+    ];
+    for (corner, pt, (dx, dy)) in corners {
+        let hit_rect = Rect::from_center_size(pt, egui::vec2(24.0, 24.0));
+        let id = ui.id().with(("tb_corner", corner.code()));
+        let resp = ui.interact(hit_rect, id, egui::Sense::click());
+        let active = tb.corner == corner;
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let tip = corner_label(corner, s);
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() && !active {
+            tb.corner = corner;
+            changed = true;
+        }
+        let arm = 8.0;
+        let col = if active {
+            p.accent_bright
+        } else if hovered {
+            p.text
+        } else {
+            with_alpha(p.muted, 190)
+        };
+        let stroke = Stroke::new(if active { 2.2_f32 } else { 1.5_f32 }, col);
+        painter.line_segment([pt, pt + egui::vec2(dx * arm, 0.0)], stroke);
+        painter.line_segment([pt, pt + egui::vec2(0.0, dy * arm)], stroke);
+        let dot_r = if active {
+            4.2
+        } else if hovered {
+            3.6
+        } else {
+            2.8
+        };
+        painter.circle_filled(pt, dot_r, if active { p.accent } else { p.bar });
+        painter.circle_stroke(pt, dot_r, Stroke::new(1.4_f32, col));
+    }
+
+    changed
+}
+
+fn render_toolbar_item_group(
+    ui: &mut egui::Ui,
+    heading: &str,
+    items: &[CaptureToolItem],
+    tb: &mut CaptureToolbarConfig,
+    p: Palette,
+    s: &Strings,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new(heading)
+            .size(LABEL_SIZE)
+            .strong()
+            .color(p.muted),
+    );
+    let avail_w = ui.available_width();
+    let two_cols = avail_w >= 500.0;
+    let col_gap = 8.0;
+    let col_w = if two_cols {
+        (avail_w - col_gap) * 0.5
+    } else {
+        avail_w
+    };
+
+    if two_cols {
+        for pair in items.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = col_gap;
+                if toolbar_item_row(ui, pair[0], col_w, tb, p, s) {
+                    changed = true;
+                }
+                if let Some(&second) = pair.get(1)
+                    && toolbar_item_row(ui, second, col_w, tb, p, s)
+                {
+                    changed = true;
+                }
+            });
+        }
+    } else {
+        for &item in items {
+            if toolbar_item_row(ui, item, col_w, tb, p, s) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn toolbar_item_row(
+    ui: &mut egui::Ui,
+    item: CaptureToolItem,
+    width: f32,
+    tb: &mut CaptureToolbarConfig,
+    p: Palette,
+    s: &Strings,
+) -> bool {
+    let mut changed = false;
+    let current = tb.slot(item);
+    let hidden = current == ToolbarSlot::Hidden;
+    let row_h = 28.0;
+
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
+    let bg = if hidden {
+        with_alpha(p.panel, 130)
+    } else {
+        p.panel
+    };
+    ui.painter().rect_filled(row_rect, RADIUS_SM, bg);
+    ui.painter().rect_stroke(
+        row_rect,
+        RADIUS_SM,
+        Stroke::new(1.0_f32, with_alpha(p.line, if hidden { 150 } else { 255 })),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(row_rect.left() + 14.0, row_rect.center().y),
+        egui::vec2(14.0, 14.0),
+    );
+    let ink = if hidden {
+        with_alpha(p.muted, 150)
+    } else {
+        p.text
+    };
+    draw_capture_item_icon(ui.painter(), icon_rect, item, ink, hidden);
+
+    // 3-way segmented control on the right: Horiz | Vert | Hide
+    let seg_labels = [
+        (ToolbarSlot::Horizontal, s.toolbar_slot_horizontal()),
+        (ToolbarSlot::Vertical, s.toolbar_slot_vertical()),
+        (ToolbarSlot::Hidden, s.toolbar_slot_hidden()),
+    ];
+    let seg_w = 39.0;
+    let seg_h = 20.0;
+    let total_seg_w = seg_w * 3.0;
+    let seg_left = row_rect.right() - total_seg_w - 5.0;
+    let seg_top = row_rect.center().y - seg_h * 0.5;
+
+    // Label clipped safely to the left of the segmented control
+    let label_left = row_rect.left() + 27.0;
+    let label_right = (seg_left - 6.0).max(label_left + 12.0);
+    let label_clip = Rect::from_min_max(
+        egui::pos2(label_left, row_rect.top()),
+        egui::pos2(label_right, row_rect.bottom()),
+    );
+    let label = s.capture_item_label(item);
+    ui.painter().with_clip_rect(label_clip).text(
+        egui::pos2(label_left, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(LABEL_SIZE),
+        ink,
+    );
+
+    let pill_rect = Rect::from_min_size(
+        egui::pos2(seg_left, seg_top),
+        egui::vec2(total_seg_w, seg_h),
+    );
+    ui.painter().rect_filled(pill_rect, RADIUS_SM, p.bar);
+
+    for (idx, (slot, text)) in seg_labels.into_iter().enumerate() {
+        let cell_rect = Rect::from_min_size(
+            egui::pos2(seg_left + idx as f32 * seg_w, seg_top),
+            egui::vec2(seg_w, seg_h),
+        );
+        let id = ui.id().with(("tb_slot", item.code(), idx));
+        let resp = ui.interact(cell_rect, id, egui::Sense::click());
+        let active = current == slot;
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let corner_r = match idx {
+            0 => CornerRadius {
+                nw: RADIUS_SM_U8,
+                sw: RADIUS_SM_U8,
+                ne: 0,
+                se: 0,
+            },
+            2 => CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: RADIUS_SM_U8,
+                se: RADIUS_SM_U8,
+            },
+            _ => CornerRadius::ZERO,
+        };
+        let (fill, fg) = if active {
+            if slot == ToolbarSlot::Hidden {
+                (p.err_soft, p.err)
+            } else {
+                (p.accent, p.accent_fg)
+            }
+        } else if hovered {
+            (p.hover, p.text)
+        } else {
+            (Color32::TRANSPARENT, p.muted)
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(cell_rect, corner_r, fill);
+        }
+        if idx > 0 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(cell_rect.left(), cell_rect.top() + 2.0),
+                    egui::pos2(cell_rect.left(), cell_rect.bottom() - 2.0),
+                ],
+                Stroke::new(1.0_f32, p.line),
+            );
+        }
+        ui.painter().text(
+            cell_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(10.5),
+            fg,
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                true,
+                active,
+                format!("{label}: {text}"),
+            )
+        });
+        focus_ring(ui, &resp, p);
+        if resp.clicked() && !active {
+            tb.set_slot(item, slot);
+            changed = true;
+        }
+    }
+
+    ui.painter().rect_stroke(
+        pill_rect,
+        RADIUS_SM,
+        Stroke::new(1.0_f32, p.line),
+        egui::StrokeKind::Inside,
+    );
+
+    changed
 }
