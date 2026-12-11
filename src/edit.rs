@@ -825,7 +825,7 @@ impl Editor {
         true
     }
 
-    pub fn duplicate_selected(&mut self) -> bool {
+    pub fn duplicate_selected_in(&mut self, canvas: Option<Region>) -> bool {
         let Some(idx) = self.selected else {
             return false;
         };
@@ -833,7 +833,7 @@ impl Editor {
             return false;
         };
         self.record_snapshot();
-        translate_shape(&mut copy, 16, 16);
+        translate_shape_fitted(&mut copy, 16, 16, canvas);
         if let Shape::Number { n, .. } = &mut copy {
             *n = self.next_number;
             self.next_number = self.next_number.saturating_add(1);
@@ -870,14 +870,19 @@ impl Editor {
         true
     }
 
+    #[cfg(test)]
     pub fn paste_copied(&mut self) -> bool {
+        self.paste_copied_in(None)
+    }
+
+    pub fn paste_copied_in(&mut self, canvas: Option<Region>) -> bool {
         let Some(mut copy) = self.copied_shape.clone() else {
             return false;
         };
         self.record_snapshot();
         self.paste_count = self.paste_count.saturating_add(1);
         let offset = self.paste_count.saturating_mul(16);
-        translate_shape(&mut copy, offset, offset);
+        translate_shape_fitted(&mut copy, offset, offset, canvas);
         if let Shape::Number { n, .. } = &mut copy {
             *n = self.next_number;
             self.next_number = self.next_number.saturating_add(1);
@@ -1548,6 +1553,126 @@ pub fn translate_shape(shape: &mut Shape, dx: i32, dy: i32) {
             at.1 += dy;
         }
     }
+}
+
+fn shape_approx_bounds(shape: &Shape) -> Option<Region> {
+    let aabb_pts = |pts: &[(f32, f32)]| -> Option<Region> {
+        let first = *pts.first()?;
+        let (mut min_x, mut min_y) = first;
+        let (mut max_x, mut max_y) = first;
+        for &(x, y) in pts.iter().skip(1) {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let x0 = min_x.floor() as i32;
+        let y0 = min_y.floor() as i32;
+        let x1 = max_x.ceil() as i32;
+        let y1 = max_y.ceil() as i32;
+        Some(Region {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(1) as u32,
+            height: (y1 - y0).max(1) as u32,
+        })
+    };
+    match shape {
+        Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. } | Shape::Blur { a, b, .. } => {
+            Some(norm_rect(*a, *b))
+        }
+        Shape::Rect { a, b, angle, .. } | Shape::Ellipse { a, b, angle, .. } => {
+            if angle.abs() < 1e-4 {
+                Some(norm_rect(*a, *b))
+            } else {
+                aabb_pts(&rect_corners_f32(*a, *b, *angle))
+            }
+        }
+        Shape::Triangle { a, b, angle, .. } => {
+            if angle.abs() < 1e-4 {
+                Some(norm_rect(*a, *b))
+            } else {
+                aabb_pts(&triangle_points_f32(*a, *b, *angle))
+            }
+        }
+        Shape::Pen { points, .. } | Shape::Marker { points, .. } => {
+            let first = *points.first()?;
+            let (mut min_x, mut min_y) = first;
+            let (mut max_x, mut max_y) = first;
+            for &(x, y) in points.iter().skip(1) {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            Some(Region {
+                x: min_x,
+                y: min_y,
+                width: (max_x - min_x).max(4) as u32,
+                height: (max_y - min_y).max(4) as u32,
+            })
+        }
+        Shape::Text { at, text, size, .. } => {
+            let lines = text.lines().count().max(1);
+            let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+            let width = (max_chars as f32 * *size * 0.58).ceil().max(*size) as u32;
+            let height = (lines as f32 * *size * 1.25).ceil().max(*size) as u32;
+            Some(Region {
+                x: at.0,
+                y: at.1,
+                width,
+                height,
+            })
+        }
+        Shape::Number { at, size, .. } => {
+            let r = (*size * 0.5).ceil().max(1.0) as i32 + 1;
+            Some(Region {
+                x: at.0 - r,
+                y: at.1 - r,
+                width: (r * 2) as u32,
+                height: (r * 2) as u32,
+            })
+        }
+    }
+}
+
+fn fit_axis_into_bounds(
+    origin: i32,
+    size: u32,
+    delta: i32,
+    min_bound: i32,
+    bound_size: u32,
+) -> i32 {
+    let desired = origin.saturating_add(delta);
+    let shape_len = size as i32;
+    let canvas_len = bound_size as i32;
+    if shape_len <= canvas_len {
+        let avail = canvas_len - shape_len;
+        let max_pos = min_bound + avail;
+        let target = if desired < min_bound {
+            min_bound
+        } else if desired > max_pos {
+            min_bound + (desired - min_bound).rem_euclid(avail + 1)
+        } else {
+            desired
+        };
+        target - origin
+    } else {
+        let min_pos = min_bound + canvas_len - shape_len;
+        let max_pos = min_bound;
+        desired.clamp(min_pos, max_pos) - origin
+    }
+}
+
+fn translate_shape_fitted(shape: &mut Shape, dx: i32, dy: i32, canvas: Option<Region>) {
+    let (actual_dx, actual_dy) = match (canvas.filter(|c| c.width > 0 && c.height > 0), shape_approx_bounds(shape)) {
+        (Some(bounds), Some(sb)) => (
+            fit_axis_into_bounds(sb.x, sb.width, dx, bounds.x, bounds.width),
+            fit_axis_into_bounds(sb.y, sb.height, dy, bounds.y, bounds.height),
+        ),
+        _ => (dx, dy),
+    };
+    translate_shape(shape, actual_dx, actual_dy);
 }
 
 fn resize_region_by_handle(
@@ -3896,5 +4021,56 @@ mod tests {
         ed.clear_copied_shape();
         assert!(!ed.has_copied_shape());
         assert!(!ed.paste_copied());
+    }
+
+    #[test]
+    fn smart_paste_and_duplicate_keep_shapes_inside_canvas_bounds() {
+        let canvas = Region {
+            x: 0,
+            y: 0,
+            width: 300,
+            height: 200,
+        };
+        let mut ed = Editor::default();
+        ed.push(Shape::Triangle {
+            a: (200, 120),
+            b: (280, 180),
+            color: Rgba::rgb(235, 59, 46),
+            width: 4.0,
+            filled: false,
+            angle: 0.0,
+        });
+        ed.select_shape_index(Some(0));
+        assert!(ed.copy_selected());
+
+        // Repeatedly pasting 12 times must keep every copy strictly inside canvas bounds
+        // and never pile consecutive copies onto the exact same coordinates.
+        let mut prev_pos = None;
+        for _ in 0..12 {
+            assert!(ed.paste_copied_in(Some(canvas)));
+            let pasted = ed.shapes.last().unwrap();
+            let b = shape_approx_bounds(pasted).unwrap();
+            assert!(b.x >= canvas.x, "x={} escaped left edge", b.x);
+            assert!(b.y >= canvas.y, "y={} escaped top edge", b.y);
+            assert!(
+                b.x + b.width as i32 <= canvas.x + canvas.width as i32,
+                "right={} escaped canvas width",
+                b.x + b.width as i32
+            );
+            assert!(
+                b.y + b.height as i32 <= canvas.y + canvas.height as i32,
+                "bottom={} escaped canvas height",
+                b.y + b.height as i32
+            );
+            assert_ne!(prev_pos, Some((b.x, b.y)), "consecutive pastes must stay distinct");
+            prev_pos = Some((b.x, b.y));
+        }
+
+        // Duplicate near bottom-right corner also stays inside canvas
+        ed.select_shape_index(Some(0));
+        assert!(ed.duplicate_selected_in(Some(canvas)));
+        let dup_b = shape_approx_bounds(ed.shapes.last().unwrap()).unwrap();
+        assert!(dup_b.x >= 0 && dup_b.x + dup_b.width as i32 <= 300);
+        assert!(dup_b.y >= 0 && dup_b.y + dup_b.height as i32 <= 200);
     }
 }

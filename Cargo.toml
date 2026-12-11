@@ -1,6 +1,6 @@
 [package]
 name = "xscreen"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "Native screen capture for Windows"
 

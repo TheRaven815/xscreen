@@ -660,6 +660,15 @@ impl ImageStudio {
         self.copied_shape_clipboard_seq = None;
     }
 
+    pub fn image_bounds(&self) -> Option<Region> {
+        self.has_image().then_some(Region {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        })
+    }
+
     pub fn paste_copied_shape(&mut self, ctx: &egui::Context) -> bool {
         if !self.has_image() || !self.editor.has_copied_shape() {
             return false;
@@ -673,7 +682,7 @@ impl ImageStudio {
         self.crop_mode = false;
         self.crop_rect = None;
         self.crop_drag = None;
-        if self.editor.paste_copied() {
+        if self.editor.paste_copied_in(self.image_bounds()) {
             self.sync_blurs(ctx, true);
             true
         } else {

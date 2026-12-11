@@ -773,8 +773,8 @@ fn consume_copy_shortcut(ctx: &egui::Context) -> bool {
     })
 }
 
-fn consume_paste_shortcut(ctx: &egui::Context) -> bool {
-    ctx.input_mut(|i| {
+fn consume_paste_shortcut(ctx: &egui::Context, native_paste: bool) -> bool {
+    let egui_paste = ctx.input_mut(|i| {
         let had_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
         let mut had_event = false;
         i.events.retain(|e| {
@@ -786,7 +786,8 @@ fn consume_paste_shortcut(ctx: &egui::Context) -> bool {
             }
         });
         had_key || had_event
-    })
+    });
+    egui_paste || native_paste
 }
 
 fn fresh_escape(ctx: &egui::Context) -> bool {
@@ -891,6 +892,8 @@ fn render_editor_discard(
 }
 
 pub(super) fn show(app: &mut App, ctx: &egui::Context) {
+    crate::native::ensure_main_paste_shortcut_hook(ctx);
+    let native_paste = crate::native::take_main_paste_shortcut();
     if app.applied_ui_theme != Some(app.config.light_theme) {
         style(ctx, app.config.light_theme);
         app.applied_ui_theme = Some(app.config.light_theme);
@@ -1008,7 +1011,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                         .show(ui, |ui| gallery_view(app, ui, p, &s));
                 }
                 Page::Editor => {
-                    editor_view(app, ui, p, &s);
+                    editor_view(app, ui, p, &s, native_paste);
                 }
                 Page::Settings => {
                     egui::ScrollArea::vertical()
@@ -2459,7 +2462,13 @@ fn render_album_preview(
     }
 }
 
-fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+fn editor_view(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    p: Palette,
+    s: &Strings,
+    native_paste: bool,
+) {
     let ctx = ui.ctx().clone();
     let text_editing = app.studio.editor.text_at.is_some();
     if app.editor_discard.is_none() && text_editing && fresh_escape(&ctx) {
@@ -2472,7 +2481,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         && !text_editing
         && !egui::Popup::is_any_open(&ctx)
     {
-        if consume_paste_shortcut(&ctx)
+        if consume_paste_shortcut(&ctx, native_paste)
             && !(app.studio.has_image() && app.studio.paste_copied_shape(&ctx))
         {
             request_editor_action(app, EditorDiscardAction::Paste, &ctx);
@@ -2512,7 +2521,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 app.pin_studio_image(&ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
-                && app.studio.editor.duplicate_selected()
+                && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
             {
                 app.studio.sync_blurs(&ctx, true);
             }
@@ -3345,7 +3354,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             )
                             .on_hover_text(s.prop_duplicate())
                             .clicked()
-                                && app.studio.editor.duplicate_selected()
+                                && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
                             {
                                 app.studio.sync_blurs(&ctx, true);
                             }
@@ -3879,12 +3888,20 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         studio::paint_dashed_rect(&painter, d_rect, p.accent_bright);
     }
 
-    // Selected shape dashed frame + white handles + Word-style Rotate knob
+    // Selected shape dimmed ghost outside image bounds + crisp dashed frame & handles on top
     if !app.studio.crop_mode
         && app.studio.editor.text_at.is_none()
         && let Some(sel_idx) = app.studio.editor.selected
         && let Some(sel_shape) = app.studio.editor.shapes.get(sel_idx)
     {
+        paint_selected_overflow_ghost(
+            &painter,
+            canvas_rect,
+            img_rect,
+            &img_bounds,
+            zoom,
+            sel_shape,
+        );
         let rotating_angle = matches!(
             app.studio.shape_drag,
             Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
@@ -4032,6 +4049,59 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         }
     } else {
         ctx.data_mut(|d| d.remove::<Rect>(egui::Id::new("studio_text_edit_rect")));
+    }
+}
+
+/// Paint any part of the currently selected shape that extends outside `img_rect` as a subtle
+/// translucent ghost on the surrounding pasteboard, keeping the exported in-canvas portion crisp.
+fn paint_selected_overflow_ghost(
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    img_rect: Rect,
+    img_bounds: &Region,
+    zoom: f32,
+    sel_shape: &Shape,
+) {
+    const GHOST_OPACITY: f32 = 0.32;
+    let vis = img_rect.intersect(canvas_rect);
+    if !vis.is_positive() {
+        let ghost_painter = painter.with_clip_rect(canvas_rect);
+        super::paint_shape_mapped_with_opacity(
+            &ghost_painter,
+            img_bounds,
+            img_rect.min,
+            zoom,
+            sel_shape,
+            None,
+            GHOST_OPACITY,
+        );
+        return;
+    }
+    let strips = [
+        Rect::from_min_max(canvas_rect.min, Pos2::new(canvas_rect.max.x, vis.min.y)),
+        Rect::from_min_max(Pos2::new(canvas_rect.min.x, vis.max.y), canvas_rect.max),
+        Rect::from_min_max(
+            Pos2::new(canvas_rect.min.x, vis.min.y),
+            Pos2::new(vis.min.x, vis.max.y),
+        ),
+        Rect::from_min_max(
+            Pos2::new(vis.max.x, vis.min.y),
+            Pos2::new(canvas_rect.max.x, vis.max.y),
+        ),
+    ];
+    for strip in strips {
+        if strip.is_positive() {
+            let ghost_painter = painter.with_clip_rect(strip);
+            super::paint_shape_mapped_with_opacity(
+                &ghost_painter,
+                img_bounds,
+                img_rect.min,
+                zoom,
+                sel_shape,
+                None,
+                GHOST_OPACITY,
+            );
+        }
     }
 }
 

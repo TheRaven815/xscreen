@@ -1014,6 +1014,8 @@ const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
 pub const MAIN_WINDOW_PREFIX: &str = "xscreen — ";
 const HOTKEY_CAPTURE_SUBCLASS_ID: usize = 2;
+#[cfg(not(test))]
+const PASTE_SHORTCUT_SUBCLASS_ID: usize = 3;
 
 pub struct SingleInstance {
     handle: HANDLE,
@@ -1438,6 +1440,192 @@ unsafe extern "system" fn hotkey_capture_subclass_proc(
             WM_SYSCOMMAND if (wparam.0 & 0xfff0) == SC_KEYMENU as usize => LRESULT(0),
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[derive(Default)]
+struct PasteShortcutState {
+    main_hwnd: Option<isize>,
+    pending_hwnds: Vec<isize>,
+    #[cfg(not(test))]
+    ctx: Option<egui::Context>,
+}
+
+thread_local! {
+    static PASTE_SHORTCUTS: std::cell::RefCell<PasteShortcutState> =
+        std::cell::RefCell::new(PasteShortcutState::default());
+}
+
+/// Returns true when a Win32 `WM_KEYDOWN` represents a non-repeat paste shortcut
+/// (`Ctrl+V` or `Shift+Insert`) without extra modifiers (such as Alt/AltGr or Win).
+fn is_paste_keydown(vk: u32, mods: u32, is_repeat: bool) -> bool {
+    if is_repeat {
+        return false;
+    }
+    let clean_mods = mods & Hotkey::MOD_MASK;
+    (vk == VK_V.0 as u32 && clean_mods == MOD_CONTROL.0)
+        || (vk == VK_INSERT.0 as u32 && clean_mods == MOD_SHIFT.0)
+}
+
+/// Ensure the main window has a lightweight Win32 subclass that records `Ctrl+V` / `Shift+Insert`
+/// keydowns. `egui-winit` swallows `Ctrl+V` without emitting `Event::Paste` or `Event::Key` when
+/// its internal text clipboard is empty or the OS clipboard holds non-text data (such as an image).
+pub fn ensure_main_paste_shortcut_hook(ctx: &egui::Context) {
+    #[cfg(test)]
+    {
+        let _ = ctx;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let already_live = PASTE_SHORTCUTS.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.ctx = Some(ctx.clone());
+            state.main_hwnd.is_some_and(|bits| unsafe {
+                IsWindow(Some(HWND(bits as *mut _))).as_bool()
+            })
+        });
+        if already_live {
+            return;
+        }
+        let Some(hwnd) = find_main_window() else {
+            return;
+        };
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(paste_shortcut_subclass_proc),
+                PASTE_SHORTCUT_SUBCLASS_ID,
+                0,
+            )
+            .as_bool()
+        };
+        if installed {
+            PASTE_SHORTCUTS.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.main_hwnd = Some(hwnd.0 as isize);
+                state.ctx = Some(ctx.clone());
+            });
+        }
+    }
+}
+
+/// Attach the Win32 paste-shortcut subclass to one of our secondary windows (e.g. capture overlay)
+/// and return its HWND bits for per-viewport polling.
+pub fn attach_paste_shortcut_hook(title: &str, ctx: &egui::Context) -> Option<isize> {
+    #[cfg(test)]
+    {
+        let _ = (title, ctx);
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        let hwnd = find_own_window(title).ok()?;
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(paste_shortcut_subclass_proc),
+                PASTE_SHORTCUT_SUBCLASS_ID,
+                0,
+            )
+            .as_bool()
+        };
+        if !installed {
+            return None;
+        }
+        PASTE_SHORTCUTS.with(|cell| {
+            cell.borrow_mut().ctx = Some(ctx.clone());
+        });
+        Some(hwnd.0 as isize)
+    }
+}
+
+/// Consume any pending Win32 paste shortcut recorded on the main window.
+pub fn take_main_paste_shortcut() -> bool {
+    PASTE_SHORTCUTS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(bits) = state.main_hwnd else {
+            return false;
+        };
+        if let Some(pos) = state.pending_hwnds.iter().position(|&h| h == bits) {
+            state.pending_hwnds.remove(pos);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Consume any pending Win32 paste shortcut recorded on a specific secondary window HWND.
+pub fn take_paste_shortcut_for_hwnd(hwnd_bits: isize) -> bool {
+    PASTE_SHORTCUTS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if let Some(pos) = state.pending_hwnds.iter().position(|&h| h == hwnd_bits) {
+            state.pending_hwnds.remove(pos);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+pub fn inject_test_main_paste_shortcut() {
+    PASTE_SHORTCUTS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let bits = *state.main_hwnd.get_or_insert(0x1234);
+        if !state.pending_hwnds.contains(&bits) {
+            state.pending_hwnds.push(bits);
+        }
+    });
+}
+
+#[cfg(not(test))]
+unsafe extern "system" fn paste_shortcut_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let bits = hwnd.0 as isize;
+            PASTE_SHORTCUTS.with(|cell| {
+                let mut state = cell.borrow_mut();
+                state.pending_hwnds.retain(|&h| h != bits);
+                if state.main_hwnd == Some(bits) {
+                    state.main_hwnd = None;
+                }
+            });
+            let _ = RemoveWindowSubclass(hwnd, Some(paste_shortcut_subclass_proc), uid);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+
+        if msg == WM_KEYDOWN {
+            let recording = HOTKEY_CAPTURE.with(|cell| cell.borrow().active);
+            if !recording {
+                let vk = wparam.0 as u32;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
+                let mods = current_win32_modifiers();
+                if is_paste_keydown(vk, mods, is_repeat) {
+                    let bits = hwnd.0 as isize;
+                    let ctx = PASTE_SHORTCUTS.with(|cell| {
+                        let mut state = cell.borrow_mut();
+                        if !state.pending_hwnds.contains(&bits) {
+                            state.pending_hwnds.push(bits);
+                        }
+                        state.ctx.clone()
+                    });
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
 const CAPTURE: u32 = 10;
@@ -2468,5 +2656,35 @@ mod tests {
             startup_notification(LaunchMode::Autostart, StartupHotkey::None, &tr, "0.2.4")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn paste_keydown_filter_and_pending_queue_handle_ctrl_v_and_shift_insert() {
+        assert!(is_paste_keydown(VK_V.0 as u32, MOD_CONTROL.0, false));
+        assert!(is_paste_keydown(VK_INSERT.0 as u32, MOD_SHIFT.0, false));
+
+        // Key repeats, AltGr (Ctrl+Alt), Ctrl+Shift+V, bare V, and Ctrl+C must be ignored
+        assert!(!is_paste_keydown(VK_V.0 as u32, MOD_CONTROL.0, true));
+        assert!(!is_paste_keydown(
+            VK_V.0 as u32,
+            MOD_CONTROL.0 | MOD_ALT.0,
+            false
+        ));
+        assert!(!is_paste_keydown(
+            VK_V.0 as u32,
+            MOD_CONTROL.0 | MOD_SHIFT.0,
+            false
+        ));
+        assert!(!is_paste_keydown(VK_V.0 as u32, 0, false));
+        assert!(!is_paste_keydown(VK_C.0 as u32, MOD_CONTROL.0, false));
+
+        // Per-HWND queue consumes each pending paste once
+        let dummy_hwnd = 0x5678isize;
+        assert!(!take_paste_shortcut_for_hwnd(dummy_hwnd));
+        PASTE_SHORTCUTS.with(|cell| {
+            cell.borrow_mut().pending_hwnds.push(dummy_hwnd);
+        });
+        assert!(take_paste_shortcut_for_hwnd(dummy_hwnd));
+        assert!(!take_paste_shortcut_for_hwnd(dummy_hwnd));
     }
 }

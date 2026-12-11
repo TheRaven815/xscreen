@@ -243,6 +243,7 @@ struct Overlay {
     shown: bool,
     fitted_cursor: Option<bool>,
     applied_theme: Option<bool>,
+    hwnd_bits: Option<isize>,
 }
 
 const PIN_MIN_ZOOM: f32 = 0.25;
@@ -1636,6 +1637,7 @@ impl eframe::App for App {
                             shown: false,
                             fitted_cursor: None,
                             applied_theme: None,
+                            hwnd_bits: None,
                         });
                     }
                     self.raw_frames = raw_frames;
@@ -1796,10 +1798,12 @@ impl eframe::App for App {
                     shown,
                     fitted_cursor,
                     applied_theme,
+                    hwnd_bits,
                 } = &mut *overlay;
                 let title = format!("xscreen · Display {} · Capture", index + 1);
                 let scale = crate::native::monitor_scale(*bounds);
                 let mut want_precision_cursor = false;
+                let native_paste = hwnd_bits.is_some_and(crate::native::take_paste_shortcut_for_hwnd);
                 ctx.show_viewport_immediate(
                     overlay_id(index),
                     egui::ViewportBuilder::default()
@@ -1899,12 +1903,13 @@ impl eframe::App for App {
                         }
                         if !popup_was_open
                             && !egui::Popup::is_any_open(viewport_ctx)
-                            && viewport_ctx.input(|i| {
-                                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                                    || (i.modifiers.command
-                                        && !i.modifiers.shift
-                                        && i.key_pressed(egui::Key::V))
-                            })
+                            && (native_paste
+                                || viewport_ctx.input(|i| {
+                                    i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                                        || (i.modifiers.command
+                                            && !i.modifiers.shift
+                                            && i.key_pressed(egui::Key::V))
+                                }))
                             && self.editor.has_copied_shape()
                         {
                             edit_action = Some(EditAction::PasteCopied);
@@ -1944,6 +1949,16 @@ impl eframe::App for App {
                         {
                             edit_action = Some(EditAction::Redo);
                         }
+                    }
+
+                    if native_paste
+                        && !focused
+                        && !popup_was_open
+                        && !egui::Popup::is_any_open(viewport_ctx)
+                        && self.editor.text_at.is_none()
+                        && self.editor.has_copied_shape()
+                    {
+                        edit_action = Some(EditAction::PasteCopied);
                     }
 
                     let alt = viewport_ctx.input(|i| i.modifiers.alt);
@@ -2992,6 +3007,9 @@ impl eframe::App for App {
                         *fitted_cursor = Some(want_precision_cursor);
                     }
                 }
+                if hwnd_bits.is_none() {
+                    *hwnd_bits = crate::native::attach_paste_shortcut_hook(&title, ctx);
+                }
                 if !*shown {
                     *shown = true;
                     ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
@@ -3025,7 +3043,7 @@ impl eframe::App for App {
                     self.editor.copy_selected();
                 }
                 EditAction::PasteCopied => {
-                    if self.editor.paste_copied() {
+                    if self.editor.paste_copied_in(self.selection) {
                         self.editing = true;
                     }
                 }
@@ -4884,6 +4902,7 @@ fn paint_marker_cached(
     points: &[(i32, i32)],
     color: edit::Rgba,
     width: f32,
+    opacity: f32,
 ) {
     if points.is_empty() || color.a == 0 {
         return;
@@ -4946,7 +4965,7 @@ fn paint_marker_cached(
         tex.id(),
         egui::Rect::from_min_max(min, max),
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
+        Color32::WHITE.gamma_multiply(opacity),
     );
 }
 
@@ -4984,7 +5003,23 @@ pub(super) fn paint_shape_mapped(
     shape: &Shape,
     blur_texture: Option<&egui::TextureHandle>,
 ) {
-    let color_of = |c: edit::Rgba| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a);
+    paint_shape_mapped_with_opacity(painter, bounds, origin_ui, px_to_ui, shape, blur_texture, 1.0);
+}
+
+pub(super) fn paint_shape_mapped_with_opacity(
+    painter: &egui::Painter,
+    bounds: &Region,
+    origin_ui: egui::Pos2,
+    px_to_ui: f32,
+    shape: &Shape,
+    blur_texture: Option<&egui::TextureHandle>,
+    opacity: f32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    let color_of = |c: edit::Rgba| {
+        let a = (c.a as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_unmultiplied(c.r, c.g, c.b, a)
+    };
     let map = |p: (i32, i32)| map_view(bounds, origin_ui, px_to_ui, p);
     let map_f = |p: (f32, f32)| map_view_f32(bounds, origin_ui, px_to_ui, p);
     match shape {
@@ -5208,7 +5243,9 @@ pub(super) fn paint_shape_mapped(
             color,
             width,
         } => {
-            paint_marker_cached(painter, bounds, origin_ui, px_to_ui, points, *color, *width);
+            paint_marker_cached(
+                painter, bounds, origin_ui, px_to_ui, points, *color, *width, opacity,
+            );
         }
         Shape::Text {
             at,
@@ -5241,6 +5278,22 @@ pub(super) fn paint_shape_mapped(
             );
         }
         Shape::Blur { a, b, .. } => {
+            if opacity < 0.999 {
+                let r = edit::norm_rect(*a, *b);
+                if r.width >= 2 && r.height >= 2 {
+                    let rect = egui::Rect::from_min_max(
+                        map((r.x, r.y)),
+                        map((r.x + r.width as i32, r.y + r.height as i32)),
+                    );
+                    let alpha = (90.0 * opacity).round().clamp(0.0, 255.0) as u8;
+                    painter.rect_filled(
+                        rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(150, 165, 185, alpha),
+                    );
+                }
+                return;
+            }
             let Some(blur_texture) = blur_texture else {
                 return;
             };
@@ -6372,8 +6425,10 @@ mod tests {
             }
         ));
 
-        // Second Ctrl+V pastes another shifted copy
-        send_cmd_key(&mut app, egui::Key::V, None);
+        // Second Ctrl+V via native Win32 hook with empty egui events (simulates real egui-winit
+        // swallowing Ctrl+V when its internal text clipboard is empty or holds an image)
+        crate::native::inject_test_main_paste_shortcut();
+        let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
         assert_eq!(app.studio.editor.shapes.len(), 3);
         assert!(matches!(
             app.studio.editor.shapes[2],
@@ -6384,12 +6439,16 @@ mod tests {
             }
         ));
 
-        // While actively typing in a TextEdit box, Ctrl+V must not paste shapes
+        // While actively typing in a TextEdit box, native Ctrl+V must be drained without pasting
+        // shapes and must not leak onto the next frame after committing text
         app.studio.editor.begin_text((40, 40));
-        send_cmd_key(&mut app, egui::Key::V, Some(egui::Event::Paste("abc".into())));
+        crate::native::inject_test_main_paste_shortcut();
+        let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
         assert_eq!(app.studio.editor.shapes.len(), 3);
         app.studio.editor.text.clear();
         app.studio.editor.commit_text();
+        let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+        assert_eq!(app.studio.editor.shapes.len(), 3);
 
         // With nothing selected, Ctrl+C falls back to copying the image (clearing copied shape)
         app.studio.editor.select_shape_index(None);
