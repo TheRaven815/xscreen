@@ -208,6 +208,7 @@ pub(super) enum UiIcon {
     Refresh,
     Folder,
     Copy,
+    Pin,
     Save,
     SaveCopy,
     Paste,
@@ -311,6 +312,15 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
                 rect,
                 rect.width().min(rect.height()).max(13.5),
                 crate::icons::Glyph::Copy,
+                color,
+            );
+        }
+        UiIcon::Pin => {
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Pin,
                 color,
             );
         }
@@ -745,6 +755,38 @@ fn request_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui:
     } else {
         run_editor_action(app, action, ctx);
     }
+}
+
+fn consume_copy_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let had_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
+        let mut had_event = false;
+        i.events.retain(|e| {
+            if matches!(e, egui::Event::Copy) {
+                had_event = true;
+                false
+            } else {
+                true
+            }
+        });
+        had_key || had_event
+    })
+}
+
+fn consume_paste_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let had_key = i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+        let mut had_event = false;
+        i.events.retain(|e| {
+            if matches!(e, egui::Event::Paste(_)) {
+                had_event = true;
+                false
+            } else {
+                true
+            }
+        });
+        had_key || had_event
+    })
 }
 
 fn fresh_escape(ctx: &egui::Context) -> bool {
@@ -2430,7 +2472,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         && !text_editing
         && !egui::Popup::is_any_open(&ctx)
     {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)) {
+        if consume_paste_shortcut(&ctx)
+            && !(app.studio.has_image() && app.studio.paste_copied_shape(&ctx))
+        {
             request_editor_action(app, EditorDiscardAction::Paste, &ctx);
         }
         if app.editor_discard.is_none() && !app.studio.loading && app.studio.has_image() {
@@ -2446,9 +2490,13 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 app.studio
                     .save_image(false, app.config.save_folder(), app.config.lang, &ctx);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
-                app.studio
-                    .copy_to_clipboard(app.config.copy_png, app.config.lang, &ctx);
+            if consume_copy_shortcut(&ctx) {
+                if app.studio.editor.selected.is_some() && app.studio.copy_selected_shape() {
+                    app.album.set_notice(s.shape_copied_notice());
+                } else {
+                    app.studio
+                        .copy_to_clipboard(app.config.copy_png, app.config.lang, &ctx);
+                }
             }
             if ctx.input_mut(|i| {
                 i.consume_key(
@@ -2459,6 +2507,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 app.studio.redo(&ctx);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
                 app.studio.undo(&ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+                app.pin_studio_image(&ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
                 && app.studio.editor.duplicate_selected()
@@ -2731,8 +2782,8 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         request_editor_action(app, EditorDiscardAction::Paste, &ctx);
                     }
 
-                    // Right-aligned Discard / Copy / Save / Save Copy (collapses to icon-only below 880px so 680px fits cleanly)
-                    let compact_row1 = ui.max_rect().width() < 880.0;
+                    // Right-aligned Discard / Pin / Copy / Save / Save Copy (collapses to icon-only below 960px so 680px fits cleanly)
+                    let compact_row1 = ui.max_rect().width() < 960.0;
                     let just_saved = app.studio.recently_saved();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -2798,6 +2849,20 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 app.config.lang,
                                 &ctx,
                             );
+                        }
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Pin),
+                            (!compact_row1).then_some(s.pin_short()),
+                            s.pin_short(),
+                            has_img,
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .on_hover_text(s.pin_tip())
+                        .clicked()
+                        {
+                            app.pin_studio_image(&ctx);
                         }
                         let is_dirty = app.studio.is_modified();
                         let close_lbl = if is_dirty { s.discard() } else { s.close_image() };
@@ -4717,6 +4782,7 @@ fn draw_capture_item_icon(
         CaptureToolItem::Undo => Glyph::Undo,
         CaptureToolItem::Redo => Glyph::Redo,
         CaptureToolItem::Studio => Glyph::Studio,
+        CaptureToolItem::Pin => Glyph::Pin,
         CaptureToolItem::Copy => Glyph::Copy,
         CaptureToolItem::Save => Glyph::Save,
         CaptureToolItem::Close => Glyph::Close,

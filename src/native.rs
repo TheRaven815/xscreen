@@ -17,8 +17,9 @@ use windows::{
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-                OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
             },
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
             Memory::{
@@ -31,7 +32,7 @@ use windows::{
     core::{Result, w},
 };
 
-pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f32) -> Result<()> {
+fn find_own_window(title: &str) -> Result<HWND> {
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let hwnd = FindWindowW(None, windows::core::PCWSTR(title.as_ptr()))?;
@@ -40,6 +41,13 @@ pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f
         if owner != std::process::id() {
             return Err(windows::core::Error::from_win32());
         }
+        Ok(hwnd)
+    }
+}
+
+pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f32) -> Result<()> {
+    let hwnd = find_own_window(title)?;
+    unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect)?;
@@ -78,6 +86,65 @@ pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f
             && cy < bounds.y + bounds.height as i32
         {
             let _ = SetCursor(Some(HCURSOR(hcur_bits as *mut _)));
+        }
+        Ok(())
+    }
+}
+
+/// Position a pinned screenshot window at exact physical desktop coordinates,
+/// disable DWM corner rounding / transitions, and apply initial topmost ordering.
+pub fn place_pin_window(title: &str, bounds: Region, always_on_top: bool) -> Result<()> {
+    let hwnd = find_own_window(title)?;
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        let transitions_disabled: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &transitions_disabled as *const i32 as *const core::ffi::c_void,
+            size_of::<i32>() as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const core::ffi::c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let z_order = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        SetWindowPos(
+            hwnd,
+            Some(z_order),
+            bounds.x,
+            bounds.y,
+            bounds.width.max(1) as i32,
+            bounds.height.max(1) as i32,
+            SWP_NOACTIVATE,
+        )?;
+        Ok(())
+    }
+}
+
+/// Set whole-window alpha opacity (`0..=255`) for a pinned screenshot window via `WS_EX_LAYERED`.
+pub fn set_pin_opacity(title: &str, alpha: u8) -> Result<()> {
+    let hwnd = find_own_window(title)?;
+    unsafe {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as i32;
+        if alpha == 255 {
+            if (ex_style & layered) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !layered);
+            }
+        } else {
+            if (ex_style & layered) == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | layered);
+            }
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
         }
         Ok(())
     }
@@ -262,6 +329,37 @@ pub fn monitor_scale(bounds: Region) -> f32 {
     }
 }
 
+/// Return the physical work area of the monitor containing `point` (or the primary monitor).
+pub fn monitor_work_area(point: Option<(i32, i32)>) -> Region {
+    unsafe {
+        let pt = point
+            .map(|(x, y)| POINT { x, y })
+            .unwrap_or(POINT { x: 0, y: 0 });
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            let w = (r.right - r.left).max(1) as u32;
+            let h = (r.bottom - r.top).max(1) as u32;
+            return Region {
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+            };
+        }
+        Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 
@@ -297,6 +395,11 @@ pub fn trim_working_set() {
             SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
         );
     }
+}
+
+/// Monotonic Windows clipboard sequence counter; increments whenever any app updates the clipboard.
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 pub fn copy_to_clipboard(frame: &crate::capture::Frame, png: bool) -> Result<()> {

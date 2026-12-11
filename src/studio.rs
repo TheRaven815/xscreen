@@ -91,6 +91,7 @@ pub struct ImageStudio {
     shapes_hash: u64,
     pub draft_blur: Option<(u64, egui::TextureHandle)>,
     pub editor: Editor,
+    copied_shape_clipboard_seq: Option<u32>,
     pub shape_drag: Option<ShapeDrag>,
     pub crop_mode: bool,
     pub crop_rect: Option<Region>,
@@ -135,6 +136,7 @@ impl Default for ImageStudio {
             shapes_hash: 0,
             draft_blur: None,
             editor,
+            copied_shape_clipboard_seq: None,
             shape_drag: None,
             crop_mode: false,
             crop_rect: None,
@@ -356,6 +358,7 @@ impl ImageStudio {
         ed.width = prev_width;
         ed.custom = prev_custom;
         self.editor = ed;
+        self.copied_shape_clipboard_seq = None;
         self.shape_drag = None;
         self.crop_mode = false;
         self.crop_rect = None;
@@ -617,6 +620,7 @@ impl ImageStudio {
         for shape in &mut self.editor.shapes {
             edit::translate_shape(shape, -x, -y);
         }
+        self.editor.translate_copied_shape(-x, -y);
         self.editor.selected = None;
         self.pan = Vec2::ZERO;
         self.fit_mode = true;
@@ -642,18 +646,64 @@ impl ImageStudio {
         Some(Frame { bounds, bgra })
     }
 
+    pub fn copy_selected_shape(&mut self) -> bool {
+        if self.editor.copy_selected() {
+            self.copied_shape_clipboard_seq = Some(native::clipboard_sequence_number());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_copied_shape(&mut self) {
+        self.editor.clear_copied_shape();
+        self.copied_shape_clipboard_seq = None;
+    }
+
+    pub fn paste_copied_shape(&mut self, ctx: &egui::Context) -> bool {
+        if !self.has_image() || !self.editor.has_copied_shape() {
+            return false;
+        }
+        if let Some(seq) = self.copied_shape_clipboard_seq
+            && native::clipboard_sequence_number() != seq
+        {
+            self.clear_copied_shape();
+            return false;
+        }
+        self.crop_mode = false;
+        self.crop_rect = None;
+        self.crop_drag = None;
+        if self.editor.paste_copied() {
+            self.sync_blurs(ctx, true);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn copy_to_clipboard(&mut self, copy_png: bool, lang: Lang, ctx: &egui::Context) {
+        self.clear_copied_shape();
         let Some(frame) = self.bake_flattened() else {
             return;
         };
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let err_msg = Strings::new(lang).err_copy_failed().to_owned();
-        std::thread::spawn(move || {
-            let res = native::copy_to_clipboard(&frame, copy_png).map_err(|_| err_msg);
-            let _ = tx.send(StudioMsg::Copied(res));
+        #[cfg(test)]
+        {
+            let _ = (frame, copy_png, lang);
+            let _ = self.tx.send(StudioMsg::Copied(Ok(())));
             ctx.request_repaint();
-        });
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            let err_msg = Strings::new(lang).err_copy_failed().to_owned();
+            std::thread::spawn(move || {
+                let res = native::copy_to_clipboard(&frame, copy_png).map_err(|_| err_msg);
+                let _ = tx.send(StudioMsg::Copied(res));
+                ctx.request_repaint();
+            });
+        }
     }
 
     pub fn save_image(

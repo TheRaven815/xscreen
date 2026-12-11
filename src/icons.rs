@@ -27,12 +27,13 @@ pub enum Glyph {
     Studio,
     Copy,
     Save,
+    Pin,
     Close,
     Check,
 }
 
 impl Glyph {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Select,
         Self::Arrow,
         Self::Line,
@@ -53,6 +54,7 @@ impl Glyph {
         Self::Studio,
         Self::Copy,
         Self::Save,
+        Self::Pin,
         Self::Close,
         Self::Check,
     ];
@@ -867,6 +869,52 @@ fn glyph_ops(glyph: Glyph) -> Vec<Op> {
                         closed: false,
                     },
                     width: 1.75,
+                    alpha: 1.0,
+                },
+            ]
+        }
+
+        // Crisp Lucide-style diagonal pushpin / thumbtack (pointing bottom-left)
+        Glyph::Pin => {
+            let head = vec![
+                Pt(14.5, 4.4),
+                Pt(19.6, 9.5),
+                Pt(15.2, 13.9),
+                Pt(10.1, 8.8),
+            ];
+            vec![
+                // Subtle translucent fill inside pin body for instant silhouette recognition
+                Op::Fill {
+                    shape: Shape::Poly(head.clone()),
+                    alpha: 0.20,
+                },
+                // Top cap bar
+                Op::Stroke {
+                    shape: Shape::Line(Pt(13.6, 3.5), Pt(20.5, 10.4)),
+                    width: 2.0,
+                    alpha: 1.0,
+                },
+                // Tapered pin body sides
+                Op::Stroke {
+                    shape: Shape::Line(Pt(14.6, 4.5), Pt(10.2, 8.9)),
+                    width: 1.85,
+                    alpha: 1.0,
+                },
+                Op::Stroke {
+                    shape: Shape::Line(Pt(19.5, 9.4), Pt(15.1, 13.8)),
+                    width: 1.85,
+                    alpha: 1.0,
+                },
+                // Wide collar flange
+                Op::Stroke {
+                    shape: Shape::Line(Pt(7.6, 8.0), Pt(16.0, 16.4)),
+                    width: 2.05,
+                    alpha: 1.0,
+                },
+                // Needle pointing bottom-left
+                Op::Stroke {
+                    shape: Shape::Line(Pt(11.4, 12.6), Pt(4.1, 19.9)),
+                    width: 1.95,
                     alpha: 1.0,
                 },
             ]

@@ -63,13 +63,14 @@ pub enum CaptureToolItem {
     Undo,
     Redo,
     Studio,
+    Pin,
     Copy,
     Save,
     Close,
 }
 
 impl CaptureToolItem {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Select,
         Self::Arrow,
         Self::Line,
@@ -83,6 +84,7 @@ impl CaptureToolItem {
         Self::Undo,
         Self::Redo,
         Self::Studio,
+        Self::Pin,
         Self::Copy,
         Self::Save,
         Self::Close,
@@ -101,10 +103,11 @@ impl CaptureToolItem {
         Self::Color,
     ];
 
-    pub const ACTION_ITEMS: [Self; 6] = [
+    pub const ACTION_ITEMS: [Self; 7] = [
         Self::Undo,
         Self::Redo,
         Self::Studio,
+        Self::Pin,
         Self::Copy,
         Self::Save,
         Self::Close,
@@ -125,6 +128,7 @@ impl CaptureToolItem {
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::Studio => "studio",
+            Self::Pin => "pin",
             Self::Copy => "copy",
             Self::Save => "save",
             Self::Close => "close",
@@ -146,6 +150,7 @@ impl CaptureToolItem {
             "undo" => Some(Self::Undo),
             "redo" => Some(Self::Redo),
             "studio" => Some(Self::Studio),
+            "pin" => Some(Self::Pin),
             "copy" => Some(Self::Copy),
             "save" => Some(Self::Save),
             "close" => Some(Self::Close),
@@ -171,7 +176,7 @@ impl CaptureToolItem {
             | Self::Blur => 0,
             Self::Color => 1,
             Self::Undo | Self::Redo => 2,
-            Self::Studio | Self::Copy | Self::Save => 3,
+            Self::Studio | Self::Pin | Self::Copy | Self::Save => 3,
             Self::Close => 4,
         }
     }
@@ -211,6 +216,7 @@ impl CaptureToolbarConfig {
             corner,
             horizontal: vec![
                 CaptureToolItem::Studio,
+                CaptureToolItem::Pin,
                 CaptureToolItem::Copy,
                 CaptureToolItem::Save,
                 CaptureToolItem::Close,
@@ -378,7 +384,7 @@ impl Config {
 
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
+            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_version\": 2,\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
             self.hotkey.modifiers,
             self.hotkey.key,
             json_escape(&self.save_dir),
@@ -433,6 +439,8 @@ fn json_escape(text: &str) -> String {
 fn parse(text: &str) -> Option<Config> {
     let mut config = Config::default();
     let mut saw_key = false;
+    let mut toolbar_version: u32 = 1;
+    let mut saw_toolbar_bars = false;
     for (key, value) in fields(text)? {
         match key {
             "hotkey_modifiers" => config.hotkey.modifiers = value.parse().ok()?,
@@ -454,21 +462,47 @@ fn parse(text: &str) -> Option<Config> {
             "copy_and_save" => config.copy_and_save = parse_bool(value)?,
             "greeted" => config.greeted = parse_bool(value)?,
             "light_theme" => config.light_theme = parse_bool(value)?,
+            "toolbar_version" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    toolbar_version = v;
+                }
+            }
             "toolbar_corner" => {
                 if let Some(corner) = ToolbarCorner::from_code(&unescape(value)?) {
                     config.capture_toolbar.corner = corner;
                 }
             }
             "toolbar_horizontal" => {
+                saw_toolbar_bars = true;
                 config.capture_toolbar.horizontal = decode_items(&unescape(value)?);
             }
             "toolbar_vertical" => {
+                saw_toolbar_bars = true;
                 config.capture_toolbar.vertical = decode_items(&unescape(value)?);
             }
             _ => {}
         }
     }
     config.capture_toolbar.normalize();
+    if toolbar_version < 2
+        && saw_toolbar_bars
+        && !config.capture_toolbar.is_empty()
+        && config.capture_toolbar.slot(CaptureToolItem::Pin) == ToolbarSlot::Hidden
+    {
+        let target_slot = [
+            CaptureToolItem::Studio,
+            CaptureToolItem::Copy,
+            CaptureToolItem::Save,
+            CaptureToolItem::Close,
+        ]
+        .into_iter()
+        .map(|item| config.capture_toolbar.slot(item))
+        .find(|&slot| slot != ToolbarSlot::Hidden)
+        .unwrap_or(ToolbarSlot::Horizontal);
+        config
+            .capture_toolbar
+            .set_slot(CaptureToolItem::Pin, target_slot);
+    }
     if !saw_key || !config.hotkey.is_valid() {
         return None;
     }
@@ -668,6 +702,7 @@ mod tests {
         // Duplicate entries across horizontal/vertical and unknown tokens normalize cleanly
         let messy = r#"{
             "hotkey_key": 44,
+            "toolbar_version": 2,
             "toolbar_corner": "bottom_left",
             "toolbar_horizontal": "copy,save,copy,unknown_tool",
             "toolbar_vertical": "pen,copy,text,pen"
@@ -680,6 +715,32 @@ mod tests {
         );
         assert_eq!(
             parsed_messy.capture_toolbar.vertical,
+            vec![CaptureToolItem::Pen, CaptureToolItem::Text]
+        );
+        assert_eq!(
+            parsed_messy.capture_toolbar.slot(CaptureToolItem::Pin),
+            ToolbarSlot::Hidden
+        );
+
+        // Legacy v1 toolbar config automatically receives the new Pin button alongside action buttons
+        let legacy = r#"{
+            "hotkey_key": 44,
+            "toolbar_horizontal": "studio,copy,save,close",
+            "toolbar_vertical": "pen,text"
+        }"#;
+        let parsed_legacy = parse(legacy).unwrap();
+        assert_eq!(
+            parsed_legacy.capture_toolbar.horizontal,
+            vec![
+                CaptureToolItem::Studio,
+                CaptureToolItem::Pin,
+                CaptureToolItem::Copy,
+                CaptureToolItem::Save,
+                CaptureToolItem::Close,
+            ]
+        );
+        assert_eq!(
+            parsed_legacy.capture_toolbar.vertical,
             vec![CaptureToolItem::Pen, CaptureToolItem::Text]
         );
 

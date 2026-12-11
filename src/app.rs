@@ -29,6 +29,9 @@ fn overlay_id(index: usize) -> ViewportId {
 fn settings_id() -> ViewportId {
     ViewportId::from_hash_of("settings")
 }
+fn pin_id(id: u64) -> ViewportId {
+    ViewportId::from_hash_of(("pin", id))
+}
 
 const HANDLE_INK: Color32 = Color32::from_rgb(22, 25, 30);
 const CAPTURE_RADIUS: u8 = 4;
@@ -242,6 +245,78 @@ struct Overlay {
     applied_theme: Option<bool>,
 }
 
+const PIN_MIN_ZOOM: f32 = 0.25;
+const PIN_MAX_ZOOM: f32 = 4.0;
+const PIN_MIN_OPACITY: f32 = 0.25;
+const PIN_MIN_LOGICAL_SIDE: f32 = 48.0;
+
+struct PinnedWindow {
+    id: u64,
+    title: String,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    texture: egui::TextureHandle,
+    initial_bounds: Region,
+    zoom: f32,
+    opacity: f32,
+    applied_opacity: u8,
+    always_on_top: bool,
+    applied_topmost: bool,
+    shown: bool,
+    placed: bool,
+    applied_theme: Option<bool>,
+}
+
+fn pin_logical_size(width: u32, height: u32, zoom: f32, ppp: f32) -> egui::Vec2 {
+    let scale = ppp.max(0.5);
+    let mut w = (width as f32 * zoom / scale).max(1.0);
+    let mut h = (height as f32 * zoom / scale).max(1.0);
+    let max_side = w.max(h);
+    if max_side < PIN_MIN_LOGICAL_SIDE {
+        let lift = PIN_MIN_LOGICAL_SIDE / max_side;
+        w *= lift;
+        h *= lift;
+    }
+    egui::vec2(w.round().max(16.0), h.round().max(16.0))
+}
+
+fn step_pin_zoom(current: f32, scroll_y: f32) -> f32 {
+    if scroll_y == 0.0 {
+        return current;
+    }
+    let factor = if scroll_y > 0.0 { 1.1 } else { 1.0 / 1.1 };
+    let next = (current * factor).clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM);
+    if (next - 1.0).abs() < 0.03 { 1.0 } else { next }
+}
+
+fn fit_pin_in_work_area(width: u32, height: u32, work_area: Region, cascade_index: usize) -> (Region, f32) {
+    let max_w = ((work_area.width as f32 * 0.85).max(160.0)).min(work_area.width as f32);
+    let max_h = ((work_area.height as f32 * 0.85).max(160.0)).min(work_area.height as f32);
+    let zoom = (max_w / width.max(1) as f32)
+        .min(max_h / height.max(1) as f32)
+        .min(1.0)
+        .clamp(PIN_MIN_ZOOM, 1.0);
+    let disp_w = ((width as f32 * zoom).round() as u32).max(16);
+    let disp_h = ((height as f32 * zoom).round() as u32).max(16);
+    let step = ((cascade_index % 8) as i32) * 24;
+    let cx = work_area.x + ((work_area.width as i32 - disp_w as i32) / 2).max(0);
+    let cy = work_area.y + ((work_area.height as i32 - disp_h as i32) / 2).max(0);
+    let max_x = work_area.x + (work_area.width as i32 - disp_w as i32).max(0);
+    let max_y = work_area.y + (work_area.height as i32 - disp_h as i32).max(0);
+    let x = (cx + step).clamp(work_area.x, max_x);
+    let y = (cy + step).clamp(work_area.y, max_y);
+    (
+        Region {
+            x,
+            y,
+            width: disp_w,
+            height: disp_h,
+        },
+        zoom,
+    )
+}
+
 type CaptureResult = (u64, Result<(Vec<CapturedScreen>, u128), String>);
 
 fn color_image_from_bgra(bgra: &[u8], bounds: Region) -> egui::ColorImage {
@@ -374,6 +449,8 @@ pub struct App {
     generation: u64,
     pending: bool,
     overlay: Vec<Overlay>,
+    pins: Vec<PinnedWindow>,
+    next_pin_id: u64,
     raw_frames: Vec<Frame>,
     selection: Option<Region>,
     drag: DragState,
@@ -442,6 +519,8 @@ impl App {
             generation: 0,
             pending: false,
             overlay: Vec::new(),
+            pins: Vec::new(),
+            next_pin_id: 1,
             raw_frames: Vec::new(),
             selection: None,
             drag: DragState::Idle,
@@ -552,6 +631,131 @@ impl App {
         self.settings = true;
         self.page = Page::Editor;
         self.focus_main = true;
+    }
+
+    /// Pin an arbitrary BGRA image onto the desktop as a frameless, draggable always-on-top window.
+    pub(crate) fn pin_image(
+        &mut self,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        initial_bounds: Region,
+        initial_zoom: f32,
+        ctx: &egui::Context,
+    ) {
+        if width < 2 || height < 2 || bgra.len() < (width as usize) * (height as usize) * 4 {
+            return;
+        }
+        let id = self.next_pin_id;
+        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        let title = format!("xscreen · Pin #{id}");
+        let img_bounds = Region {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let image = color_image_from_bgra(&bgra, img_bounds);
+        let texture = ctx.load_texture(format!("pin-{id}"), image, egui::TextureOptions::LINEAR);
+        self.pins.push(PinnedWindow {
+            id,
+            title,
+            width,
+            height,
+            bgra,
+            texture,
+            initial_bounds,
+            zoom: initial_zoom.clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM),
+            opacity: 1.0,
+            applied_opacity: 255,
+            always_on_top: true,
+            applied_topmost: true,
+            shown: false,
+            placed: false,
+            applied_theme: None,
+        });
+        ctx.request_repaint();
+    }
+
+    /// Pin the active capture selection (with baked annotations) at its exact desktop location.
+    fn pin_selection(&mut self, ctx: &egui::Context) {
+        let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
+            return;
+        };
+        self.editor.commit_text();
+        let mut composed = Frame::compose(&self.raw_frames, selection);
+        edit::bake(&mut composed.bgra, selection, &self.editor.shapes);
+        self.restore_main_after_capture = false;
+        self.cancel();
+        self.pin_image(
+            composed.bgra,
+            composed.bounds.width,
+            composed.bounds.height,
+            selection,
+            1.0,
+            ctx,
+        );
+    }
+
+    /// Pin the flattened Studio Editor image onto the desktop as an always-on-top floating window.
+    pub(crate) fn pin_studio_image(&mut self, ctx: &egui::Context) {
+        let Some(frame) = self.studio.bake_flattened() else {
+            return;
+        };
+        let anchor = crate::native::cursor_pos();
+        let work_area = crate::native::monitor_work_area(anchor);
+        let (bounds, zoom) = fit_pin_in_work_area(
+            frame.bounds.width,
+            frame.bounds.height,
+            work_area,
+            self.pins.len(),
+        );
+        self.pin_image(
+            frame.bgra,
+            frame.bounds.width,
+            frame.bounds.height,
+            bounds,
+            zoom,
+            ctx,
+        );
+    }
+
+    fn export_pin_bgra(&mut self, bgra: Vec<u8>, width: u32, height: u32, save: bool) {
+        let frame = Frame {
+            bounds: Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            bgra,
+        };
+        let copy_png = self.config.copy_png;
+        let folder = self.config.save_folder();
+        let native = self.native.hwnd_bits();
+        self.capture_exports.push(thread::spawn(move || {
+            if save {
+                let encoded = crate::native::encode_png_for_disk(
+                    frame.bounds.width,
+                    frame.bounds.height,
+                    &frame.bgra,
+                );
+                match encoded.and_then(|bytes| crate::native::save_png(&bytes, folder.as_deref())) {
+                    Ok(_) => crate::native::Native::post(native, crate::native::SAVED),
+                    Err(error) => {
+                        tracing::error!(%error, "pin save failed");
+                        crate::native::Native::post(native, crate::native::NOTICE);
+                    }
+                }
+            } else {
+                if let Err(error) = crate::native::copy_to_clipboard(&frame, copy_png) {
+                    tracing::error!(%error, "pin clipboard copy failed");
+                    crate::native::Native::post(native, crate::native::NOTICE);
+                    return;
+                }
+                crate::native::Native::post(native, crate::native::COPIED);
+            }
+        }));
     }
 
     fn export_selection(&mut self, save: bool) {
@@ -877,6 +1081,440 @@ impl App {
             self.editor_discard = None;
         }
     }
+
+    fn pins_ui(&mut self, ctx: &egui::Context) {
+        if self.pins.is_empty() {
+            return;
+        }
+        if self.idle_power_mode {
+            self.idle_power_mode = false;
+            crate::native::set_idle_power_mode(false);
+        }
+
+        let i18n = Strings::new(self.config.lang);
+        let light_theme = self.config.light_theme;
+        let palette = capture_palette(light_theme);
+        let pin_count = self.pins.len();
+
+        let mut close_ids: Vec<u64> = Vec::new();
+        let mut close_all = false;
+        let mut copy_id: Option<u64> = None;
+        let mut save_id: Option<u64> = None;
+        let mut edit_id: Option<u64> = None;
+
+        for pin in &mut self.pins {
+            let scale = crate::native::monitor_scale(pin.initial_bounds);
+            let init_pos = [
+                pin.initial_bounds.x as f32 / scale,
+                pin.initial_bounds.y as f32 / scale,
+            ];
+            let init_size = pin_logical_size(pin.width, pin.height, pin.zoom, scale);
+            let level = if pin.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            let builder = egui::ViewportBuilder::default()
+                .with_title(&pin.title)
+                .with_decorations(false)
+                .with_transparent(false)
+                .with_resizable(false)
+                .with_position(init_pos)
+                .with_inner_size(init_size)
+                .with_taskbar(false)
+                .with_window_level(level)
+                .with_visible(false);
+
+            let mut resized = false;
+            ctx.show_viewport_immediate(pin_id(pin.id), builder, |viewport_ctx, _| {
+                if pin.applied_theme != Some(light_theme) {
+                    viewport_ctx.set_visuals(capture_visuals(palette));
+                    viewport_ctx.style_mut(|style| {
+                        style.spacing.button_padding = egui::vec2(6.0, 3.0);
+                        style.spacing.interact_size.y = CAPTURE_ROW_H;
+                        style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+                    });
+                    pin.applied_theme = Some(light_theme);
+                }
+
+                if viewport_ctx.input(|i| i.viewport().close_requested()) {
+                    close_ids.push(pin.id);
+                }
+
+                let popup_open = egui::Popup::is_any_open(viewport_ctx);
+                let focused = viewport_ctx.input(|i| i.focused);
+
+                if focused && !popup_open {
+                    if viewport_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_ids.push(pin.id);
+                    }
+                    if viewport_ctx.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                            || (i.modifiers.command
+                                && !i.modifiers.shift
+                                && i.key_pressed(egui::Key::C))
+                    }) {
+                        copy_id = Some(pin.id);
+                    }
+                    if viewport_ctx.input(|i| {
+                        i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)
+                    }) {
+                        save_id = Some(pin.id);
+                    }
+                    if viewport_ctx.input(|i| {
+                        i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E)
+                    }) {
+                        edit_id = Some(pin.id);
+                    }
+                    if viewport_ctx.input(|i| {
+                        i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)
+                    }) {
+                        let next = step_pin_zoom(pin.zoom, 1.0);
+                        if (next - pin.zoom).abs() > 1e-4 {
+                            pin.zoom = next;
+                            resized = true;
+                        }
+                    }
+                    if viewport_ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
+                        let next = step_pin_zoom(pin.zoom, -1.0);
+                        if (next - pin.zoom).abs() > 1e-4 {
+                            pin.zoom = next;
+                            resized = true;
+                        }
+                    }
+                    if viewport_ctx.input(|i| i.key_pressed(egui::Key::Num0))
+                        && (pin.zoom - 1.0).abs() > 1e-3
+                    {
+                        pin.zoom = 1.0;
+                        resized = true;
+                    }
+                }
+
+                if !popup_open {
+                    let (scroll_y, ctrl) =
+                        viewport_ctx.input(|i| (i.raw_scroll_delta.y, i.modifiers.command));
+                    if scroll_y != 0.0 {
+                        if ctrl {
+                            let delta = if scroll_y > 0.0 { 0.05 } else { -0.05 };
+                            pin.opacity = (pin.opacity + delta).clamp(PIN_MIN_OPACITY, 1.0);
+                        } else {
+                            let next = step_pin_zoom(pin.zoom, scroll_y);
+                            if (next - pin.zoom).abs() > 1e-4 {
+                                pin.zoom = next;
+                                resized = true;
+                            }
+                        }
+                    }
+                }
+
+                let win_hovered = viewport_ctx.input(|i| i.pointer.hover_pos().is_some());
+                let mut img_drag_started = false;
+                let mut img_dragged = false;
+                let mut img_drag_delta = egui::Vec2::ZERO;
+                let mut img_hovered = false;
+                let mut win_rect = egui::Rect::ZERO;
+
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(
+                    viewport_ctx,
+                    |ui| {
+                        let rect = ui.max_rect();
+                        win_rect = rect;
+                        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                        ui.painter().image(
+                            pin.texture.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+
+                        if win_hovered || focused {
+                            ui.painter().rect_stroke(
+                                rect,
+                                0.0,
+                                egui::Stroke::new(1.5_f32, with_alpha(palette.accent, 225)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else {
+                            ui.painter().rect_stroke(
+                                rect,
+                                0.0,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(128, 134, 146, 155),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        img_hovered = resp.hovered();
+                        img_drag_started = resp.drag_started_by(egui::PointerButton::Primary);
+                        img_dragged = resp.dragged_by(egui::PointerButton::Primary);
+                        img_drag_delta = resp.drag_delta();
+
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(172.0);
+                            if ui.button(format!("{} (Ctrl+C)", i18n.copy_image())).clicked() {
+                                copy_id = Some(pin.id);
+                                ui.close();
+                            }
+                            if ui.button(i18n.save_tip()).clicked() {
+                                save_id = Some(pin.id);
+                                ui.close();
+                            }
+                            if ui.button(format!("{} (Ctrl+E)", i18n.tab_editor())).clicked() {
+                                edit_id = Some(pin.id);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(&mut pin.always_on_top, i18n.pin_always_on_top())
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    (pin.zoom - 1.0).abs() > 0.01,
+                                    egui::Button::new(i18n.pin_zoom_reset()),
+                                )
+                                .clicked()
+                            {
+                                pin.zoom = 1.0;
+                                resized = true;
+                                ui.close();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(i18n.pin_opacity())
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                                for pct in [100u32, 80, 60, 40] {
+                                    let val = pct as f32 / 100.0;
+                                    let active = (pin.opacity - val).abs() < 0.05;
+                                    if ui
+                                        .selectable_label(active, format!("{pct}%"))
+                                        .clicked()
+                                    {
+                                        pin.opacity = val;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            if ui.button(i18n.pin_close()).clicked() {
+                                close_ids.push(pin.id);
+                                ui.close();
+                            }
+                            if pin_count > 1 && ui.button(i18n.pin_close_all()).clicked() {
+                                close_all = true;
+                                ui.close();
+                            }
+                        });
+                    },
+                );
+
+                let mut controls_rect: Option<egui::Rect> = None;
+                if (win_hovered || popup_open) && win_rect.width() >= 34.0 && win_rect.height() >= 30.0
+                {
+                    let bar_area = egui::Area::new(egui::Id::new(("pin_controls", pin.id)))
+                        .order(egui::Order::Foreground)
+                        .movable(false)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-6.0, 6.0))
+                        .show(viewport_ctx, |ui| {
+                            floating_surface_frame(palette, 4, egui::vec2(3.0, 3.0)).show(
+                                ui,
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                                        if win_rect.width() >= 66.0
+                                            && pin_mini_btn(
+                                                ui,
+                                                Glyph::Pin,
+                                                pin.always_on_top,
+                                                false,
+                                                i18n.pin_always_on_top(),
+                                                palette,
+                                            )
+                                        {
+                                            pin.always_on_top = !pin.always_on_top;
+                                        }
+                                        if win_rect.width() >= 98.0
+                                            && pin_mini_btn(
+                                                ui,
+                                                Glyph::Copy,
+                                                false,
+                                                false,
+                                                &format!("{} · Ctrl+C", i18n.copy_image()),
+                                                palette,
+                                            )
+                                        {
+                                            copy_id = Some(pin.id);
+                                        }
+                                        if win_rect.width() >= 156.0 {
+                                            if pin_mini_btn(
+                                                ui,
+                                                Glyph::Save,
+                                                false,
+                                                false,
+                                                i18n.save_tip(),
+                                                palette,
+                                            ) {
+                                                save_id = Some(pin.id);
+                                            }
+                                            if pin_mini_btn(
+                                                ui,
+                                                Glyph::Studio,
+                                                false,
+                                                false,
+                                                &format!("{} · Ctrl+E", i18n.tab_editor()),
+                                                palette,
+                                            ) {
+                                                edit_id = Some(pin.id);
+                                            }
+                                        }
+                                        if pin_mini_btn(
+                                            ui,
+                                            Glyph::Close,
+                                            false,
+                                            true,
+                                            i18n.pin_close(),
+                                            palette,
+                                        ) {
+                                            close_ids.push(pin.id);
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    controls_rect = Some(bar_area.response.rect);
+
+                    let zoom_changed = (pin.zoom - 1.0).abs() > 0.01;
+                    let opacity_changed = pin.opacity < 0.995;
+                    if (zoom_changed || opacity_changed) && win_rect.width() >= 84.0 {
+                        let status = match (zoom_changed, opacity_changed) {
+                            (true, true) => format!(
+                                "{:.0}% · {:.0}%",
+                                pin.zoom * 100.0,
+                                pin.opacity * 100.0
+                            ),
+                            (true, false) => format!("{:.0}%", pin.zoom * 100.0),
+                            (false, true) => format!("{:.0}%", pin.opacity * 100.0),
+                            (false, false) => String::new(),
+                        };
+                        egui::Area::new(egui::Id::new(("pin_badge", pin.id)))
+                            .order(egui::Order::Foreground)
+                            .interactable(false)
+                            .movable(false)
+                            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(6.0, -6.0))
+                            .show(viewport_ctx, |ui| {
+                                floating_surface_frame(palette, 4, egui::vec2(6.0, 2.0)).show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(status)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(palette.text),
+                                        );
+                                    },
+                                );
+                            });
+                    }
+                }
+
+                let over_controls = controls_rect.is_some_and(|r| {
+                    viewport_ctx
+                        .input(|i| i.pointer.latest_pos().is_some_and(|p| r.expand(2.0).contains(p)))
+                });
+                if !over_controls && !popup_open {
+                    if img_hovered {
+                        let down = viewport_ctx.input(|i| i.pointer.primary_down());
+                        viewport_ctx.set_cursor_icon(if down {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
+                    if img_drag_started || (img_dragged && img_drag_delta.length_sq() > 0.0) {
+                        viewport_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                }
+
+                if resized {
+                    let ppp = viewport_ctx.pixels_per_point();
+                    let next_size = pin_logical_size(pin.width, pin.height, pin.zoom, ppp);
+                    viewport_ctx.send_viewport_cmd(ViewportCommand::InnerSize(next_size));
+                }
+            });
+
+            if !pin.placed {
+                let _ = crate::native::place_pin_window(
+                    &pin.title,
+                    pin.initial_bounds,
+                    pin.always_on_top,
+                );
+                pin.placed = true;
+            }
+            if !pin.shown {
+                pin.shown = true;
+                ctx.send_viewport_cmd_to(pin_id(pin.id), ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(pin_id(pin.id), ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            if pin.always_on_top != pin.applied_topmost {
+                pin.applied_topmost = pin.always_on_top;
+                ctx.send_viewport_cmd_to(
+                    pin_id(pin.id),
+                    ViewportCommand::WindowLevel(if pin.always_on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }),
+                );
+            }
+            let target_alpha = (pin.opacity * 255.0).round().clamp(64.0, 255.0) as u8;
+            if target_alpha != pin.applied_opacity {
+                let _ = crate::native::set_pin_opacity(&pin.title, target_alpha);
+                pin.applied_opacity = target_alpha;
+            }
+        }
+
+        if let Some(id) = copy_id
+            && let Some(pin) = self.pins.iter().find(|p| p.id == id)
+        {
+            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, false);
+        }
+        if let Some(id) = save_id
+            && let Some(pin) = self.pins.iter().find(|p| p.id == id)
+        {
+            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, true);
+        }
+        if let Some(id) = edit_id
+            && let Some(pin) = self.pins.iter().find(|p| p.id == id)
+        {
+            let bgra = pin.bgra.clone();
+            let size = [pin.width, pin.height];
+            let save_folder = self.config.save_folder();
+            let lang = self.config.lang;
+            self.studio
+                .load_captured_bgra(bgra, size, Vec::new(), 1, save_folder, lang, ctx);
+            self.settings = true;
+            self.page = Page::Editor;
+            self.focus_main = true;
+            ctx.request_repaint();
+        }
+        if close_all {
+            self.pins.clear();
+            self.idle_trim_frames = self.idle_trim_frames.max(2);
+            ctx.request_repaint();
+        } else if !close_ids.is_empty() {
+            self.pins.retain(|p| !close_ids.contains(&p.id));
+            self.idle_trim_frames = self.idle_trim_frames.max(2);
+            ctx.request_repaint();
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1045,6 +1683,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        self.pins_ui(ctx);
         if std::mem::take(&mut self.install_requested)
             && self.can_install_update()
             && let Some(staged) = self.updater.take_ready()
@@ -1067,6 +1706,7 @@ impl eframe::App for App {
         let mut close = false;
         let mut copy = false;
         let mut save = false;
+        let mut pin = false;
         let mut open_studio = false;
         let mut edit_action: Option<EditAction> = None;
 
@@ -1239,16 +1879,35 @@ impl eframe::App for App {
                         {
                             self.editor.begin_edit_existing_text(sel_idx);
                         }
-                        if viewport_ctx.input(|i| {
-                            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                                || (i.modifiers.command
-                                    && !i.modifiers.shift
-                                    && i.key_pressed(egui::Key::C))
-                        }) && self
-                            .selection
-                            .is_some_and(|s| s.width >= 8 && s.height >= 8)
+                        if !popup_was_open
+                            && !egui::Popup::is_any_open(viewport_ctx)
+                            && viewport_ctx.input(|i| {
+                                i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                                    || (i.modifiers.command
+                                        && !i.modifiers.shift
+                                        && i.key_pressed(egui::Key::C))
+                            })
                         {
-                            save = true;
+                            if self.editor.selected.is_some() {
+                                edit_action = Some(EditAction::CopySelected);
+                            } else if self
+                                .selection
+                                .is_some_and(|s| s.width >= 8 && s.height >= 8)
+                            {
+                                save = true;
+                            }
+                        }
+                        if !popup_was_open
+                            && !egui::Popup::is_any_open(viewport_ctx)
+                            && viewport_ctx.input(|i| {
+                                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                                    || (i.modifiers.command
+                                        && !i.modifiers.shift
+                                        && i.key_pressed(egui::Key::V))
+                            })
+                            && self.editor.has_copied_shape()
+                        {
+                            edit_action = Some(EditAction::PasteCopied);
                         }
                         if viewport_ctx.input(|i| {
                             i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)
@@ -1259,6 +1918,11 @@ impl eframe::App for App {
                             i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E)
                         }) {
                             open_studio = true;
+                        }
+                        if viewport_ctx.input(|i| {
+                            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)
+                        }) {
+                            pin = true;
                         }
                         if viewport_ctx.input(|i| {
                             i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
@@ -1603,40 +2267,13 @@ impl eframe::App for App {
                         }
                     }
 
-                    let selected_is_number = self
-                        .editor
-                        .selected
-                        .and_then(|i| self.editor.shapes.get(i))
-                        .is_some_and(|sh| matches!(sh, Shape::Number { .. }));
-                    let number_size_ctx =
-                        self.editor.tool == Tool::Number || selected_is_number;
-                    let width_tool = matches!(
-                        self.editor.tool,
-                        Tool::Select
-                            | Tool::Arrow
-                            | Tool::Line
-                            | Tool::Rect
-                            | Tool::Ellipse
-                            | Tool::Triangle
-                            | Tool::Pen
-                            | Tool::Text
-                    );
                     if self.editing
-                        && (width_tool || number_size_ctx)
                         && is_cursor_on_this_monitor
                         && !popup_was_open
                         && !egui::Popup::is_any_open(viewport_ctx)
                         && (!ui_hit || self.editor.text_at.is_some())
-                        && scroll != 0.0
+                        && adjust_capture_size_from_scroll(&mut self.editor, scroll)
                     {
-                        if number_size_ctx {
-                            let next = (self.editor.number_size + scroll.signum() * 2.0)
-                                .clamp(edit::NUMBER_MIN_SIZE, edit::NUMBER_MAX_SIZE);
-                            self.editor.apply_number_size(next);
-                        } else {
-                            let next = (self.editor.width + scroll.signum()).clamp(1.0, 24.0);
-                            self.editor.set_width(next);
-                        }
                         viewport_ctx.request_repaint();
                     }
 
@@ -2286,6 +2923,9 @@ impl eframe::App for App {
                             if actions.open_studio {
                                 open_studio = true;
                             }
+                            if actions.pin {
+                                pin = true;
+                            }
                             if actions.copy {
                                 copy = true;
                             }
@@ -2366,6 +3006,8 @@ impl eframe::App for App {
 
         if open_studio {
             self.open_selection_in_editor(ctx);
+        } else if pin {
+            self.pin_selection(ctx);
         } else if copy || save {
             self.editor.commit_text();
             self.export_selection(save);
@@ -2378,6 +3020,14 @@ impl eframe::App for App {
                 EditAction::Redo => self.editor.redo(),
                 EditAction::DeleteSelected => {
                     self.editor.delete_selected();
+                }
+                EditAction::CopySelected => {
+                    self.editor.copy_selected();
+                }
+                EditAction::PasteCopied => {
+                    if self.editor.paste_copied() {
+                        self.editing = true;
+                    }
                 }
             }
             for (index, overlay) in self.overlay.iter_mut().enumerate() {
@@ -2404,6 +3054,7 @@ impl eframe::App for App {
 
         let is_tray_idle = !self.settings
             && self.overlay.is_empty()
+            && self.pins.is_empty()
             && !self.pending
             && self.capture_after.is_none()
             && self.capture_exports.is_empty()
@@ -2465,11 +3116,14 @@ enum EditAction {
     Undo,
     Redo,
     DeleteSelected,
+    CopySelected,
+    PasteCopied,
 }
 
 #[derive(Default)]
 struct ToolbarActions {
     open_studio: bool,
+    pin: bool,
     copy: bool,
     save: bool,
     close: bool,
@@ -2969,6 +3623,18 @@ fn render_capture_bar_entries(
                         actions.open_studio = true;
                     }
                 }
+                BarEntry::Item(CaptureToolItem::Pin) => {
+                    if icon_btn(
+                        ui,
+                        Icon::Pin,
+                        true,
+                        i18n.pin_tip(),
+                        CellStyle::Default,
+                        palette,
+                    ) {
+                        actions.pin = true;
+                    }
+                }
                 BarEntry::Item(CaptureToolItem::Copy) => {
                     if icon_btn(
                         ui,
@@ -3042,9 +3708,52 @@ enum Icon {
     Redo,
     Delete,
     Studio,
+    Pin,
     Copy,
     Save,
     Close,
+}
+
+fn pin_mini_btn(
+    ui: &mut egui::Ui,
+    glyph: Glyph,
+    active: bool,
+    danger: bool,
+    tip: &str,
+    p: CapturePalette,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, resp.hovered(), 0.08);
+    if active {
+        ui.painter().rect_filled(rect, TOOL_RADIUS, p.accent_solid);
+        ui.painter().rect_stroke(
+            rect,
+            TOOL_RADIUS,
+            egui::Stroke::new(1.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if hover_t > 0.01 {
+        let fill = if danger {
+            p.surface.lerp_to_gamma(with_alpha(p.err, 52), hover_t)
+        } else {
+            p.surface.lerp_to_gamma(p.hover, hover_t)
+        };
+        ui.painter().rect_filled(rect, TOOL_RADIUS, fill);
+    }
+    let ink = if active {
+        Color32::WHITE
+    } else if danger {
+        p.text.lerp_to_gamma(p.err, hover_t)
+    } else {
+        p.text.lerp_to_gamma(p.primary, hover_t)
+    };
+    icons::paint_glyph(&ui.painter().with_clip_rect(rect), rect, 13.0, glyph, ink);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, tip));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3690,6 +4399,7 @@ fn draw_icon(
         Icon::Redo => Glyph::Redo,
         Icon::Delete => Glyph::Delete,
         Icon::Studio => Glyph::Studio,
+        Icon::Pin => Glyph::Pin,
         Icon::Copy => Glyph::Copy,
         Icon::Save => Glyph::Save,
         Icon::Close => Glyph::Close,
@@ -4036,6 +4746,41 @@ fn palette_cell(
         resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     resp.clicked() && (swatch.is_some() || empty_opens)
+}
+
+fn adjust_capture_size_from_scroll(editor: &mut Editor, scroll_y: f32) -> bool {
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let selected_is_number = editor
+        .selected
+        .and_then(|i| editor.shapes.get(i))
+        .is_some_and(|sh| matches!(sh, Shape::Number { .. }));
+    let number_size_ctx = editor.tool == Tool::Number || selected_is_number;
+    let width_tool = matches!(
+        editor.tool,
+        Tool::Select
+            | Tool::Arrow
+            | Tool::Line
+            | Tool::Rect
+            | Tool::Ellipse
+            | Tool::Triangle
+            | Tool::Pen
+            | Tool::Text
+    );
+    if !width_tool && !number_size_ctx {
+        return false;
+    }
+    let delta = -scroll_y.signum();
+    if number_size_ctx {
+        let next = (editor.number_size + delta * 2.0)
+            .clamp(edit::NUMBER_MIN_SIZE, edit::NUMBER_MAX_SIZE);
+        editor.apply_number_size(next);
+    } else {
+        let next = (editor.width + delta).clamp(1.0, 24.0);
+        editor.set_width(next);
+    }
+    true
 }
 
 fn capture_ui_hit(ctx: &egui::Context, popup_was_open: bool) -> bool {
@@ -4659,6 +5404,8 @@ mod tests {
             generation: 0,
             pending: false,
             overlay: Vec::new(),
+            pins: Vec::new(),
+            next_pin_id: 1,
             raw_frames: Vec::new(),
             selection: None,
             drag: DragState::Idle,
@@ -5526,5 +6273,289 @@ mod tests {
             let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
             assert!(!primitives.is_empty());
         }
+    }
+
+    #[test]
+    fn capture_scroll_size_direction_is_reversed_for_stroke_text_and_numbers() {
+        let mut ed = Editor::default();
+
+        // Line / stroke width: positive scroll shrinks, negative scroll grows
+        ed.select_tool(Tool::Line);
+        ed.set_width(5.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, 120.0));
+        assert_eq!(ed.width, 4.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, -120.0));
+        assert_eq!(ed.width, 5.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, -120.0));
+        assert_eq!(ed.width, 6.0);
+
+        // Text size follows editor.width in the same reversed direction
+        ed.select_tool(Tool::Text);
+        let before_text = ed.text_size();
+        assert!(adjust_capture_size_from_scroll(&mut ed, 120.0));
+        assert!(ed.text_size() < before_text);
+        assert!(adjust_capture_size_from_scroll(&mut ed, -120.0));
+        assert_eq!(ed.text_size(), before_text);
+
+        // Step number size: positive scroll shrinks by 2, negative scroll grows by 2
+        ed.select_tool(Tool::Number);
+        ed.apply_number_size(30.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, 120.0));
+        assert_eq!(ed.number_size, 28.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, -120.0));
+        assert_eq!(ed.number_size, 30.0);
+        assert!(adjust_capture_size_from_scroll(&mut ed, -120.0));
+        assert_eq!(ed.number_size, 32.0);
+
+        // Zero scroll or unsupported tool does nothing
+        assert!(!adjust_capture_size_from_scroll(&mut ed, 0.0));
+        ed.select_tool(Tool::Blur);
+        assert!(!adjust_capture_size_from_scroll(&mut ed, 120.0));
+    }
+
+    #[test]
+    fn studio_ctrl_c_and_ctrl_v_copy_paste_selected_shape_and_fallback_to_image_copy() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.studio.load_raw_bgra(
+                Some("saved.png".into()),
+                vec![120; 240 * 160 * 4],
+                [240, 160],
+                ctx,
+            );
+        });
+        app.page = Page::Editor;
+        app.studio.editor.push(Shape::Arrow {
+            a: (20, 25),
+            b: (90, 75),
+            color: edit::Rgba::rgb(235, 59, 46),
+            width: 4.0,
+        });
+        app.studio.editor.select_tool(Tool::Select);
+        app.studio.editor.select_shape_index(Some(0));
+
+        let send_cmd_key = |app: &mut App, key: egui::Key, extra_event: Option<egui::Event>| {
+            let mut input = studio_raw_input();
+            input.modifiers = egui::Modifiers::COMMAND;
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+            if let Some(ev) = extra_event {
+                input.events.push(ev);
+            }
+            let _ = ctx.run(input, |ctx| ui::show(app, ctx));
+        };
+
+        // Ctrl+C with a selected shape copies the shape (not the canvas image)
+        send_cmd_key(&mut app, egui::Key::C, Some(egui::Event::Copy));
+        assert!(app.studio.editor.has_copied_shape());
+        assert_eq!(app.studio.editor.shapes.len(), 1);
+        assert_eq!(app.album.active_notice(), Some("Item copied"));
+
+        // Ctrl+V pastes a copy of the shape without opening the discard-image dialog
+        send_cmd_key(&mut app, egui::Key::V, Some(egui::Event::Paste("ignored".into())));
+        assert!(app.editor_discard.is_none());
+        assert_eq!(app.studio.editor.shapes.len(), 2);
+        assert_eq!(app.studio.editor.selected, Some(1));
+        assert!(matches!(
+            app.studio.editor.shapes[1],
+            Shape::Arrow {
+                a: (36, 41),
+                b: (106, 91),
+                ..
+            }
+        ));
+
+        // Second Ctrl+V pastes another shifted copy
+        send_cmd_key(&mut app, egui::Key::V, None);
+        assert_eq!(app.studio.editor.shapes.len(), 3);
+        assert!(matches!(
+            app.studio.editor.shapes[2],
+            Shape::Arrow {
+                a: (52, 57),
+                b: (122, 107),
+                ..
+            }
+        ));
+
+        // While actively typing in a TextEdit box, Ctrl+V must not paste shapes
+        app.studio.editor.begin_text((40, 40));
+        send_cmd_key(&mut app, egui::Key::V, Some(egui::Event::Paste("abc".into())));
+        assert_eq!(app.studio.editor.shapes.len(), 3);
+        app.studio.editor.text.clear();
+        app.studio.editor.commit_text();
+
+        // With nothing selected, Ctrl+C falls back to copying the image (clearing copied shape)
+        app.studio.editor.select_shape_index(None);
+        send_cmd_key(&mut app, egui::Key::C, Some(egui::Event::Copy));
+        assert!(!app.studio.editor.has_copied_shape());
+        assert_eq!(app.studio.editor.shapes.len(), 3);
+        let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+        assert_eq!(app.album.active_notice(), Some("Copied to clipboard"));
+
+        // With no copied shape left, Ctrl+V falls back to clipboard image paste confirmation
+        send_cmd_key(&mut app, egui::Key::V, None);
+        assert!(matches!(
+            app.editor_discard,
+            Some(ui::EditorDiscardAction::Paste)
+        ));
+    }
+
+    #[test]
+    fn pin_selection_creates_topmost_pinned_window_with_baked_annotations_and_clears_overlay() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        let bounds = Region {
+            x: 100,
+            y: 50,
+            width: 300,
+            height: 200,
+        };
+        let raw_bgra = vec![240u8; (bounds.width * bounds.height * 4) as usize];
+        let selection = Region {
+            x: 140,
+            y: 80,
+            width: 120,
+            height: 90,
+        };
+        app.raw_frames.push(Frame {
+            bounds,
+            bgra: raw_bgra.clone(),
+        });
+        app.selection = Some(selection);
+        // Draw a red filled rectangle inside the selection so we verify annotations are baked into the pin
+        app.editor.push(Shape::Rect {
+            a: (160, 100),
+            b: (220, 140),
+            color: edit::Rgba::rgb(220, 30, 30),
+            width: 3.0,
+            filled: true,
+            angle: 0.0,
+        });
+
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.pin_selection(ctx);
+        });
+
+        assert!(app.overlay.is_empty());
+        assert!(app.raw_frames.is_empty());
+        assert!(app.selection.is_none());
+        assert_eq!(app.pins.len(), 1);
+
+        let pin = &app.pins[0];
+        assert_eq!(pin.width, selection.width);
+        assert_eq!(pin.height, selection.height);
+        assert_eq!(pin.initial_bounds, selection);
+        assert!(pin.always_on_top);
+        assert_eq!(pin.zoom, 1.0);
+        assert_eq!(pin.opacity, 1.0);
+        // Center pixel of the baked red rect (local 50, 40) should be red (BGRA: B=30, G=30, R=220)
+        let idx = (40 * pin.width as usize + 50) * 4;
+        assert_eq!(pin.bgra[idx + 2], 220);
+        assert_eq!(pin.bgra[idx + 1], 30);
+        assert_eq!(pin.bgra[idx], 30);
+
+        // Pinning a second selection produces a distinct id & title
+        app.raw_frames.push(Frame {
+            bounds,
+            bgra: raw_bgra,
+        });
+        app.selection = Some(Region {
+            x: 110,
+            y: 60,
+            width: 80,
+            height: 60,
+        });
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.pin_selection(ctx);
+        });
+        assert_eq!(app.pins.len(), 2);
+        assert_ne!(app.pins[0].id, app.pins[1].id);
+        assert_ne!(app.pins[0].title, app.pins[1].title);
+    }
+
+    #[test]
+    fn pin_zoom_and_work_area_fitting_preserve_aspect_ratio_and_bounds() {
+        // Step zoom up, down, clamp, and snap near 100%
+        let up = step_pin_zoom(1.0, 120.0);
+        assert!((up - 1.1).abs() < 1e-4);
+        let back = step_pin_zoom(up, -120.0);
+        assert_eq!(back, 1.0);
+        assert_eq!(step_pin_zoom(PIN_MAX_ZOOM, 120.0), PIN_MAX_ZOOM);
+        assert_eq!(step_pin_zoom(PIN_MIN_ZOOM, -120.0), PIN_MIN_ZOOM);
+
+        // Exact DPI scaling and minimum logical size floor
+        let exact = pin_logical_size(300, 150, 1.0, 1.5);
+        assert_eq!(exact, egui::vec2(200.0, 100.0));
+        let tiny = pin_logical_size(24, 12, 1.0, 1.0);
+        assert_eq!(tiny, egui::vec2(48.0, 24.0));
+
+        // Oversized 4K image fits cleanly inside 1920x1080 work area with cascade offset
+        let work = Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let (r0, z0) = fit_pin_in_work_area(3840, 2160, work, 0);
+        assert!(z0 < 1.0);
+        assert!(r0.width <= (work.width as f32 * 0.85).ceil() as u32);
+        assert!(r0.height <= (work.height as f32 * 0.85).ceil() as u32);
+        assert!(r0.x >= work.x && r0.y >= work.y);
+        let (r1, z1) = fit_pin_in_work_area(3840, 2160, work, 1);
+        assert_eq!(z0, z1);
+        assert!(r1.x >= r0.x && r1.y >= r0.y);
+    }
+
+    #[test]
+    fn studio_ctrl_p_pins_flattened_editor_image() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        let _ = ctx.run(studio_raw_input(), |ctx| {
+            app.studio.load_raw_bgra(
+                None,
+                vec![200u8; 160 * 120 * 4],
+                [160, 120],
+                ctx,
+            );
+        });
+        app.page = Page::Editor;
+        app.studio.editor.push(Shape::Rect {
+            a: (20, 20),
+            b: (100, 80),
+            color: edit::Rgba::rgb(25, 160, 80),
+            width: 2.0,
+            filled: true,
+            angle: 0.0,
+        });
+
+        let mut input = studio_raw_input();
+        input.modifiers = egui::Modifiers::COMMAND;
+        input.events.push(egui::Event::Key {
+            key: egui::Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        let _ = ctx.run(input, |ctx| ui::show(&mut app, ctx));
+
+        assert_eq!(app.pins.len(), 1);
+        let pin = &app.pins[0];
+        assert_eq!(pin.width, 160);
+        assert_eq!(pin.height, 120);
+        assert!(pin.always_on_top);
+        let idx = (50 * pin.width as usize + 60) * 4;
+        assert_eq!(pin.bgra[idx + 2], 25);
+        assert_eq!(pin.bgra[idx + 1], 160);
+        assert_eq!(pin.bgra[idx], 80);
     }
 }

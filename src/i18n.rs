@@ -144,6 +144,9 @@ impl Strings {
     pub fn copied_notice(&self) -> &'static str {
         self.pick("Copied to clipboard", "Panoya kopyalandı")
     }
+    pub fn shape_copied_notice(&self) -> &'static str {
+        self.pick("Item copied", "Öğe kopyalandı")
+    }
     pub fn saved_notice(&self) -> &'static str {
         self.pick("Saved changes", "Değişiklikler kaydedildi")
     }
@@ -762,10 +765,31 @@ impl Strings {
             "Köşeyi değiştirmek için önizlemedeki köşelerden birine tıklayın",
         )
     }
+    pub fn pin_short(&self) -> &'static str {
+        self.pick("Pin", "Sabitle")
+    }
+    pub fn pin_tip(&self) -> &'static str {
+        self.pick("Pin to screen (Ctrl+P)", "Ekrana sabitle (Ctrl+P)")
+    }
+    pub fn pin_always_on_top(&self) -> &'static str {
+        self.pick("Always on top", "Her zaman üstte")
+    }
+    pub fn pin_zoom_reset(&self) -> &'static str {
+        self.pick("Reset zoom (100%)", "Boyutu sıfırla (%100)")
+    }
+    pub fn pin_opacity(&self) -> &'static str {
+        self.pick("Opacity", "Opaklık")
+    }
+    pub fn pin_close(&self) -> &'static str {
+        self.pick("Close pin (Esc)", "Sabiti kapat (Esc)")
+    }
+    pub fn pin_close_all(&self) -> &'static str {
+        self.pick("Close all pins", "Tüm sabitleri kapat")
+    }
     pub fn toolbar_all_hidden_hint(&self) -> &'static str {
         self.pick(
-            "All buttons are hidden. Shortcuts (Enter, Ctrl+S, Ctrl+E, Esc) still work.",
-            "Tüm tuşlar gizli. Kısayollar (Enter, Ctrl+S, Ctrl+E, Esc) çalışmaya devam eder.",
+            "All buttons are hidden. Shortcuts (Enter, Ctrl+P, Ctrl+S, Ctrl+E, Esc) still work.",
+            "Tüm tuşlar gizli. Kısayollar (Enter, Ctrl+P, Ctrl+S, Ctrl+E, Esc) çalışmaya devam eder.",
         )
     }
     pub fn capture_item_label(&self, item: crate::config::CaptureToolItem) -> &'static str {
@@ -784,6 +808,7 @@ impl Strings {
             CaptureToolItem::Undo => self.pick("Undo", "Geri Al"),
             CaptureToolItem::Redo => self.pick("Redo", "İleri Al"),
             CaptureToolItem::Studio => self.pick("Open in Editor", "Editör'de Aç"),
+            CaptureToolItem::Pin => self.pick("Pin to screen", "Ekrana sabitle"),
             CaptureToolItem::Copy => self.pick("Copy", "Kopyala"),
             CaptureToolItem::Save => self.pick("Save", "Kaydet"),
             CaptureToolItem::Close => self.pick("Cancel / Close", "İptal / Kapat"),

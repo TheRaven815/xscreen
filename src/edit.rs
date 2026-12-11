@@ -539,6 +539,8 @@ pub struct Editor {
     pub custom: [Option<Rgba>; 8],
     pub custom_open: bool,
     prop_coalesce_idx: Option<usize>,
+    copied_shape: Option<Shape>,
+    paste_count: i32,
 }
 
 impl Default for Editor {
@@ -564,6 +566,8 @@ impl Default for Editor {
             custom: [None; 8],
             custom_open: false,
             prop_coalesce_idx: None,
+            copied_shape: None,
+            paste_count: 0,
         }
     }
 }
@@ -836,6 +840,52 @@ impl Editor {
         }
         self.shapes.push(copy);
         self.selected = Some(self.shapes.len() - 1);
+        true
+    }
+
+    pub fn has_copied_shape(&self) -> bool {
+        self.copied_shape.is_some()
+    }
+
+    pub fn clear_copied_shape(&mut self) {
+        self.copied_shape = None;
+        self.paste_count = 0;
+    }
+
+    pub fn translate_copied_shape(&mut self, dx: i32, dy: i32) {
+        if let Some(shape) = &mut self.copied_shape {
+            translate_shape(shape, dx, dy);
+        }
+    }
+
+    pub fn copy_selected(&mut self) -> bool {
+        let Some(idx) = self.selected else {
+            return false;
+        };
+        let Some(shape) = self.shapes.get(idx).cloned() else {
+            return false;
+        };
+        self.copied_shape = Some(shape);
+        self.paste_count = 0;
+        true
+    }
+
+    pub fn paste_copied(&mut self) -> bool {
+        let Some(mut copy) = self.copied_shape.clone() else {
+            return false;
+        };
+        self.record_snapshot();
+        self.paste_count = self.paste_count.saturating_add(1);
+        let offset = self.paste_count.saturating_mul(16);
+        translate_shape(&mut copy, offset, offset);
+        if let Shape::Number { n, .. } = &mut copy {
+            *n = self.next_number;
+            self.next_number = self.next_number.saturating_add(1);
+        }
+        self.shapes.push(copy);
+        let new_idx = self.shapes.len() - 1;
+        self.tool = Tool::Select;
+        self.select_shape_index(Some(new_idx));
         true
     }
 
@@ -3759,5 +3809,92 @@ mod tests {
             }
         }
         assert!(has_contrast_ink, "baked large badge must render white digit ink inside");
+    }
+
+    #[test]
+    fn copy_and_paste_supports_arrows_text_numbers_and_undo() {
+        let mut ed = Editor::default();
+        assert!(!ed.copy_selected());
+        assert!(!ed.paste_copied());
+
+        // Arrow copy + repeated paste offsets progressively and supports undo
+        ed.push(Shape::Arrow {
+            a: (10, 20),
+            b: (60, 80),
+            color: Rgba::rgb(255, 0, 0),
+            width: 4.0,
+        });
+        ed.select_shape_index(Some(0));
+        assert!(ed.copy_selected());
+        assert!(ed.has_copied_shape());
+
+        ed.select_tool(Tool::Pen);
+        assert!(ed.paste_copied());
+        assert_eq!(ed.tool, Tool::Select);
+        assert_eq!(ed.shapes.len(), 2);
+        assert_eq!(ed.selected, Some(1));
+        assert!(matches!(
+            ed.shapes[1],
+            Shape::Arrow {
+                a: (26, 36),
+                b: (76, 96),
+                ..
+            }
+        ));
+
+        assert!(ed.paste_copied());
+        assert_eq!(ed.shapes.len(), 3);
+        assert!(matches!(
+            ed.shapes[2],
+            Shape::Arrow {
+                a: (42, 52),
+                b: (92, 112),
+                ..
+            }
+        ));
+
+        ed.undo();
+        assert_eq!(ed.shapes.len(), 2);
+
+        // Text copy + delete original + paste restores text at offset
+        ed.push(Shape::Text {
+            at: (100, 120),
+            text: "hello".into(),
+            color: Rgba::rgb(20, 20, 20),
+            size: 24.0,
+        });
+        let text_idx = ed.shapes.len() - 1;
+        ed.select_shape_index(Some(text_idx));
+        assert!(ed.copy_selected());
+        assert!(ed.delete_selected());
+        assert!(ed.paste_copied());
+        assert!(matches!(
+            ed.shapes.last(),
+            Some(Shape::Text {
+                at: (116, 136),
+                text,
+                size,
+                ..
+            }) if text == "hello" && (*size - 24.0).abs() < 1e-4
+        ));
+
+        // Number copy + paste auto-increments step number
+        ed.place_number((50, 50));
+        let num_idx = ed.shapes.len() - 1;
+        ed.select_shape_index(Some(num_idx));
+        assert!(ed.copy_selected());
+        assert!(ed.paste_copied());
+        assert!(matches!(
+            ed.shapes.last(),
+            Some(Shape::Number {
+                at: (66, 66),
+                n: 2,
+                ..
+            })
+        ));
+
+        ed.clear_copied_shape();
+        assert!(!ed.has_copied_shape());
+        assert!(!ed.paste_copied());
     }
 }
