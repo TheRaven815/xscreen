@@ -5,21 +5,25 @@ use crate::{
     edit::{self, BlurKind, Rgba, Shape, Tool},
     i18n::{Lang, Strings},
     studio::{self, CropDrag, ShapeDrag},
+    update::Updater,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-const SECTION_SIZE: f32 = 13.5;
-const BODY_SIZE: f32 = 12.5;
-const LABEL_SIZE: f32 = 11.5;
-const CAPTION_SIZE: f32 = 11.0;
+const SECTION_SIZE: f32 = 14.0;
+const BODY_SIZE: f32 = 13.0;
+const LABEL_SIZE: f32 = 12.0;
+const CAPTION_SIZE: f32 = 12.0;
 
 const CONTROL_H: f32 = 26.0;
 const TOP_BAR_H: f32 = 38.0;
 const EDITOR_BAR_H: f32 = 34.0;
 const PROP_BAR_H: f32 = 32.0;
 const STATUS_BAR_H: f32 = 24.0;
+const BAR_DIVIDER_W: f32 = 7.0;
+const ALBUM_SEARCH_MIN_W: f32 = 90.0;
+const ALBUM_SEARCH_GAP: f32 = 6.0;
 
 const RADIUS_SM: f32 = 3.0;
 const RADIUS_SM_U8: u8 = 3;
@@ -206,6 +210,7 @@ pub(super) enum UiIcon {
     Capture,
     Search,
     Refresh,
+    Update,
     Folder,
     Copy,
     Pin,
@@ -297,6 +302,17 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             let tip = pt(4.8, -1.8);
             painter.line_segment([tip, pt(2.1, -2.8)], stroke);
             painter.line_segment([tip, pt(5.3, -4.5)], stroke);
+        }
+        UiIcon::Update => {
+            painter.line_segment([pt(0.0, -5.0), pt(0.0, 2.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![pt(-3.0, -1.0), pt(0.0, 2.0), pt(3.0, -1.0)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![pt(-5.0, 2.0), pt(-5.0, 5.0), pt(5.0, 5.0), pt(5.0, 2.0)],
+                stroke,
+            ));
         }
         UiIcon::Folder => {
             let box_rect = Rect::from_center_size(pt(0.0, 0.9), egui::vec2(11.4 * s, 8.2 * s));
@@ -455,6 +471,7 @@ fn focus_ring(ui: &egui::Ui, response: &egui::Response, p: Palette) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BtnKind {
     Subtle,
+    Notice,
     SolidAccent,
     SolidSuccess,
     Danger,
@@ -475,7 +492,7 @@ fn compact_btn(
         _ if !enabled => with_alpha(p.muted, 130),
         BtnKind::SolidAccent | BtnKind::SolidSuccess | BtnKind::ActiveTool => p.accent_fg,
         BtnKind::Danger => p.err,
-        BtnKind::Subtle => p.text,
+        BtnKind::Subtle | BtnKind::Notice => p.text,
     };
     let galley = label.map(|l| ui.painter().layout_no_wrap(l.to_owned(), font, fg));
     let w = match (&icon, &galley) {
@@ -516,6 +533,7 @@ fn compact_btn(
                 if hovered { p.err_soft } else { p.panel },
                 if hovered { p.err } else { p.line },
             ),
+            BtnKind::Notice => (p.select, if hovered { p.accent_bright } else { p.line }),
             BtnKind::Subtle => (
                 if hovered { p.hover } else { p.panel },
                 if hovered { p.muted } else { p.line },
@@ -539,7 +557,9 @@ fn compact_btn(
         };
         let ic_rect =
             Rect::from_center_size(egui::pos2(ic_x, rect.center().y), egui::vec2(13.5, 13.5));
-        let ic_col = if kind == BtnKind::Subtle && enabled && !hovered && galley.is_some() {
+        let ic_col = if kind == BtnKind::Notice && enabled {
+            p.accent_bright
+        } else if kind == BtnKind::Subtle && enabled && !hovered && galley.is_some() {
             p.muted
         } else {
             fg
@@ -689,7 +709,7 @@ fn editor_tool_cell(
 }
 
 fn bar_divider(ui: &mut egui::Ui, height: f32, p: Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0, height), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(BAR_DIVIDER_W, height), egui::Sense::hover());
     let x = rect.center().x;
     ui.painter().line_segment(
         [
@@ -1067,7 +1087,7 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                 let (mark_rect, _) =
                     ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
                 draw_ui_icon(ui.painter(), mark_rect, UiIcon::Capture, p.accent_bright);
-                ui.label(RichText::new("xscreen").size(13.5).strong().color(p.text));
+                ui.label(RichText::new("xscreen").size(SECTION_SIZE).strong().color(p.text));
                 bar_divider(ui, CONTROL_H, p);
 
                 // Segmented top tabs: Album · Editor · Settings
@@ -1105,18 +1125,8 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         },
                         p,
                     );
-                    if resp.clicked() && app.page != page {
-                        app.cancel_hotkey_recording();
-                        app.studio.editor.commit_text();
-                        if page != Page::Album {
-                            app.album.close_preview();
-                        }
-                        app.page = page;
-                        if page == Page::Album {
-                            app.album.refresh(app.config.save_folder(), ui.ctx(), false);
-                        } else if page == Page::Settings {
-                            app.config.run_at_startup = crate::startup::is_set();
-                        }
+                    if resp.clicked() {
+                        switch_page(app, page, ui.ctx());
                     }
                 }
 
@@ -1188,6 +1198,44 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         app.persist();
                     }
 
+                    let release = match &app.updater {
+                        Updater::Available(release, _) | Updater::Downloading(release, _, _) => {
+                            Some(release)
+                        }
+                        Updater::Ready(staged) => Some(staged.release()),
+                        _ => None,
+                    };
+                    if let Some(release) = release {
+                        let label = s.update_notice();
+                        let tooltip = format!("{label}: {}", release.tag());
+                        let reserved = if app.page == Page::Album {
+                            2.0 * CONTROL_H
+                                + ALBUM_SEARCH_MIN_W
+                                + BAR_DIVIDER_W
+                                + ALBUM_SEARCH_GAP
+                                + 4.0 * ui.spacing().item_spacing.x
+                        } else {
+                            0.0
+                        };
+                        let show_label = ui.available_width()
+                            >= compact_btn_width(ui, true, Some(label)) + reserved;
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Update),
+                            show_label.then_some(label),
+                            &tooltip,
+                            true,
+                            BtnKind::Notice,
+                            p,
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
+                        {
+                            switch_page(app, Page::Settings, ui.ctx());
+                            app.scroll_updates_frames = 3;
+                        }
+                    }
+
                     // Contextual middle controls per page
                     if app.page == Page::Album {
                         bar_divider(ui, CONTROL_H, p);
@@ -1219,8 +1267,8 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         {
                             app.album.refresh(app.config.save_folder(), ui.ctx(), true);
                         }
-                        let search_w = (ui.available_width() - 6.0).clamp(90.0, 220.0);
-                        if search_w >= 90.0 {
+                        let search_w = (ui.available_width() - ALBUM_SEARCH_GAP).min(220.0);
+                        if search_w >= ALBUM_SEARCH_MIN_W {
                             search_input(ui, &mut app.album.query, search_w, p, s);
                         }
                     } else if app.page == Page::Editor && app.studio.has_image() {
@@ -1279,6 +1327,23 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
         [r.left_bottom(), r.right_bottom()],
         Stroke::new(1.0_f32, p.line),
     );
+}
+
+fn switch_page(app: &mut App, page: Page, ctx: &egui::Context) {
+    if app.page == page {
+        return;
+    }
+    app.cancel_hotkey_recording();
+    app.studio.editor.commit_text();
+    if page != Page::Album {
+        app.album.close_preview();
+    }
+    app.page = page;
+    if page == Page::Album {
+        app.album.refresh(app.config.save_folder(), ctx, false);
+    } else if page == Page::Settings {
+        app.config.run_at_startup = crate::startup::is_set();
+    }
 }
 
 fn search_input(ui: &mut egui::Ui, query: &mut String, width: f32, p: Palette, s: &Strings) {
@@ -1461,7 +1526,7 @@ fn status_chip_with_icon(
     active: bool,
     p: Palette,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(10.5);
+    let font = egui::FontId::proportional(CAPTION_SIZE);
     let fg = if active { p.accent_fg } else { p.text };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let galley_size = galley.size();
@@ -1503,7 +1568,7 @@ fn status_chip_with_icon(
 }
 
 fn status_chip(ui: &mut egui::Ui, text: &str, active: bool, p: Palette) -> egui::Response {
-    let font = egui::FontId::proportional(10.5);
+    let font = egui::FontId::proportional(CAPTION_SIZE);
     let fg = if active { p.accent_fg } else { p.text };
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let w = (galley.size().x + 12.0).max(18.0);
@@ -1532,7 +1597,8 @@ fn status_chip(ui: &mut egui::Ui, text: &str, active: bool, p: Palette) -> egui:
 }
 
 fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
-    if let Some(error) = &app.album.error {
+    let preview_open = app.album.preview.is_some();
+    if !preview_open && let Some(error) = &app.album.error {
         egui::Frame::NONE
             .fill(p.err_soft)
             .stroke(Stroke::new(1.0_f32, p.err))
@@ -1543,7 +1609,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             });
         return;
     }
-    if app.album.loading && app.album.entries.is_empty() {
+    if !preview_open && app.album.loading && app.album.entries.is_empty() {
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
@@ -1553,7 +1619,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         });
         return;
     }
-    if app.album.entries.is_empty() {
+    if !preview_open && app.album.entries.is_empty() {
         ui.add_space((ui.available_height() * 0.25).max(20.0));
         ui.vertical_centered(|ui| {
             let (mark, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
@@ -1621,7 +1687,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             .collect()
     };
 
-    if filtered_indices.is_empty() {
+    if !preview_open && filtered_indices.is_empty() {
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -1675,8 +1741,12 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 ui.horizontal(|ui| {
                     for &entry_idx in filtered_indices.iter().skip(row * columns).take(columns) {
                         let entry = app.album.entries[entry_idx].clone();
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+                        let sense = if preview_open {
+                            egui::Sense::hover()
+                        } else {
+                            egui::Sense::click()
+                        };
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
 
                         let well_rect = Rect::from_min_size(
                             rect.min + egui::vec2(1.0, 1.0),
@@ -1684,16 +1754,13 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         );
 
                         // Hover quick actions at top-right of thumbnail
-                        let pointer_in_tile = ui
-                            .input(|i| i.pointer.hover_pos())
-                            .is_some_and(|pos| rect.contains(pos));
-                        let is_armed = armed_delete.as_deref() == Some(entry.path.as_path());
+                        let pointer_in_tile = !preview_open && ui.rect_contains_pointer(rect);
+                        let is_armed =
+                            !preview_open && armed_delete.as_deref() == Some(entry.path.as_path());
+                        let highlighted =
+                            !preview_open && (response.has_focus() || pointer_in_tile);
 
-                        let border_col = if response.has_focus() || pointer_in_tile {
-                            p.accent_bright
-                        } else {
-                            p.line
-                        };
+                        let border_col = if highlighted { p.accent_bright } else { p.line };
                         ui.painter().rect_filled(rect, RADIUS_MD, p.bar);
                         ui.painter().rect_filled(well_rect, RADIUS_SM, p.canvas);
 
@@ -1875,14 +1942,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                         ui.painter().rect_stroke(
                             rect,
                             RADIUS_MD,
-                            Stroke::new(
-                                if response.has_focus() || response.hovered() {
-                                    1.6_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                border_col,
-                            ),
+                            Stroke::new(if highlighted { 1.6_f32 } else { 1.0_f32 }, border_col),
                             egui::StrokeKind::Inside,
                         );
 
@@ -1929,7 +1989,8 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             format_modified(entry.modified, s),
                             s.preview_image()
                         );
-                        if !quick_clicked
+                        if !preview_open
+                            && !quick_clicked
                             && response
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(hover_tip)
@@ -2042,18 +2103,12 @@ fn render_album_preview(
 
     let entry_meta = cur_pos.map(|pos| app.album.entries[filtered_indices[pos]].clone());
 
-    // Keyboard navigation & copy inside Lightbox
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
-        && let Some(path) = prev_target.clone()
-    {
-        app.album.open_preview(path, ctx);
-        return;
-    }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-        && let Some(path) = next_target.clone()
-    {
-        app.album.open_preview(path, ctx);
-        return;
+    // Keep drawing the preview while a keyboard navigation request is handled.
+    let mut nav_to = None;
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+        nav_to = prev_target.clone();
+    } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+        nav_to = next_target.clone();
     }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
         *copy_path = Some(cur_path.clone());
@@ -2061,24 +2116,19 @@ fn render_album_preview(
 
     let screen = ctx.content_rect();
     let mut close_now = false;
-    let mut nav_to: Option<PathBuf> = None;
-
-    egui::Area::new(egui::Id::new("xscreen_album_lightbox"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .movable(false)
-        .interactable(true)
+    let id = egui::Id::new("xscreen_album_lightbox");
+    let backdrop = if p.light {
+        Color32::from_rgba_unmultiplied(18, 20, 26, 224)
+    } else {
+        Color32::from_rgba_unmultiplied(10, 11, 15, 236)
+    };
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(egui::Align2::LEFT_TOP, Vec2::ZERO))
+        .backdrop_color(backdrop)
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
             ui.set_max_size(screen.size());
-
-            // Dimmed backdrop covering entire window
-            let backdrop_col = if p.light {
-                Color32::from_rgba_unmultiplied(18, 20, 26, 224)
-            } else {
-                Color32::from_rgba_unmultiplied(10, 11, 15, 236)
-            };
-            ui.painter().rect_filled(screen, 0.0, backdrop_col);
 
             let header_h = 44.0;
             let header_rect = Rect::from_min_size(screen.min, egui::vec2(screen.width(), header_h));
@@ -2255,11 +2305,10 @@ fn render_album_preview(
             let mut img_rect_drawn: Option<Rect> = None;
             if let Some(pv) = &mut app.album.preview {
                 if let Some((tex_id, natural)) = tex_info {
-                    let nw = natural.x.max(1.0);
-                    let nh = natural.y.max(1.0);
+                    let natural = natural.max(egui::vec2(1.0, 1.0));
                     let pad = 44.0;
-                    let fit_zoom = (((stage_rect.width() - pad * 2.0).max(40.0) / nw)
-                        .min((stage_rect.height() - pad * 2.0).max(40.0) / nh))
+                    let fit_zoom = (((stage_rect.width() - pad * 2.0).max(40.0) / natural.x)
+                        .min((stage_rect.height() - pad * 2.0).max(40.0) / natural.y))
                     .clamp(0.05, 1.0);
 
                     if pv.fit_mode {
@@ -2289,27 +2338,27 @@ fn render_album_preview(
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
 
-                    let img_rect = Rect::from_center_size(
-                        stage_rect.center() + pv.pan,
-                        egui::vec2(nw * pv.zoom, nh * pv.zoom),
-                    );
-                    img_rect_drawn = Some(img_rect);
-
                     // Double-click image toggles Fit / 100%
+                    let center = stage_rect.center();
                     if stage_resp.double_clicked()
                         && ctx
                             .input(|i| i.pointer.interact_pos())
-                            .is_some_and(|pt| img_rect.contains(pt))
+                            .is_some_and(|pt| {
+                                Rect::from_center_size(center + pv.pan, natural * pv.zoom)
+                                    .contains(pt)
+                            })
                     {
-                        if pv.fit_mode {
-                            pv.fit_mode = false;
-                            pv.zoom = 1.0;
-                            pv.pan = Vec2::ZERO;
-                        } else {
-                            pv.fit_mode = true;
-                            pv.pan = Vec2::ZERO;
-                        }
+                        pv.fit_mode = !pv.fit_mode;
+                        pv.zoom = if pv.fit_mode { fit_zoom } else { 1.0 };
+                        pv.pan = Vec2::ZERO;
                     }
+
+                    // Center axes that fit; on oversized axes stop when the image edge meets the stage.
+                    let image_size = natural * pv.zoom;
+                    let max_pan = ((image_size - stage_rect.size()) * 0.5).max(Vec2::ZERO);
+                    pv.pan = pv.pan.max(-max_pan).min(max_pan);
+                    let img_rect = Rect::from_center_size(center + pv.pan, image_size);
+                    img_rect_drawn = Some(img_rect);
 
                     let painter = ui.painter().with_clip_rect(stage_rect);
                     let visible_img = img_rect.intersect(stage_rect);
@@ -2360,7 +2409,7 @@ fn render_album_preview(
                         pill_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         zoom_lbl,
-                        egui::FontId::monospace(11.0),
+                        egui::FontId::monospace(CAPTION_SIZE),
                         Color32::WHITE,
                     );
                     if pill_resp
@@ -2457,8 +2506,10 @@ fn render_album_preview(
 
     if let Some(path) = nav_to {
         app.album.open_preview(path, ctx);
+        ctx.request_repaint();
     } else if close_now {
         app.album.close_preview();
+        ctx.request_repaint();
     }
 }
 
@@ -4380,11 +4431,9 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
     let updates_resp = settings_group(ui, s.sec_updates(), p, |ui| updates_view(app, ui, p, s));
     let tag = update_ui_tag(app);
-    if tag != app.last_update_ui_tag {
-        if tag != 0 {
-            app.scroll_updates_frames = 3;
-        }
-        app.last_update_ui_tag = tag;
+    if app.last_update_ui_tag.is_some_and(|last| last != tag) {
+        app.scroll_updates_frames = 3;
+        app.last_update_ui_tag = Some(tag);
     }
     if app.scroll_updates_frames > 0 {
         ui.scroll_to_rect(updates_resp.rect.expand2(egui::vec2(0.0, 20.0)), None);
@@ -4396,7 +4445,6 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 }
 
 fn update_ui_tag(app: &App) -> u8 {
-    use crate::update::Updater;
     match &app.updater {
         Updater::Idle => 0,
         Updater::Checking(_) => 1,
@@ -4412,9 +4460,8 @@ fn update_ui_tag(app: &App) -> u8 {
 }
 
 fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
-    use crate::update::{CURRENT_VERSION, RELEASES, Updater};
+    use crate::update::{CURRENT_VERSION, RELEASES};
 
-    app.updater.poll();
     let busy = matches!(
         app.updater,
         Updater::Checking(_) | Updater::Downloading(_, _, _)
@@ -4553,8 +4600,7 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         );
     }
     if recheck {
-        app.updater.check(ui.ctx());
-        app.scroll_updates_frames = 3;
+        app.check_for_updates(ui.ctx());
     } else if cancel {
         app.updater.cancel_ready();
     } else if activate {
@@ -4562,11 +4608,13 @@ fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             app.install_requested = true;
         } else if download {
             app.updater.download(ui.ctx());
-            app.scroll_updates_frames = 3;
         } else {
-            app.updater.check(ui.ctx());
-            app.scroll_updates_frames = 3;
+            app.check_for_updates(ui.ctx());
         }
+    }
+    if recheck || cancel || activate {
+        app.scroll_updates_frames = 3;
+        app.last_update_ui_tag = Some(update_ui_tag(app));
     }
 }
 
@@ -5459,7 +5507,7 @@ fn toolbar_item_row(
             cell_rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(10.5),
+            egui::FontId::proportional(CAPTION_SIZE),
             fg,
         );
         resp.widget_info(|| {

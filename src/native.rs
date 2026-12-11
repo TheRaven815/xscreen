@@ -1012,6 +1012,7 @@ pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
+const TRAY_DISPLAY_NAME: &str = "XScreen";
 pub const MAIN_WINDOW_PREFIX: &str = "xscreen — ";
 const HOTKEY_CAPTURE_SUBCLASS_ID: usize = 2;
 #[cfg(not(test))]
@@ -2288,7 +2289,7 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.hIcon = icon;
     data.uCallbackMessage = TRAY;
-    wide_into(&mut data.szTip, "xscreen");
+    wide_into(&mut data.szTip, TRAY_DISPLAY_NAME);
     unsafe {
         if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             tracing::warn!("Shell_NotifyIconW(NIM_ADD) deferred until TaskbarCreated");
@@ -2329,7 +2330,7 @@ unsafe fn notify(hwnd: HWND, text: &str) {
     let mut data = tray_data(hwnd);
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_INFO;
-    wide_into(&mut data.szInfoTitle, "xscreen");
+    wide_into(&mut data.szInfoTitle, TRAY_DISPLAY_NAME);
     wide_into(&mut data.szInfo, text);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);

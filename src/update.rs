@@ -265,7 +265,7 @@ fn background<T: Send + 'static>(
         .name("xscreen-update".into())
         .spawn(move || {
             let _ = tx.send(task());
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         })
         .map_err(|error| {
             tracing::error!(%error, "update thread could not start");

@@ -506,6 +506,9 @@ impl Strings {
             Lang::Tr => format!("{tag} sürümü hazır."),
         }
     }
+    pub fn update_notice(&self) -> &'static str {
+        self.pick("Update available", "Güncelleme var")
+    }
     pub fn update_notes(&self) -> &'static str {
         self.pick("Release notes", "Sürüm notları")
     }

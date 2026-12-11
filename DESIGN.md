@@ -57,22 +57,22 @@ colors:
 typography:
   section:
     fontFamily: Segoe UI
-    fontSize: 13.5px
+    fontSize: 14px
   body:
     fontFamily: Segoe UI
-    fontSize: 12.5px
+    fontSize: 13px
   button:
     fontFamily: Segoe UI
-    fontSize: 11.5px
+    fontSize: 12px
   label:
     fontFamily: Segoe UI
-    fontSize: 11.5px
+    fontSize: 12px
   caption:
     fontFamily: Segoe UI
-    fontSize: 11px
+    fontSize: 12px
   monospace:
     fontFamily: Consolas
-    fontSize: 11px
+    fontSize: 12px
 rounded:
   control: 3px
   surface: 4px

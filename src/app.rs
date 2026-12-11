@@ -6,6 +6,7 @@ use crate::{
     icons::{self, Glyph},
     native::{Event, Hotkey, Native},
     studio::{self, ImageStudio, ShapeDrag},
+    update::Updater,
 };
 use eframe::egui::{self, Color32, ViewportCommand, ViewportId};
 use std::{
@@ -13,6 +14,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 #[path = "ui.rs"]
@@ -44,6 +46,7 @@ const SEP_W: f32 = 7.0;
 const TOOLBAR_H: f32 = TOOL_SIZE + TOOLBAR_PAD * 2.0 + 2.0;
 const LOUPE_RADIUS: f32 = 4.0;
 const OVERLAY_BLEED: f32 = 1.0;
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Copy)]
 pub(super) struct CapturePalette {
@@ -478,8 +481,9 @@ pub struct App {
     pub(crate) page: Page,
     pub(crate) album: crate::album::Album,
     pub(crate) studio: ImageStudio,
-    updater: crate::update::Updater,
-    last_update_ui_tag: u8,
+    updater: Updater,
+    next_update_check: Instant,
+    last_update_ui_tag: Option<u8>,
     scroll_updates_frames: u8,
     install_requested: bool,
     installs: Option<mpsc::Sender<(crate::update::Staged, crate::i18n::Lang)>>,
@@ -547,8 +551,9 @@ impl App {
             page: Page::Album,
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
-            updater: crate::update::Updater::default(),
-            last_update_ui_tag: 0,
+            updater: Updater::default(),
+            next_update_check: Instant::now(),
+            last_update_ui_tag: None,
             scroll_updates_frames: 0,
             install_requested: false,
             installs: Some(installs),
@@ -567,6 +572,26 @@ impl App {
             dxgi_idle_evict_at: None,
             cached_window_hit: None,
         })
+    }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;
+        self.updater.check(ctx);
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        self.updater.poll();
+        if matches!(
+            self.updater,
+            Updater::Idle | Updater::NoRelease | Updater::Current | Updater::CheckFailed(_)
+        ) {
+            let now = Instant::now();
+            if now >= self.next_update_check {
+                self.last_update_ui_tag = None;
+                self.check_for_updates(ctx);
+            }
+            ctx.request_repaint_after(self.next_update_check.saturating_duration_since(now));
+        }
     }
 
     fn window_at_cached(&mut self, pt: (i32, i32)) -> Option<Region> {
@@ -1529,6 +1554,7 @@ impl eframe::App for App {
         if self.installs.is_none() {
             return; // Restart committed. Ignore queued capture and tray events during shutdown.
         }
+        self.poll_updates(ctx);
         self.capture_exports.retain(|thread| !thread.is_finished());
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -1700,7 +1726,7 @@ impl eframe::App for App {
                 }
                 Err(mpsc::SendError((staged, _))) => {
                     self.installs = Some(installs);
-                    self.updater = crate::update::Updater::Available(
+                    self.updater = Updater::Available(
                         staged.release().clone(),
                         Some(crate::update::Failure::Worker),
                     );
@@ -3097,7 +3123,7 @@ impl eframe::App for App {
             && !self.album.copying
             && !matches!(
                 self.updater,
-                crate::update::Updater::Checking(_) | crate::update::Updater::Downloading(_, _, _)
+                Updater::Checking(_) | Updater::Downloading(_, _, _)
             );
 
         if is_tray_idle {
@@ -5503,8 +5529,9 @@ mod tests {
             page: Page::Album,
             album: crate::album::Album::default(),
             studio: ImageStudio::default(),
-            updater: crate::update::Updater::default(),
-            last_update_ui_tag: 0,
+            updater: Updater::default(),
+            next_update_check: Instant::now(),
+            last_update_ui_tag: None,
             scroll_updates_frames: 0,
             install_requested: false,
             installs: Some(mpsc::channel().0),
@@ -5746,6 +5773,99 @@ mod tests {
         assert!(app.settings, "Esc on lightbox must not hide main window");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_preview_blocks_background_hover_and_keeps_panned_image_in_view() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        for name in ["first.png", "second.png"] {
+            app.album.entries.push(crate::album::Entry {
+                path: name.into(),
+                name: name.into(),
+                name_lower: name.into(),
+                bytes: 64,
+                modified: std::time::SystemTime::now(),
+            });
+        }
+
+        let pointer = egui::pos2(240.0, 110.0);
+        let render = |app: &mut App, events| {
+            let mut input = studio_raw_input();
+            input.events = events;
+            ctx.run(input, |ctx| ui::show(app, ctx))
+        };
+        let quick_actions_visible = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect)
+                    if rect.fill == Color32::from_rgba_unmultiplied(20, 22, 26, 225))
+            })
+        };
+        assert!(quick_actions_visible(&render(
+            &mut app,
+            vec![egui::Event::PointerMoved(pointer)],
+        )));
+
+        let texture = ctx.load_texture(
+            "test-album-preview",
+            egui::ColorImage::filled([640, 160], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.album.preview = Some(crate::album::AlbumPreview {
+            path: "first.png".into(),
+            texture: Some(texture),
+            size: Some([640, 160]),
+            loading: false,
+            error: None,
+            zoom: 2.0,
+            fit_mode: false,
+            pan: egui::vec2(5000.0, -5000.0),
+        });
+        let out = render(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+        assert!(!quick_actions_visible(&out));
+        assert_eq!(
+            app.album.preview.as_ref().unwrap().pan,
+            egui::vec2((640.0 * 2.0 - 1020.0) * 0.5, 0.0),
+        );
+
+        let mouse_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let center = egui::pos2(510.0, 350.0);
+        let _ = render(&mut app, vec![egui::Event::PointerMoved(center)]);
+        let _ = render(&mut app, vec![mouse_button(center, true)]);
+        let far_left = egui::pos2(5.0, 220.0);
+        let _ = render(&mut app, vec![egui::Event::PointerMoved(far_left)]);
+        let _ = render(&mut app, vec![mouse_button(far_left, false)]);
+        assert_eq!(
+            app.album.preview.as_ref().unwrap().pan,
+            egui::vec2(-(640.0 * 2.0 - 1020.0) * 0.5, 0.0),
+        );
+
+        let _ = render(&mut app, vec![egui::Event::PointerMoved(center)]);
+        let _ = render(
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let preview = app.album.preview.as_ref().unwrap();
+        assert!(preview.zoom < 2.0);
+        assert!(preview.pan.x.abs() <= (640.0 * preview.zoom - 1020.0) * 0.5);
+
+        // This point is over another tile and outside the previewed image.
+        let _ = render(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+        for pressed in [true, false] {
+            let _ = render(&mut app, vec![mouse_button(pointer, pressed)]);
+        }
+        assert!(app.album.preview.is_none());
+        assert!(app.page == Page::Album);
     }
 
     #[test]
@@ -6003,6 +6123,59 @@ mod tests {
     }
 
     #[test]
+    fn update_notice_from_background_check_opens_updates_from_album() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        let (tx, rx) = mpsc::channel();
+        app.updater = Updater::Checking(rx);
+
+        let notice = Strings::new(app.config.lang).update_notice();
+        let notice_rect = |out: &egui::FullOutput| {
+            out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == notice => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        };
+        let render = |app: &mut App, events| {
+            let mut input = studio_raw_input();
+            input.events = events;
+            ctx.run(input, |ctx| {
+                app.poll_updates(ctx);
+                ui::show(app, ctx);
+            })
+        };
+
+        assert!(notice_rect(&render(&mut app, vec![])).is_none());
+        let release = crate::update::Release::for_test("v9.0.0", 1024);
+        assert!(tx.send(Ok(crate::update::Checked::Available(release))).is_ok());
+
+        let rect = notice_rect(&render(&mut app, vec![])).expect("update notice in the top bar");
+        assert!(rect.bottom() < 38.0);
+        assert!(app.page == Page::Album);
+
+        let pos = rect.center();
+        for pressed in [true, false] {
+            let _ = render(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.page == Page::Settings);
+        assert!(app.scroll_updates_frames > 0);
+    }
+
+    #[test]
     fn settings_updates_expansion_scrolls_status_and_progress_bar_above_status_bar() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -6060,6 +6233,7 @@ mod tests {
         // Transition to Checking (simulates clicking "Check for updates")
         let (_check_tx, check_rx) = mpsc::channel();
         app.updater = crate::update::Updater::Checking(check_rx);
+        app.last_update_ui_tag = Some(0);
         let mut out = run_frame(&mut app);
         for _ in 0..10 {
             out = run_frame(&mut app);
