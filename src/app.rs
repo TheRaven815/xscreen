@@ -176,6 +176,8 @@ enum DragState {
     Idle,
     Creating {
         start: (i32, i32),
+        start_cursor: (i32, i32),
+        preview: Option<Region>,
     },
     Moving {
         start_mouse: (i32, i32),
@@ -2147,9 +2149,9 @@ impl eframe::App for App {
                             } else {
                                 self.drag = DragState::Creating {
                                     start: (snapped_x, snapped_y),
+                                    start_cursor: (cx, cy),
+                                    preview: None,
                                 };
-                                self.selection = None;
-                                self.editing = false;
                             }
                         }
 
@@ -2292,21 +2294,23 @@ impl eframe::App for App {
                         viewport_ctx.request_repaint();
                     }
 
-                    if primary_down && !matches!(self.drag, DragState::Idle) && !self.editing {
+                    if (primary_down || primary_released)
+                        && let DragState::Creating {
+                            start,
+                            start_cursor,
+                            preview,
+                        } = &mut self.drag
+                    {
+                        if let Some(cursor) = cursor_phys {
+                            // Snapping can change between press and release even if the mouse didn't move.
+                            *preview = (cursor != *start_cursor)
+                                .then(|| edit::norm_rect(*start, (snapped_x, snapped_y)))
+                                .filter(|region| region.width >= 8 && region.height >= 8);
+                        }
+                        viewport_ctx.request_repaint();
+                    } else if primary_down && !matches!(self.drag, DragState::Idle) && !self.editing {
                         viewport_ctx.request_repaint();
                         match self.drag {
-                            DragState::Creating { start } => {
-                                let left = start.0.min(snapped_x);
-                                let right = start.0.max(snapped_x);
-                                let top = start.1.min(snapped_y);
-                                let bottom = start.1.max(snapped_y);
-                                self.selection = Some(Region {
-                                    x: left,
-                                    y: top,
-                                    width: (right - left) as u32,
-                                    height: (bottom - top) as u32,
-                                });
-                            }
                             DragState::Moving {
                                 start_mouse,
                                 origin,
@@ -2364,7 +2368,7 @@ impl eframe::App for App {
                                     height: (max_y - min_y) as u32,
                                 });
                             }
-                            DragState::Idle => {}
+                            DragState::Idle | DragState::Creating { .. } => {}
                         }
                     }
 
@@ -2374,9 +2378,18 @@ impl eframe::App for App {
                     }
 
                     if primary_released && !matches!(self.drag, DragState::Idle) {
-                        if self.selection.is_some_and(|s| s.width < 8 || s.height < 8) {
-                            self.selection = None;
-                            self.editing = false;
+                        match self.drag {
+                            DragState::Creating { preview, .. } => {
+                                if let Some(region) = preview {
+                                    self.selection = Some(region);
+                                    self.editing = false;
+                                }
+                            }
+                            _ if self.selection.is_some_and(|s| s.width < 8 || s.height < 8) => {
+                                self.selection = None;
+                                self.editing = false;
+                            }
+                            _ => {}
                         }
                         self.drag = DragState::Idle;
                         viewport_ctx.request_repaint();
@@ -2397,11 +2410,13 @@ impl eframe::App for App {
                         );
                     }
 
-                    let active_selection =
-                        match (alt && matches!(self.drag, DragState::Idle), cursor_phys) {
-                            (true, Some(pt)) => lookup_window(pt).or(self.selection),
-                            _ => self.selection,
-                        };
+                    let active_selection = match self.drag {
+                        DragState::Creating { preview, .. } => preview.or(self.selection),
+                        DragState::Idle if alt => {
+                            cursor_phys.and_then(&mut lookup_window).or(self.selection)
+                        }
+                        _ => self.selection,
+                    };
                     let hovered_handle = if !alt
                         && self.editor.text_at.is_none()
                         && matches!(self.drag, DragState::Idle)
