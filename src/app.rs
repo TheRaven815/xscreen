@@ -1122,6 +1122,7 @@ impl App {
         let i18n = Strings::new(self.config.lang);
         let light_theme = self.config.light_theme;
         let palette = capture_palette(light_theme);
+        let menu_palette = ui::palette(light_theme);
         let pin_count = self.pins.len();
 
         let mut close_ids: Vec<u64> = Vec::new();
@@ -1279,44 +1280,43 @@ impl App {
                         img_dragged = resp.dragged_by(egui::PointerButton::Primary);
                         img_drag_delta = resp.drag_delta();
 
-                        resp.context_menu(|ui| {
-                            ui.set_min_width(172.0);
-                            if ui.button(format!("{} (Ctrl+C)", i18n.copy_image())).clicked() {
+                        ui::compact_context_menu(&resp, 190.0, menu_palette, |ui| {
+                            use ui::{UiIcon, context_menu_action, context_menu_separator};
+
+                            let action = |ui: &mut egui::Ui, icon, text, shortcut| {
+                                context_menu_action(ui, icon, text, shortcut, menu_palette)
+                            };
+                            if action(ui, UiIcon::Copy, i18n.copy_image(), Some("Ctrl+C")) {
                                 copy_id = Some(pin.id);
-                                ui.close();
                             }
-                            if ui.button(i18n.save_tip()).clicked() {
+                            if action(ui, UiIcon::Save, i18n.save(), Some("Ctrl+S")) {
                                 save_id = Some(pin.id);
-                                ui.close();
                             }
-                            if ui.button(format!("{} (Ctrl+E)", i18n.tab_editor())).clicked() {
+                            if action(ui, UiIcon::Editor, i18n.tab_editor(), Some("Ctrl+E")) {
                                 edit_id = Some(pin.id);
-                                ui.close();
                             }
-                            ui.separator();
+                            context_menu_separator(ui);
                             if ui
                                 .checkbox(&mut pin.always_on_top, i18n.pin_always_on_top())
                                 .clicked()
                             {
                                 ui.close();
                             }
-                            if ui
-                                .add_enabled(
-                                    (pin.zoom - 1.0).abs() > 0.01,
-                                    egui::Button::new(i18n.pin_zoom_reset()),
-                                )
-                                .clicked()
-                            {
+                            let reset_zoom = ui
+                                .add_enabled_ui((pin.zoom - 1.0).abs() > 0.01, |ui| {
+                                    action(ui, UiIcon::Refresh, i18n.pin_zoom_reset(), None)
+                                });
+                            if reset_zoom.inner {
                                 pin.zoom = 1.0;
                                 resized = true;
-                                ui.close();
                             }
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().button_padding.x = 4.0;
+                                ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(i18n.pin_opacity())
-                                        .size(11.5)
-                                        .color(palette.muted),
+                                        .size(12.0)
+                                        .color(menu_palette.muted),
                                 );
                                 for pct in [100u32, 80, 60, 40] {
                                     let val = pct as f32 / 100.0;
@@ -1330,14 +1330,14 @@ impl App {
                                     }
                                 }
                             });
-                            ui.separator();
-                            if ui.button(i18n.pin_close()).clicked() {
+                            context_menu_separator(ui);
+                            if action(ui, UiIcon::Clear, i18n.pin_close(), None) {
                                 close_ids.push(pin.id);
-                                ui.close();
                             }
-                            if pin_count > 1 && ui.button(i18n.pin_close_all()).clicked() {
+                            if pin_count > 1
+                                && action(ui, UiIcon::Clear, i18n.pin_close_all(), None)
+                            {
                                 close_all = true;
-                                ui.close();
                             }
                         });
                     },
@@ -1790,16 +1790,23 @@ impl eframe::App for App {
             }
 
             let i18n = Strings::new(self.config.lang);
+            let clip_selection = |selection| {
+                clip_capture_selection(selection, self.raw_frames.iter().map(|frame| frame.bounds))
+            };
             let mut cached_window_hit = self.cached_window_hit;
             let mut lookup_window = |pt: (i32, i32)| -> Option<Region> {
-                if let Some((cached_pt, cached_w)) = cached_window_hit
+                let window = if let Some((cached_pt, cached_w)) = cached_window_hit
                     && cached_pt == pt
                 {
-                    return cached_w;
-                }
-                let w = crate::native::window_at(pt);
-                cached_window_hit = Some((pt, w));
-                w
+                    cached_w
+                } else {
+                    let window = crate::native::window_at(pt);
+                    cached_window_hit = Some((pt, window));
+                    window
+                };
+                window
+                    .and_then(clip_selection)
+                    .filter(|region| region.width >= 8 && region.height >= 8)
             };
 
             let toolbar_monitor = self
@@ -2331,10 +2338,15 @@ impl eframe::App for App {
                             // Snapping can change between press and release even if the mouse didn't move.
                             *preview = (cursor != *start_cursor)
                                 .then(|| edit::norm_rect(*start, (snapped_x, snapped_y)))
+                                .and_then(clip_selection)
                                 .filter(|region| region.width >= 8 && region.height >= 8);
                         }
                         viewport_ctx.request_repaint();
-                    } else if primary_down && !matches!(self.drag, DragState::Idle) && !self.editing {
+                    } else if (primary_down || primary_released)
+                        && cursor_phys.is_some()
+                        && !matches!(self.drag, DragState::Idle)
+                        && !self.editing
+                    {
                         viewport_ctx.request_repaint();
                         match self.drag {
                             DragState::Moving {
@@ -2343,7 +2355,7 @@ impl eframe::App for App {
                             } => {
                                 let dx = snapped_x - start_mouse.0;
                                 let dy = snapped_y - start_mouse.1;
-                                self.selection = Some(Region {
+                                self.selection = clip_selection(Region {
                                     x: origin.x + dx,
                                     y: origin.y + dy,
                                     width: origin.width,
@@ -2383,16 +2395,7 @@ impl eframe::App for App {
                                     }
                                     Handle::Left => l += dx,
                                 }
-                                let min_x = l.min(r);
-                                let max_x = l.max(r);
-                                let min_y = t.min(b);
-                                let max_y = t.max(b);
-                                self.selection = Some(Region {
-                                    x: min_x,
-                                    y: min_y,
-                                    width: (max_x - min_x) as u32,
-                                    height: (max_y - min_y) as u32,
-                                });
+                                self.selection = clip_selection(edit::norm_rect((l, t), (r, b)));
                             }
                             DragState::Idle | DragState::Creating { .. } => {}
                         }
@@ -4869,6 +4872,27 @@ fn intersect(frame: Region, selection: Region) -> Option<Region> {
     })
 }
 
+fn clip_capture_selection(selection: Region, screens: impl Iterator<Item = Region>) -> Option<Region> {
+    // Bound the output by the selected pixels on actual screens. The desktop's
+    // overall bounds can include empty space alongside staggered monitors.
+    screens
+        .filter_map(|screen| intersect(screen, selection))
+        .reduce(|a, b| {
+            let left = a.x.min(b.x);
+            let top = a.y.min(b.y);
+            let right = (i64::from(a.x) + i64::from(a.width))
+                .max(i64::from(b.x) + i64::from(b.width));
+            let bottom = (i64::from(a.y) + i64::from(a.height))
+                .max(i64::from(b.y) + i64::from(b.height));
+            Region {
+                x: left,
+                y: top,
+                width: (right - i64::from(left)) as u32,
+                height: (bottom - i64::from(top)) as u32,
+            }
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_shapes_view(
     painter: &egui::Painter,
@@ -5459,6 +5483,38 @@ mod tests {
                 width: 20,
                 height: 10,
             })
+        );
+    }
+
+    #[test]
+    fn capture_selection_clips_to_screen_edges_and_rejects_empty_space() {
+        let screen = edit::norm_rect((-100, -80), (0, 0));
+        let selection = edit::norm_rect((20, 15), (-120, -95));
+        assert_eq!(
+            clip_capture_selection(selection, [screen].into_iter()),
+            Some(screen)
+        );
+
+        let outside = edit::norm_rect((-100, -100), (0, -80));
+        assert_eq!(clip_capture_selection(outside, [screen].into_iter()), None);
+    }
+
+    #[test]
+    fn capture_selection_clips_against_the_selected_parts_of_staggered_screens() {
+        let left = edit::norm_rect((-100, 0), (0, 100));
+        let right = edit::norm_rect((0, 40), (100, 140));
+        let screens = [left, right];
+
+        let across = edit::norm_rect((-30, -10), (50, 150));
+        assert_eq!(
+            clip_capture_selection(across, screens.into_iter()),
+            Some(edit::norm_rect((-30, 0), (50, 140)))
+        );
+
+        let above_right = edit::norm_rect((20, 0), (50, 60));
+        assert_eq!(
+            clip_capture_selection(above_right, screens.into_iter()),
+            Some(edit::norm_rect((20, 40), (50, 60)))
         );
     }
 

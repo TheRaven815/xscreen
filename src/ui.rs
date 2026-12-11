@@ -24,6 +24,7 @@ const STATUS_BAR_H: f32 = 24.0;
 const BAR_DIVIDER_W: f32 = 7.0;
 const ALBUM_SEARCH_MIN_W: f32 = 90.0;
 const ALBUM_SEARCH_GAP: f32 = 6.0;
+const MENU_ROW_H: f32 = 22.0;
 
 const RADIUS_SM: f32 = 3.0;
 const RADIUS_SM_U8: u8 = 3;
@@ -205,6 +206,7 @@ fn style(ctx: &egui::Context, light: bool) {
 #[derive(Clone, Copy)]
 pub(super) enum UiIcon {
     Album,
+    Preview,
     Editor,
     Settings,
     Capture,
@@ -260,6 +262,22 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        UiIcon::Preview => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    pt(-6.0, 0.0),
+                    pt(-3.0, -3.2),
+                    pt(0.0, -4.0),
+                    pt(3.0, -3.2),
+                    pt(6.0, 0.0),
+                    pt(3.0, 3.2),
+                    pt(0.0, 4.0),
+                    pt(-3.0, 3.2),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(c, 1.7 * s, stroke);
         }
         UiIcon::Editor => {
             crate::icons::paint_glyph(
@@ -455,6 +473,98 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             painter.line_segment([pt(-4.5, -5.4), pt(4.5, -5.4)], stroke);
         }
     }
+}
+
+pub(super) fn compact_context_menu(
+    response: &egui::Response,
+    width: f32,
+    p: Palette,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let frame = egui::Frame::new()
+        .inner_margin(4)
+        .corner_radius(RADIUS_MD_U8)
+        .fill(p.bar)
+        .stroke(Stroke::new(1.0_f32, p.line))
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.light { 36 } else { 72 }),
+        });
+    egui::Popup::context_menu(response)
+        .width(width + 10.0)
+        .frame(frame)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(width);
+            let style = ui.style_mut();
+            style.spacing.interact_size = egui::vec2(0.0, MENU_ROW_H);
+            style.spacing.button_padding = egui::vec2(6.0, 2.0);
+            style.spacing.item_spacing = egui::vec2(4.0, 1.0);
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::proportional(LABEL_SIZE),
+            );
+            let visuals = &mut style.visuals;
+            visuals.override_text_color = Some(p.text);
+            visuals.selection.bg_fill = p.select;
+            visuals.selection.stroke = Stroke::new(1.0_f32, p.accent_bright);
+            let widgets = &mut visuals.widgets;
+            widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.line);
+            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke = Stroke::NONE;
+            widgets.inactive.fg_stroke.color = p.text;
+            widgets.hovered.weak_bg_fill = p.hover;
+            widgets.hovered.bg_stroke = Stroke::NONE;
+            widgets.hovered.fg_stroke.color = p.text;
+            widgets.active.weak_bg_fill = p.hover;
+            widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent_bright);
+            widgets.active.fg_stroke.color = p.text;
+            for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+                widget.corner_radius = CornerRadius::same(RADIUS_SM_U8);
+                widget.expansion = 0.0;
+            }
+            contents(ui);
+        });
+}
+
+pub(super) fn context_menu_action(
+    ui: &mut egui::Ui,
+    icon: UiIcon,
+    text: &str,
+    shortcut: Option<&str>,
+    p: Palette,
+) -> bool {
+    let danger = matches!(icon, UiIcon::Delete);
+    let danger_text = if p.light {
+        p.err
+    } else {
+        p.err.lerp_to_gamma(p.text, 0.4)
+    };
+    let icon_id = egui::Id::new("menu-action-icon");
+    let label = RichText::new(text).color(if danger { danger_text } else { p.text });
+    let mut button = egui::Button::new((egui::Atom::custom(icon_id, Vec2::splat(14.0)), label))
+        .frame(true)
+        .frame_when_inactive(false);
+    if let Some(shortcut) = shortcut {
+        let color = p.muted.lerp_to_gamma(p.text, 0.15);
+        button = button.right_text(RichText::new(shortcut).size(11.0).color(color));
+    }
+    let row = button.atom_ui(ui);
+    if let Some(rect) = row.rect(icon_id) {
+        let icon_color = if danger { danger_text } else { p.muted };
+        draw_ui_icon(ui.painter(), rect, icon, icon_color);
+    }
+    if row.response.clicked() {
+        ui.close();
+        return true;
+    }
+    false
+}
+
+pub(super) fn context_menu_separator(ui: &mut egui::Ui) {
+    ui.add(egui::Separator::default().spacing(5.0));
 }
 
 fn focus_ring(ui: &egui::Ui, response: &egui::Response, p: Palette) {
@@ -1950,31 +2060,25 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &entry.name)
                         });
 
-                        // Context menu
-                        response.context_menu(|ui| {
-                            if ui.button(s.preview_image()).clicked() {
+                        compact_context_menu(&response, 128.0, p, |ui| {
+                            let action = |ui: &mut egui::Ui, icon, text| {
+                                context_menu_action(ui, icon, text, None, p)
+                            };
+                            if action(ui, UiIcon::Preview, s.preview_image()) {
                                 preview_path = Some(entry.path.clone());
-                                ui.close();
                             }
-                            if ui.button(s.edit_image()).clicked() {
+                            if action(ui, UiIcon::Editor, s.edit_image()) {
                                 open_in_editor = Some(entry.path.clone());
-                                ui.close();
                             }
-                            if ui.button(s.copy_image()).clicked() {
+                            if action(ui, UiIcon::Copy, s.copy_image()) {
                                 copy_path = Some(entry.path.clone());
-                                ui.close();
                             }
-                            if ui.button(s.open_external()).clicked() {
+                            if action(ui, UiIcon::Open, s.open_external()) {
                                 open_ext_path = Some(entry.path.clone());
-                                ui.close();
                             }
-                            ui.separator();
-                            if ui
-                                .add(egui::Button::new(RichText::new(s.delete()).color(p.err)))
-                                .clicked()
-                            {
+                            context_menu_separator(ui);
+                            if action(ui, UiIcon::Delete, s.delete()) {
                                 delete_path = Some(entry.path.clone());
-                                ui.close();
                             }
                         });
 
