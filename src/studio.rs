@@ -1292,6 +1292,15 @@ pub fn live_text_input(
             + 12.0)
             .max(80.0)
     });
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+        let layout_job = egui::text::LayoutJob::simple(
+            buf.as_str().to_owned(),
+            font.clone(),
+            ink,
+            f32::INFINITY,
+        );
+        ui.fonts_mut(|f| f.layout_job(layout_job))
+    };
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .movable(false)
@@ -1301,16 +1310,19 @@ pub fn live_text_input(
         .show(ctx, |ui| {
             ui.set_clip_rect(clip_rect);
             ui.set_width(width);
-            let output = egui::TextEdit::singleline(text)
+            ui.spacing_mut().interact_size.y = 0.0;
+            let output = egui::TextEdit::multiline(text)
                 .id(id.with("input"))
                 .hint_text(placeholder)
-                .font(font)
+                .font(font.clone())
                 .text_color(ink)
                 .background_color(Color32::TRANSPARENT)
                 .frame(false)
                 .margin(egui::Margin::ZERO)
                 .clip_text(false)
+                .desired_rows(1)
                 .desired_width(width)
+                .layouter(&mut layouter)
                 .show(ui);
             let mut response = output.response;
             // Text events are applied inside TextEdit::show, after the initial
@@ -1525,6 +1537,114 @@ mod tests {
                 assert!(rect.width() > 80.0, "screen edge must not cap text box");
             }
         }
+    }
+
+    #[test]
+    fn new_text_opens_with_left_middle_at_click_and_tracks_font_resize() {
+        for px_to_ui in [0.5_f32, 1.0, 2.0] {
+            let ctx = egui::Context::default();
+            crate::app::install_fonts(&ctx);
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            let click = (240, 180);
+            let click_ui = egui::pos2(click.0 as f32 * px_to_ui, click.1 as f32 * px_to_ui);
+            let mut editor = Editor::default();
+            let layout = edit::TextLayout {
+                ctx: &ctx,
+                px_to_ui,
+            };
+
+            editor.begin_text_centered(click, layout);
+            let at = editor.text_at.expect("text_at set");
+            let origin = egui::pos2(at.0 as f32 * px_to_ui, at.1 as f32 * px_to_ui);
+            let font_sz = editor.text_size() * px_to_ui;
+            let (empty_rect, _) = text_input_frame(&ctx, origin, &mut editor.text, font_sz, vec![]);
+            assert!((empty_rect.left() - click_ui.x).abs() < 0.01);
+            assert!(
+                (empty_rect.center().y - click_ui.y).abs() <= px_to_ui.max(1.0),
+                "empty box center {} != click y {} (px_to_ui={px_to_ui})",
+                empty_rect.center().y,
+                click_ui.y
+            );
+
+            // Resize font while typing -> vertical center stays on click point
+            editor.text = "Merhaba dünya".into();
+            editor.set_width(14.0); // 70px text
+            editor.sync_text_origin(layout);
+            let resized_at = editor.text_at.expect("text_at after resize");
+            let resized_origin = egui::pos2(
+                resized_at.0 as f32 * px_to_ui,
+                resized_at.1 as f32 * px_to_ui,
+            );
+            let resized_font_sz = editor.text_size() * px_to_ui;
+            let (resized_rect, _) = text_input_frame(
+                &ctx,
+                resized_origin,
+                &mut editor.text,
+                resized_font_sz,
+                vec![],
+            );
+            assert!((resized_rect.left() - click_ui.x).abs() < 0.01);
+            assert!(
+                (resized_rect.center().y - click_ui.y).abs() <= px_to_ui.max(1.0),
+                "resized box center {} != click y {} (px_to_ui={px_to_ui})",
+                resized_rect.center().y,
+                click_ui.y
+            );
+
+            // Commit preserves exact top-left without vertical jump, and re-editing preserves it too
+            editor.commit_text();
+            assert_eq!(editor.shapes.len(), 1);
+            let Shape::Text { at: committed_at, .. } = editor.shapes[0] else {
+                panic!("expected committed text");
+            };
+            assert_eq!(committed_at, resized_at);
+
+            editor.begin_edit_existing_text(0);
+            editor.sync_text_origin(layout);
+            assert_eq!(editor.text_at, Some(committed_at));
+        }
+    }
+
+    #[test]
+    fn live_text_enter_inserts_newline_and_grows_vertically() {
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let origin = egui::pos2(120.0, 120.0);
+        let mut text = String::new();
+        for _ in 0..2 {
+            text_input_frame(&ctx, origin, &mut text, 24.0, vec![]);
+        }
+        let (one_line, _) = text_input_frame(
+            &ctx,
+            origin,
+            &mut text,
+            24.0,
+            vec![egui::Event::Text("First".into())],
+        );
+        let (two_lines, _) = text_input_frame(
+            &ctx,
+            origin,
+            &mut text,
+            24.0,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("Second".into()),
+            ],
+        );
+        assert_eq!(text, "First\nSecond");
+        assert_eq!(two_lines.min, origin);
+        assert!(
+            two_lines.height() > one_line.height() * 1.5,
+            "multiline box height {} should grow beyond single line {}",
+            two_lines.height(),
+            one_line.height()
+        );
     }
 
     fn wait_until_idle(studio: &mut ImageStudio, ctx: &egui::Context, s: &Strings) {

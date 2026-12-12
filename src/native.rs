@@ -1632,7 +1632,6 @@ unsafe extern "system" fn paste_shortcut_subclass_proc(
 const CAPTURE: u32 = 10;
 const SETTINGS: u32 = 11;
 const EXIT: u32 = 12;
-const LAST: u32 = 13;
 const FOLDER: u32 = 14;
 const ALBUM: u32 = 15;
 const EDITOR: u32 = 16;
@@ -2337,14 +2336,33 @@ unsafe fn notify(hwnd: HWND, text: &str) {
     }
 }
 
+fn tray_capture_label(base: &str, hotkey: Option<Hotkey>) -> String {
+    match hotkey {
+        Some(hk) => format!("{base}\t{}", hk.label()),
+        None => base.to_owned(),
+    }
+}
+
+unsafe fn configure_popup_menu(menu: HMENU) {
+    let info = MENUINFO {
+        cbSize: size_of::<MENUINFO>() as u32,
+        fMask: MIM_STYLE,
+        dwStyle: MNS_NOCHECK,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SetMenuInfo(menu, &info);
+    }
+}
+
 unsafe fn menu(hwnd: HWND, state: &State) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
+        configure_popup_menu(menu);
         let cfg = crate::config::Config::load();
         let s = Strings::new(cfg.lang);
-        let recent = recent_files();
         let add = |id: u32, title: &str, flags: MENU_ITEM_FLAGS| {
             let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
             let _ = AppendMenuW(
@@ -2354,18 +2372,9 @@ unsafe fn menu(hwnd: HWND, state: &State) {
                 windows::core::PCWSTR(title.as_ptr()),
             );
         };
-        add(CAPTURE, s.tray_capture(), MF_STRING);
+        let capture_label = tray_capture_label(s.tray_capture(), state.hotkey);
+        add(CAPTURE, &capture_label, MF_STRING);
         add(ALBUM, s.tray_studio(), MF_STRING);
-        add(EDITOR, s.tray_editor(), MF_STRING);
-        add(
-            LAST,
-            s.tray_last(),
-            if recent.is_empty() {
-                MF_GRAYED
-            } else {
-                MF_STRING
-            },
-        );
         add(FOLDER, s.tray_folder(), MF_STRING);
         add(0, "", MF_SEPARATOR);
         add(SETTINGS, s.tray_settings(), MF_STRING);
@@ -2387,41 +2396,13 @@ unsafe fn menu(hwnd: HWND, state: &State) {
         let _ = DestroyMenu(menu);
         match selected {
             CAPTURE => state.send(Event::Toggle),
-            SETTINGS => state.send(Event::Settings),
             ALBUM => state.send(Event::Album),
-            EDITOR => state.send(Event::Editor),
-            EXIT => state.send(Event::Quit),
-            LAST => {
-                if let Some(path) = recent.first() {
-                    open_file(hwnd, path);
-                }
-            }
             FOLDER => reveal_folder(hwnd, &cfg.save_folder().unwrap_or_default()),
+            SETTINGS => state.send(Event::Settings),
+            EXIT => state.send(Event::Quit),
             _ => {}
         }
     }
-}
-
-fn recent_files() -> Vec<PathBuf> {
-    let Some(folder) = crate::config::Config::load().save_folder() else {
-        return Vec::new();
-    };
-    let Ok(files) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = files
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if !entry.file_type().ok()?.is_file() || !path.extension()?.eq_ignore_ascii_case("png")
-            {
-                return None;
-            }
-            Some((entry.metadata().ok()?.modified().ok()?, path))
-        })
-        .collect();
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    files.into_iter().take(8).map(|(_, path)| path).collect()
 }
 
 unsafe fn reveal_folder(hwnd: HWND, folder: &std::path::Path) {
@@ -2687,5 +2668,36 @@ mod tests {
         });
         assert!(take_paste_shortcut_for_hwnd(dummy_hwnd));
         assert!(!take_paste_shortcut_for_hwnd(dummy_hwnd));
+    }
+
+    #[test]
+    fn tray_menu_label_and_nocheck_style_are_configured() {
+        let en = Strings::new(Lang::En);
+        let tr = Strings::new(Lang::Tr);
+        assert_eq!(
+            tray_capture_label(en.tray_capture(), Some(Hotkey::default())),
+            "Take screenshot\tPrint Screen"
+        );
+        assert_eq!(
+            tray_capture_label(tr.tray_capture(), Some(Hotkey::default())),
+            "Ekran görüntüsü al\tPrint Screen"
+        );
+        assert_eq!(
+            tray_capture_label(en.tray_capture(), None),
+            "Take screenshot"
+        );
+
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            configure_popup_menu(menu);
+            let mut info = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_STYLE,
+                ..Default::default()
+            };
+            GetMenuInfo(menu, &mut info).unwrap();
+            assert_ne!(info.dwStyle.0 & MNS_NOCHECK.0, 0);
+            let _ = DestroyMenu(menu);
+        }
     }
 }

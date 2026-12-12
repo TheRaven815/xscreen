@@ -820,19 +820,13 @@ impl Strings {
 
     // Tray menu
     pub fn tray_capture(&self) -> &'static str {
-        self.pick("Start / cancel capture", "Yakalama başlat / iptal")
+        self.pick("Take screenshot", "Ekran görüntüsü al")
     }
     pub fn tray_studio(&self) -> &'static str {
         self.pick("Open xscreen", "xscreen'i aç")
     }
-    pub fn tray_editor(&self) -> &'static str {
-        self.pick("Image editor", "Görsel düzenleyici")
-    }
-    pub fn tray_last(&self) -> &'static str {
-        self.pick("Open last capture", "Son yakalamayı aç")
-    }
     pub fn tray_folder(&self) -> &'static str {
-        self.pick("Show capture folder", "Kayıt klasörünü göster")
+        self.pick("Open capture folder", "Kayıt klasörünü aç")
     }
     pub fn tray_settings(&self) -> &'static str {
         self.pick("Settings", "Ayarlar")

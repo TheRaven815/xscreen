@@ -2162,7 +2162,7 @@ impl eframe::App for App {
                                                 moved: false,
                                             });
                                         } else if !had_text {
-                                            self.editor.begin_text((cx, cy));
+                                            self.editor.begin_text_centered((cx, cy), text_layout);
                                         }
                                     }
                                     tool if tool.is_drag() => self.editor.begin((cx, cy)),
@@ -3001,11 +3001,14 @@ impl eframe::App for App {
 
                         if self.editing
                             && let Some(at) = self.editor.text_at
+                            && let Some(center_y) = self.editor.text_vertical_center(text_layout)
                             && bounds.x <= at.0
                             && at.0 < bounds.x + bounds.width as i32
-                            && bounds.y <= at.1
-                            && at.1 < bounds.y + bounds.height as i32
+                            && bounds.y <= center_y
+                            && center_y < bounds.y + bounds.height as i32
                         {
+                            self.editor.sync_text_origin(text_layout);
+                            let at = self.editor.text_at.unwrap_or(at);
                             let font = self.editor.text_size() / scale;
                             let ink = self.editor.color;
                             let ink = Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
@@ -3013,28 +3016,30 @@ impl eframe::App for App {
                                 (at.0 - bounds.x) as f32 / scale,
                                 (at.1 - bounds.y) as f32 / scale,
                             );
-                            let resp = studio::live_text_input(
-                                viewport_ctx,
-                                egui::Id::new(("text", index)),
-                                pos,
-                                egui::Rect::from_min_size(
-                                    egui::Pos2::ZERO,
-                                    egui::vec2(screen.0, screen.1),
-                                ),
-                                &mut self.editor.text,
-                                font,
-                                ink,
-                                palette.accent,
-                                i18n.text_placeholder(),
-                            );
-                            if resp.lost_focus()
-                                && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
+                            if viewport_ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                            }) {
                                 self.editor.commit_text();
-                            } else if self.editor.text_at.is_some()
-                                && !egui::Popup::is_any_open(viewport_ctx)
-                            {
-                                resp.request_focus();
+                            } else {
+                                let resp = studio::live_text_input(
+                                    viewport_ctx,
+                                    egui::Id::new(("text", index)),
+                                    pos,
+                                    egui::Rect::from_min_size(
+                                        egui::Pos2::ZERO,
+                                        egui::vec2(screen.0, screen.1),
+                                    ),
+                                    &mut self.editor.text,
+                                    font,
+                                    ink,
+                                    palette.accent,
+                                    i18n.text_placeholder(),
+                                );
+                                if self.editor.text_at.is_some()
+                                    && !egui::Popup::is_any_open(viewport_ctx)
+                                {
+                                    resp.request_focus();
+                                }
                             }
                         }
                     }
@@ -3523,36 +3528,54 @@ fn render_capture_bar_entries(
                     }
                     egui::Popup::from_response(&resp)
                         .gap(6.0)
-                        .width(216.0)
+                        .width(220.0)
                         .open_memory(number_popup.then_some(egui::SetOpenCommand::Toggle))
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .frame(floating_popup_frame(palette, egui::vec2(8.0, 6.0)))
                         .show(|ui| {
-                            ui.set_min_width(200.0);
+                            ui.set_min_width(204.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                                ui.spacing_mut().interact_size = egui::vec2(40.0, 24.0);
                                 ui.label(
                                     egui::RichText::new(i18n.prop_number_start())
                                         .size(11.5)
                                         .color(palette.muted),
                                 );
-                                if ui.add_sized([22.0, 22.0], egui::Button::new("−")).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [24.0, 24.0],
+                                        egui::Button::new(egui::RichText::new("−").size(13.0)),
+                                    )
+                                    .clicked()
+                                {
                                     let next = editor.next_number.saturating_sub(1).max(1);
                                     editor.set_next_number(next);
                                 }
                                 let mut val = editor.next_number;
-                                let dv = ui.add(
+                                let dv = ui.add_sized(
+                                    [40.0, 24.0],
                                     egui::DragValue::new(&mut val).range(1..=999).speed(0.2),
                                 );
                                 if dv.changed() {
                                     editor.set_next_number(val);
                                 }
-                                if ui.add_sized([22.0, 22.0], egui::Button::new("+")).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [24.0, 24.0],
+                                        egui::Button::new(egui::RichText::new("+").size(13.0)),
+                                    )
+                                    .clicked()
+                                {
                                     editor.set_next_number(editor.next_number + 1);
                                 }
                                 if editor.next_number != 1
                                     && ui
-                                        .add_sized([22.0, 22.0], egui::Button::new("1"))
+                                        .add_sized(
+                                            [24.0, 24.0],
+                                            egui::Button::new(egui::RichText::new("1").size(12.0)),
+                                        )
                                         .on_hover_text(i18n.prop_number_reset_tip())
                                         .clicked()
                                 {
@@ -3583,7 +3606,7 @@ fn render_capture_bar_entries(
                                 }
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{:.0} px",
+                                        "{:>3.0} px",
                                         editor.number_size.round()
                                     ))
                                     .monospace()
@@ -6538,6 +6561,163 @@ mod tests {
         assert!(
             v_size.y > v_size.x,
             "vertical bar should be taller than wide: {v_size:?}"
+        );
+    }
+
+    #[test]
+    fn number_popup_keeps_constant_size_across_values_and_languages() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Tr] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let palette = capture_palette(false);
+            ctx.set_visuals(capture_visuals(palette));
+            ctx.style_mut(|style| {
+                style.spacing.button_padding = egui::vec2(6.0, 3.0);
+                style.spacing.interact_size.y = CAPTURE_ROW_H;
+                style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+            });
+            let i18n = Strings::new(lang);
+            let entries = [BarEntry::Item(CaptureToolItem::Number)];
+            let mut editor = Editor::default();
+            editor.select_tool(Tool::Number);
+            let mut editing = true;
+            let bar_id = egui::Id::new(("num_bar", lang as u8));
+
+            let run_frame = |ctx: &egui::Context,
+                             editor: &mut Editor,
+                             editing: &mut bool,
+                             events: Vec<egui::Event>| {
+                let mut raw = studio_raw_input();
+                raw.events = events;
+                let mut bar_rect = egui::Rect::NOTHING;
+                let mut popup_size = egui::Vec2::ZERO;
+                let _ = ctx.run(raw, |ctx| {
+                    let mut actions = ToolbarActions::default();
+                    let area = egui::Area::new(bar_id)
+                        .fixed_pos(egui::pos2(200.0, 200.0))
+                        .show(ctx, |ui| {
+                            render_capture_bar_entries(
+                                ui,
+                                &entries,
+                                false,
+                                editor,
+                                editing,
+                                &i18n,
+                                palette,
+                                &mut actions,
+                            );
+                        });
+                    bar_rect = area.response.rect;
+                    ctx.memory(|mem| {
+                        for layer in mem.areas().visible_layer_ids() {
+                            if let Some(rect) = mem.area_rect(layer.id) {
+                                if layer.id != bar_id && rect.width() < 500.0 {
+                                    popup_size = rect.size();
+                                }
+                            }
+                        }
+                    });
+                });
+                (bar_rect, popup_size)
+            };
+
+            // Warmup & right-click Number button to open popup
+            let (bar_rect, _) = run_frame(&ctx, &mut editor, &mut editing, vec![]);
+            let c = bar_rect.center();
+            let _ = run_frame(
+                &ctx,
+                &mut editor,
+                &mut editing,
+                vec![egui::Event::PointerMoved(c)],
+            );
+            let _ = run_frame(
+                &ctx,
+                &mut editor,
+                &mut editing,
+                vec![
+                    egui::Event::PointerMoved(c),
+                    egui::Event::PointerButton {
+                        pos: c,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_frame(
+                &ctx,
+                &mut editor,
+                &mut editing,
+                vec![
+                    egui::Event::PointerMoved(c),
+                    egui::Event::PointerButton {
+                        pos: c,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+
+            let mut measure = |next_num: u32, num_sz: f32| -> egui::Vec2 {
+                editor.set_next_number(next_num);
+                editor.number_size = num_sz;
+                let mut sz = egui::Vec2::ZERO;
+                for _ in 0..3 {
+                    sz = run_frame(&ctx, &mut editor, &mut editing, vec![]).1;
+                }
+                sz
+            };
+
+            let s1 = measure(1, 24.0);
+            let s2 = measure(2, 24.0);
+            let s10 = measure(10, 24.0);
+            let s999 = measure(999, 24.0);
+            let s_min = measure(1, edit::NUMBER_MIN_SIZE);
+            let s_max = measure(999, edit::NUMBER_MAX_SIZE);
+            assert!(s1.x > 100.0 && s1.y > 40.0, "popup must be open: {s1:?}");
+            assert_eq!(s1, s2, "lang={lang:?} size changed 1->2: {s1:?} vs {s2:?}");
+            assert_eq!(s1, s10, "lang={lang:?} size changed 1->10: {s1:?} vs {s10:?}");
+            assert_eq!(
+                s1, s999,
+                "lang={lang:?} size changed 1->999: {s1:?} vs {s999:?}"
+            );
+            assert_eq!(
+                s1, s_min,
+                "lang={lang:?} size changed 24px->min: {s1:?} vs {s_min:?}"
+            );
+            assert_eq!(
+                s1, s_max,
+                "lang={lang:?} size changed 24px->max: {s1:?} vs {s_max:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_bar_has_theme_switch_and_no_language_chip_while_settings_switches_language() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Settings;
+        app.config.lang = crate::i18n::Lang::En;
+        app.config.light_theme = false;
+
+        let out = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t == "EN" || t == "TR"),
+            "top bar must not render EN/TR language badge anymore: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "English") && texts.iter().any(|t| t == "Türkçe"),
+            "Settings must keep English / Türkçe language controls"
         );
     }
 

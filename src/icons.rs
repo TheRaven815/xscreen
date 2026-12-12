@@ -30,10 +30,12 @@ pub enum Glyph {
     Pin,
     Close,
     Check,
+    Sun,
+    Moon,
 }
 
 impl Glyph {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Select,
         Self::Arrow,
         Self::Line,
@@ -57,6 +59,8 @@ impl Glyph {
         Self::Pin,
         Self::Close,
         Self::Check,
+        Self::Sun,
+        Self::Moon,
     ];
 }
 
@@ -943,6 +947,48 @@ fn glyph_ops(glyph: Glyph) -> Vec<Op> {
             width: 2.25,
             alpha: 1.0,
         }],
+
+        // Radiant solid sun with 8 crisp round-capped rays
+        Glyph::Sun => {
+            let mut ops = Vec::with_capacity(9);
+            ops.push(Op::Fill {
+                shape: Shape::Circle {
+                    c: Pt(12.0, 12.0),
+                    r: 4.2,
+                },
+                alpha: 1.0,
+            });
+            for i in 0..8 {
+                let a = (i as f32) * (PI * 0.25);
+                let (ca, sa) = (a.cos(), a.sin());
+                ops.push(Op::Stroke {
+                    shape: Shape::Line(
+                        Pt(12.0 + ca * 7.3, 12.0 + sa * 7.3),
+                        Pt(12.0 + ca * 10.6, 12.0 + sa * 10.6),
+                    ),
+                    width: 2.05,
+                    alpha: 1.0,
+                });
+            }
+            ops
+        }
+
+        // Clean crescent moon formed via exact SDF circle cutout
+        Glyph::Moon => vec![
+            Op::Fill {
+                shape: Shape::Circle {
+                    c: Pt(12.6, 12.2),
+                    r: 7.7,
+                },
+                alpha: 1.0,
+            },
+            Op::Cutout {
+                shape: Shape::Circle {
+                    c: Pt(15.7, 8.9),
+                    r: 7.2,
+                },
+            },
+        ],
     }
 }
 

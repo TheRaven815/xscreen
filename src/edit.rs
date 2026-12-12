@@ -535,6 +535,7 @@ pub struct Editor {
     pub draft: Option<Shape>,
     pub text: String,
     pub text_at: Option<(i32, i32)>,
+    text_anchor_y: Option<i32>,
     pub editing_text_index: Option<usize>,
     pub custom: [Option<Rgba>; 8],
     pub custom_open: bool,
@@ -562,6 +563,7 @@ impl Default for Editor {
             draft: None,
             text: String::new(),
             text_at: None,
+            text_anchor_y: None,
             editing_text_index: None,
             custom: [None; 8],
             custom_open: false,
@@ -759,11 +761,39 @@ impl Editor {
         (self.width * 5.0).clamp(8.0, 400.0)
     }
 
+    #[cfg(test)]
     pub fn begin_text(&mut self, at: (i32, i32)) {
         self.editing_text_index = None;
         self.selected = None;
+        self.text_anchor_y = None;
         self.text_at = Some(at);
         self.text.clear();
+    }
+
+    /// Start a new text annotation whose left-middle point is aligned with `click`.
+    pub fn begin_text_centered(&mut self, click: (i32, i32), text_layout: TextLayout<'_>) {
+        self.editing_text_index = None;
+        self.selected = None;
+        self.text_anchor_y = Some(click.1);
+        self.text_at = Some(text_layout.left_middle_origin(click, self.text_size()));
+        self.text.clear();
+    }
+
+    /// Keep a new text annotation vertically centered on its click point if font size changes.
+    pub fn sync_text_origin(&mut self, text_layout: TextLayout<'_>) {
+        let size = self.text_size();
+        if let (Some(at), Some(anchor_y)) = (&mut self.text_at, self.text_anchor_y) {
+            at.1 = text_layout.left_middle_origin((at.0, anchor_y), size).1;
+        }
+    }
+
+    /// Vertical center of the active text input in canvas pixels.
+    pub fn text_vertical_center(&self, text_layout: TextLayout<'_>) -> Option<i32> {
+        self.text_anchor_y.or_else(|| {
+            let at = self.text_at?;
+            let half = (text_layout.line_height(self.text_size()) * 0.5).round() as i32;
+            Some(at.1 + half)
+        })
     }
 
     /// Re-open an existing `Shape::Text` in-place for editing.
@@ -778,6 +808,7 @@ impl Editor {
             self.color = color;
             self.width = (size / 5.0).clamp(1.6, 48.0);
             self.text = text;
+            self.text_anchor_y = None;
             self.text_at = Some(at);
             self.editing_text_index = Some(idx);
             self.selected = None;
@@ -1130,6 +1161,7 @@ impl Editor {
     }
 
     pub fn commit_text(&mut self) {
+        self.text_anchor_y = None;
         let Some(at) = self.text_at.take() else {
             return;
         };
@@ -1187,6 +1219,18 @@ impl TextLayout<'_> {
                 egui::Color32::PLACEHOLDER,
             )
         })
+    }
+
+    /// Single-line height of a text annotation in canvas pixels.
+    pub fn line_height(self, size: f32) -> f32 {
+        let font = egui::FontId::proportional((size * self.px_to_ui).max(1.0));
+        let height_ui = self.ctx.fonts_mut(|fonts| fonts.row_height(&font));
+        height_ui / self.px_to_ui.max(1e-6)
+    }
+
+    /// Convert a click point (left-middle anchor) to the top-left origin stored in `Shape::Text`.
+    pub fn left_middle_origin(self, click: (i32, i32), size: f32) -> (i32, i32) {
+        (click.0, click.1 - (self.line_height(size) * 0.5).round() as i32)
     }
 
     /// The same layout used for painting, converted back to canvas pixels.
@@ -2461,9 +2505,18 @@ fn bake_text(
 ) {
     let scale = PxScale::from(size.max(6.0));
     let scaled = font.as_scaled(scale);
-    let baseline = at.1 as f32 + scaled.ascent();
+    let line_height = scaled.height() + scaled.line_gap();
+    let mut baseline = at.1 as f32 + scaled.ascent();
     let mut caret = at.0 as f32;
     for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            caret = at.0 as f32;
+            baseline += line_height;
+            continue;
+        }
         let id = font.glyph_id(ch);
         let glyph = id.with_scale_and_position(scale, point(caret, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
@@ -4072,5 +4125,36 @@ mod tests {
         let dup_b = shape_approx_bounds(ed.shapes.last().unwrap()).unwrap();
         assert!(dup_b.x >= 0 && dup_b.x + dup_b.width as i32 <= 300);
         assert!(dup_b.y >= 0 && dup_b.y + dup_b.height as i32 <= 200);
+    }
+
+    #[test]
+    fn bake_multiline_text_draws_ink_on_multiple_rows() {
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 120,
+        };
+        let mut bgra = vec![0u8; 200 * 120 * 4];
+        let shapes = [Shape::Text {
+            at: (20, 16),
+            text: "AAA\nBBB".into(),
+            color: Rgba::rgb(255, 255, 255),
+            size: 24.0,
+        }];
+        bake(&mut bgra, region, &shapes);
+        let row_ink = |y_range: std::ops::Range<usize>| -> usize {
+            let mut count = 0;
+            for y in y_range {
+                for x in 0..200usize {
+                    if bgra[(y * 200 + x) * 4 + 2] > 128 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        assert!(row_ink(16..42) > 20, "first line should have rendered ink");
+        assert!(row_ink(42..80) > 20, "second line should have rendered ink");
     }
 }

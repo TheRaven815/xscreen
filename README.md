@@ -89,7 +89,7 @@
 2. Run the executable directly — no installation required.
 3. xscreen starts quietly in the Windows system tray:
    - **Left-click** the tray icon to start a capture immediately.
-   - **Right-click** the tray icon to open **Album**, **Editor**, **Settings**, or **Exit**.
+   - **Right-click** the tray icon to take a screenshot, open **xscreen**, open the capture folder, jump to **Settings**, or **Exit**.
    - Closing the Studio window keeps xscreen running in the tray with minimal memory usage.
 
 ### Verify download integrity

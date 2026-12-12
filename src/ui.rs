@@ -400,44 +400,22 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             );
         }
         UiIcon::Sun => {
-            painter.circle_stroke(c, 2.7 * s, stroke);
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let dir = egui::vec2(a.cos(), a.sin());
-                painter.line_segment([c + dir * (4.3 * s), c + dir * (5.8 * s)], stroke);
-            }
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(12.0),
+                crate::icons::Glyph::Sun,
+                color,
+            );
         }
         UiIcon::Moon => {
-            // Exact geometric crescent from two intersecting circles (zero stray segments)
-            let r1 = 4.6 * s;
-            let d_vec = egui::vec2(2.3 * s, -1.8 * s);
-            let d = d_vec.length();
-            let r2 = 4.1 * s;
-            let base = d_vec.y.atan2(d_vec.x);
-            let cos_a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).clamp(-1.0, 1.0);
-            let a1 = cos_a1.acos();
-            let p_top = c + egui::vec2((base - a1).cos() * r1, (base - a1).sin() * r1);
-            let p_bot = c + egui::vec2((base + a1).cos() * r1, (base + a1).sin() * r1);
-            let c2 = c + d_vec;
-            let t_top = (p_top.y - c2.y).atan2(p_top.x - c2.x);
-            let t_bot = (p_bot.y - c2.y).atan2(p_bot.x - c2.x);
-            let inner_delta = (t_bot - t_top + std::f32::consts::PI)
-                .rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI;
-            let outer_start = base + a1;
-            let outer_end = base - a1 + std::f32::consts::TAU;
-            let mut pts = Vec::with_capacity(28);
-            for i in 0..=14 {
-                let a = egui::lerp(outer_start..=outer_end, i as f32 / 14.0);
-                pts.push(c + egui::vec2(a.cos() * r1, a.sin() * r1));
-            }
-            for i in 1..12 {
-                let a = t_top + inner_delta * (i as f32 / 12.0);
-                pts.push(c2 + egui::vec2(a.cos() * r2, a.sin() * r2));
-            }
-            painter
-                .with_clip_rect(rect)
-                .add(egui::Shape::closed_line(pts, stroke));
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(12.0),
+                crate::icons::Glyph::Moon,
+                color,
+            );
         }
         UiIcon::Clear => {
             painter.line_segment([pt(-3.6, -3.6), pt(3.6, 3.6)], stroke);
@@ -1263,48 +1241,11 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         app.toggle(ui.ctx());
                     }
 
-                    let theme_icon = if app.config.light_theme {
-                        UiIcon::Moon
-                    } else {
-                        UiIcon::Sun
-                    };
-                    if compact_btn(
-                        ui,
-                        Some(theme_icon),
-                        None,
-                        s.switch_theme_tip(),
-                        true,
-                        BtnKind::Subtle,
-                        p,
-                    )
-                    .on_hover_text(s.switch_theme_tip())
-                    .clicked()
+                    if theme_switch(ui, &mut app.config.light_theme, s.switch_theme_tip(), p)
+                        .on_hover_text(s.switch_theme_tip())
+                        .changed()
                     {
-                        app.config.light_theme = !app.config.light_theme;
                         app.native.set_theme(app.config.light_theme);
-                        app.persist();
-                    }
-
-                    let lang_badge = match app.config.lang {
-                        Lang::En => "EN",
-                        Lang::Tr => "TR",
-                    };
-                    if compact_btn(
-                        ui,
-                        None,
-                        Some(lang_badge),
-                        s.lbl_language(),
-                        true,
-                        BtnKind::Subtle,
-                        p,
-                    )
-                    .on_hover_text("English / Türkçe")
-                    .clicked()
-                    {
-                        app.config.lang = match app.config.lang {
-                            Lang::En => Lang::Tr,
-                            Lang::Tr => Lang::En,
-                        };
                         app.persist();
                     }
 
@@ -3775,7 +3716,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                                     moved: false,
                                 });
                             } else if !had_open_text && img_rect.contains(pos) {
-                                app.studio.editor.begin_text(pt_clamped);
+                                app.studio.editor.begin_text_centered(pt_clamped, text_layout);
                             }
                         }
                         Tool::Number => {
@@ -4178,28 +4119,45 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     }
 
     // Live Text input overlay on canvas
+    app.studio.editor.sync_text_origin(text_layout);
     if let Some(at) = app.studio.editor.text_at {
         let screen_pt = to_screen(at);
-        if canvas_rect.expand(40.0).contains(screen_pt) {
+        let center_y = app
+            .studio
+            .editor
+            .text_vertical_center(text_layout)
+            .map(|cy| to_screen((at.0, cy)).y)
+            .unwrap_or(screen_pt.y);
+        if canvas_rect
+            .expand(40.0)
+            .contains(egui::pos2(screen_pt.x, center_y))
+        {
             let font_sz = app.studio.editor.text_size() * zoom;
             let c = app.studio.editor.color;
             let ink = Color32::from_rgb(c.r, c.g, c.b);
-            let resp = studio::live_text_input(
-                &ctx,
-                egui::Id::new("studio_text_edit"),
-                screen_pt,
-                canvas_rect,
-                &mut app.studio.editor.text,
-                font_sz,
-                ink,
-                p.accent_bright,
-                s.text_placeholder(),
-            );
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio_text_edit_rect"), resp.rect));
-            if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            }) {
                 app.studio.editor.commit_text();
-            } else if app.studio.editor.text_at.is_some() && !egui::Popup::is_any_open(&ctx) {
-                resp.request_focus();
+            } else {
+                let resp = studio::live_text_input(
+                    &ctx,
+                    egui::Id::new("studio_text_edit"),
+                    screen_pt,
+                    canvas_rect,
+                    &mut app.studio.editor.text,
+                    font_sz,
+                    ink,
+                    p.accent_bright,
+                    s.text_placeholder(),
+                );
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("studio_text_edit_rect"), resp.rect)
+                });
+                if app.studio.editor.text_at.is_some() && !egui::Popup::is_any_open(&ctx) {
+                    resp.request_focus();
+                }
             }
         }
     } else {
@@ -4932,6 +4890,77 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, a11y: &str, p: Palette) -> eg
     ui.painter()
         .circle_filled(egui::pos2(knob_x, rect.center().y), 6.8, Color32::WHITE);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, a11y));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &resp, p);
+    resp
+}
+
+fn theme_switch(ui: &mut egui::Ui, light: &mut bool, a11y: &str, p: Palette) -> egui::Response {
+    let (slot, mut resp) = ui.allocate_exact_size(egui::vec2(48.0, CONTROL_H), egui::Sense::click());
+    if resp.clicked() {
+        *light = !*light;
+        resp.mark_changed();
+    }
+    let rect = Rect::from_center_size(slot.center(), egui::vec2(48.0, 24.0));
+    let anim = ui.ctx().animate_bool_with_time(resp.id, *light, 0.14);
+    let track_fill = if p.light {
+        Color32::from_rgb(228, 232, 240)
+    } else {
+        Color32::from_rgb(24, 26, 31)
+    };
+    let track_border = if resp.hovered() { p.muted } else { p.line };
+    ui.painter().rect_filled(rect, 12.0, track_fill);
+    ui.painter().rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0_f32, track_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let moon_center = egui::pos2(rect.left() + 12.0, rect.center().y);
+    let sun_center = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let knob_x = egui::lerp(moon_center.x..=sun_center.x, anim);
+    let knob_center = egui::pos2(knob_x, rect.center().y);
+    let (knob_fill, knob_stroke) = if p.light {
+        (Color32::WHITE, Color32::from_rgb(196, 203, 214))
+    } else {
+        (
+            Color32::from_rgb(56, 62, 74),
+            Color32::from_rgb(80, 88, 104),
+        )
+    };
+    ui.painter().circle_filled(knob_center, 9.0, knob_fill);
+    ui.painter().circle_stroke(knob_center, 9.0, Stroke::new(1.0_f32, knob_stroke));
+
+    let moon_color = if !*light {
+        Color32::from_rgb(198, 220, 255)
+    } else {
+        Color32::from_rgba_unmultiplied(82, 88, 102, 145)
+    };
+    let sun_color = if *light {
+        Color32::from_rgb(217, 134, 16)
+    } else {
+        Color32::from_rgba_unmultiplied(150, 157, 168, 130)
+    };
+    let icon_sz = 13.5;
+    crate::icons::paint_glyph(
+        ui.painter(),
+        Rect::from_center_size(moon_center, Vec2::splat(icon_sz)),
+        icon_sz,
+        crate::icons::Glyph::Moon,
+        moon_color,
+    );
+    crate::icons::paint_glyph(
+        ui.painter(),
+        Rect::from_center_size(sun_center, Vec2::splat(icon_sz)),
+        icon_sz,
+        crate::icons::Glyph::Sun,
+        sun_color,
+    );
+
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *light, a11y));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
