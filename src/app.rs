@@ -2075,7 +2075,11 @@ impl eframe::App for App {
                                     },
                                 );
                             } else if self.editor.tool == Tool::Text {
-                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Text);
+                                viewport_ctx.set_cursor_icon(if self.overlay_shape_drag.is_some() {
+                                    egui::CursorIcon::Move
+                                } else {
+                                    egui::CursorIcon::Text
+                                });
                             } else {
                                 viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                                 want_precision_cursor = true;
@@ -3021,7 +3025,7 @@ impl eframe::App for App {
                             }) {
                                 self.editor.commit_text();
                             } else {
-                                let resp = studio::live_text_input(
+                                let out = studio::live_text_input(
                                     viewport_ctx,
                                     egui::Id::new(("text", index)),
                                     pos,
@@ -3029,16 +3033,32 @@ impl eframe::App for App {
                                         egui::Pos2::ZERO,
                                         egui::vec2(screen.0, screen.1),
                                     ),
+                                    1.0 / scale,
                                     &mut self.editor.text,
                                     font,
                                     ink,
                                     palette.accent,
                                     i18n.text_placeholder(),
                                 );
+                                if out.drag_delta_px != (0, 0) {
+                                    let min_x = bounds.x;
+                                    let max_x = bounds.x + (bounds.width as i32).saturating_sub(1);
+                                    let min_y = bounds.y;
+                                    let max_y = bounds.y + (bounds.height as i32).saturating_sub(1);
+                                    let clamped_dx = (at.0.saturating_add(out.drag_delta_px.0))
+                                        .clamp(min_x, max_x)
+                                        - at.0;
+                                    let clamped_dy = (center_y.saturating_add(out.drag_delta_px.1))
+                                        .clamp(min_y, max_y)
+                                        - center_y;
+                                    self.editor.translate_active_text(clamped_dx, clamped_dy);
+                                    viewport_ctx.request_repaint();
+                                }
                                 if self.editor.text_at.is_some()
+                                    && !out.dragging
                                     && !egui::Popup::is_any_open(viewport_ctx)
                                 {
-                                    resp.request_focus();
+                                    out.response.request_focus();
                                 }
                             }
                         }
@@ -4871,6 +4891,7 @@ fn adjust_capture_size_from_scroll(editor: &mut Editor, scroll_y: f32) -> bool {
 fn capture_ui_hit(ctx: &egui::Context, popup_was_open: bool) -> bool {
     popup_was_open
         || egui::Popup::is_any_open(ctx)
+        || ctx.dragged_id().is_some()
         || ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
             ctx.layer_id_at(pos)
                 .is_some_and(|layer| layer.order != egui::Order::Background)

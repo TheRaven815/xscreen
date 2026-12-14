@@ -787,6 +787,20 @@ impl Editor {
         }
     }
 
+    /// Move the currently open live text box by `(dx, dy)` in canvas pixels.
+    pub fn translate_active_text(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if let Some(at) = &mut self.text_at {
+            at.0 = at.0.saturating_add(dx);
+            at.1 = at.1.saturating_add(dy);
+        }
+        if let Some(anchor_y) = &mut self.text_anchor_y {
+            *anchor_y = anchor_y.saturating_add(dy);
+        }
+    }
+
     /// Vertical center of the active text input in canvas pixels.
     pub fn text_vertical_center(&self, text_layout: TextLayout<'_>) -> Option<i32> {
         self.text_anchor_y.or_else(|| {

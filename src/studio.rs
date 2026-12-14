@@ -1263,6 +1263,90 @@ pub fn paint_dashed_quad(painter: &egui::Painter, corners: [Pos2; 4], accent: Co
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LiveTextHitAreas {
+    pub frame: Rect,
+    pub handle: Rect,
+}
+
+impl LiveTextHitAreas {
+    pub fn contains(self, pos: Pos2) -> bool {
+        self.frame.contains(pos) || self.handle.contains(pos)
+    }
+}
+
+pub struct LiveTextOutput {
+    pub response: egui::Response,
+    pub hit_areas: LiveTextHitAreas,
+    pub drag_delta_px: (i32, i32),
+    pub dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveTextDrag {
+    source: egui::Id,
+    anchor_pointer: Pos2,
+    applied_px: (i32, i32),
+    activated: bool,
+}
+
+fn paint_move_handle_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    above: bool,
+    hot: bool,
+    accent: Color32,
+) {
+    let radius = if above {
+        CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        }
+    } else {
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 3,
+            se: 3,
+        }
+    };
+    let fill = if hot {
+        accent
+    } else {
+        Color32::from_rgba_unmultiplied(24, 27, 33, 226)
+    };
+    let border = if hot { Color32::WHITE } else { accent };
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Crisp 4-way move arrow icon centered inside the handle pill
+    let c = rect.center();
+    let arm = 4.2_f32;
+    let barb = 1.9_f32;
+    let stroke = Stroke::new(1.3_f32, Color32::WHITE);
+    let left = Pos2::new(c.x - arm, c.y);
+    let right = Pos2::new(c.x + arm, c.y);
+    let top = Pos2::new(c.x, c.y - arm);
+    let bottom = Pos2::new(c.x, c.y + arm);
+    painter.line_segment([left, right], stroke);
+    painter.line_segment([top, bottom], stroke);
+    painter.line_segment([left, Pos2::new(left.x + barb, left.y - barb)], stroke);
+    painter.line_segment([left, Pos2::new(left.x + barb, left.y + barb)], stroke);
+    painter.line_segment([right, Pos2::new(right.x - barb, right.y - barb)], stroke);
+    painter.line_segment([right, Pos2::new(right.x - barb, right.y + barb)], stroke);
+    painter.line_segment([top, Pos2::new(top.x - barb, top.y + barb)], stroke);
+    painter.line_segment([top, Pos2::new(top.x + barb, top.y + barb)], stroke);
+    painter.line_segment([bottom, Pos2::new(bottom.x - barb, bottom.y - barb)], stroke);
+    painter.line_segment([bottom, Pos2::new(bottom.x + barb, bottom.y - barb)], stroke);
+}
+
 /// Shared in-place editor for capture and studio. Keep the text origin fixed:
 /// Area's screen constraints and TextEdit's default horizontal scrolling would
 /// otherwise move the input or trap it at its previous frame's width.
@@ -1272,12 +1356,13 @@ pub fn live_text_input(
     id: egui::Id,
     origin: Pos2,
     clip_rect: Rect,
+    px_to_ui: f32,
     text: &mut String,
     font_size: f32,
     ink: Color32,
     accent: Color32,
     placeholder: &str,
-) -> egui::Response {
+) -> LiveTextOutput {
     let font = egui::FontId::proportional(font_size.max(1.0));
     let width = ctx.fonts_mut(|fonts| {
         let content = if text.is_empty() {
@@ -1301,45 +1386,213 @@ pub fn live_text_input(
         );
         ui.fonts_mut(|f| f.layout_job(layout_job))
     };
-    egui::Area::new(id)
+
+    let drag_state_id = id.with("move_drag");
+    let prev_drag = ctx.data_mut(|d| d.get_temp::<LiveTextDrag>(drag_state_id));
+
+    let (response, frame_rect, border_outer, border_hovered, border_drag_resp) =
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(origin)
+            .constrain(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(clip_rect);
+                ui.set_width(width);
+                ui.spacing_mut().interact_size.y = 0.0;
+                let output = egui::TextEdit::multiline(text)
+                    .id(id.with("input"))
+                    .hint_text(placeholder)
+                    .font(font.clone())
+                    .text_color(ink)
+                    .background_color(Color32::TRANSPARENT)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .clip_text(false)
+                    .desired_rows(1)
+                    .desired_width(width)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                let mut response = output.response;
+                // Text events are applied inside TextEdit::show, after the initial
+                // allocation. Include that new galley in the frame in this frame too.
+                response.rect.max.x = response
+                    .rect
+                    .min
+                    .x
+                    + response.rect.width().max(output.galley.size().x + 12.0);
+                response.rect.max.y = response
+                    .rect
+                    .min
+                    .y
+                    + response.rect.height().max(output.galley.size().y);
+
+                let text_rect = response.rect;
+                let frame_rect = text_rect.expand2(egui::vec2(4.0, 2.0));
+                let border_outer = frame_rect.expand(6.0);
+                let strips = [
+                    (
+                        "border_top",
+                        Rect::from_min_max(
+                            border_outer.min,
+                            Pos2::new(border_outer.max.x, text_rect.min.y),
+                        ),
+                    ),
+                    (
+                        "border_bottom",
+                        Rect::from_min_max(
+                            Pos2::new(border_outer.min.x, text_rect.max.y),
+                            border_outer.max,
+                        ),
+                    ),
+                    (
+                        "border_left",
+                        Rect::from_min_max(
+                            Pos2::new(border_outer.min.x, text_rect.min.y),
+                            Pos2::new(text_rect.min.x, text_rect.max.y),
+                        ),
+                    ),
+                    (
+                        "border_right",
+                        Rect::from_min_max(
+                            Pos2::new(text_rect.max.x, text_rect.min.y),
+                            Pos2::new(border_outer.max.x, text_rect.max.y),
+                        ),
+                    ),
+                ];
+
+                let mut border_hovered = false;
+                let mut border_drag_resp: Option<egui::Response> = None;
+                for (name, strip_rect) in strips {
+                    let strip_resp =
+                        ui.interact(strip_rect, id.with(name), egui::Sense::drag());
+                    if strip_resp.hovered() {
+                        border_hovered = true;
+                    }
+                    if border_drag_resp.is_none()
+                        && (strip_resp.drag_started_by(egui::PointerButton::Primary)
+                            || strip_resp.dragged_by(egui::PointerButton::Primary))
+                    {
+                        border_drag_resp = Some(strip_resp);
+                    }
+                }
+
+                ui.expand_to_include_rect(border_outer);
+                paint_dashed_rect(ui.painter(), frame_rect, accent);
+                (
+                    response,
+                    frame_rect,
+                    border_outer,
+                    border_hovered,
+                    border_drag_resp,
+                )
+            })
+            .inner;
+
+    // Compact move handle docked to the dashed frame (flips below if near top clip edge).
+    let handle_size = egui::vec2(26.0, 16.0);
+    let above = frame_rect.min.y - handle_size.y >= clip_rect.min.y + 2.0;
+    let handle_rect = if above {
+        Rect::from_min_size(
+            Pos2::new(frame_rect.min.x, frame_rect.min.y - handle_size.y),
+            handle_size,
+        )
+    } else {
+        Rect::from_min_size(Pos2::new(frame_rect.min.x, frame_rect.max.y), handle_size)
+    };
+
+    let handle_resp = egui::Area::new(id.with("move_handle"))
         .order(egui::Order::Foreground)
         .movable(false)
-        .fixed_pos(origin)
+        .fixed_pos(handle_rect.min)
         .constrain(false)
         .fade_in(false)
         .show(ctx, |ui| {
             ui.set_clip_rect(clip_rect);
-            ui.set_width(width);
-            ui.spacing_mut().interact_size.y = 0.0;
-            let output = egui::TextEdit::multiline(text)
-                .id(id.with("input"))
-                .hint_text(placeholder)
-                .font(font.clone())
-                .text_color(ink)
-                .background_color(Color32::TRANSPARENT)
-                .frame(false)
-                .margin(egui::Margin::ZERO)
-                .clip_text(false)
-                .desired_rows(1)
-                .desired_width(width)
-                .layouter(&mut layouter)
-                .show(ui);
-            let mut response = output.response;
-            // Text events are applied inside TextEdit::show, after the initial
-            // allocation. Include that new galley in the frame in this frame too.
-            response.rect.max.x =
-                response.rect.min.x + response.rect.width().max(output.galley.size().x + 12.0);
-            response.rect.max.y =
-                response.rect.min.y + response.rect.height().max(output.galley.size().y);
-            ui.expand_to_include_rect(response.rect);
-            paint_dashed_rect(
-                ui.painter(),
-                response.rect.expand2(egui::vec2(4.0, 2.0)),
-                accent,
-            );
-            response
+            let (rect, resp) = ui.allocate_exact_size(handle_size, egui::Sense::drag());
+            let hot = resp.hovered()
+                || resp.dragged_by(egui::PointerButton::Primary)
+                || border_hovered
+                || prev_drag.is_some_and(|d| d.activated);
+            paint_move_handle_pill(ui.painter(), rect, above, hot, accent);
+            resp
         })
-        .inner
+        .inner;
+
+    // Resolve drag source: move handle > border strips > empty-box interior (3px threshold).
+    let active_source = if handle_resp.drag_started_by(egui::PointerButton::Primary)
+        || handle_resp.dragged_by(egui::PointerButton::Primary)
+    {
+        Some((&handle_resp, true))
+    } else if let Some(ref b_resp) = border_drag_resp {
+        Some((b_resp, true))
+    } else if (text.is_empty() || prev_drag.is_some_and(|d| d.source == response.id && d.activated))
+        && (response.drag_started_by(egui::PointerButton::Primary)
+            || response.dragged_by(egui::PointerButton::Primary))
+    {
+        Some((&response, false))
+    } else {
+        None
+    };
+
+    let mut drag_delta_px = (0, 0);
+    let mut dragging = false;
+
+    if let Some((drag_resp, immediate)) = active_source {
+        if let Some(cur_pos) = ctx.pointer_interact_pos() {
+            let mut state = match prev_drag {
+                Some(s)
+                    if s.source == drag_resp.id
+                        && !drag_resp.drag_started_by(egui::PointerButton::Primary) =>
+                {
+                    s
+                }
+                _ => LiveTextDrag {
+                    source: drag_resp.id,
+                    anchor_pointer: ctx
+                        .input(|i| i.pointer.press_origin())
+                        .unwrap_or(cur_pos),
+                    applied_px: (0, 0),
+                    activated: immediate,
+                },
+            };
+            let total_ui = cur_pos - state.anchor_pointer;
+            if !state.activated && total_ui.length() >= 3.0 {
+                state.activated = true;
+            }
+            if state.activated {
+                let scale = px_to_ui.max(1e-4);
+                let target_px = (
+                    (total_ui.x / scale).round() as i32,
+                    (total_ui.y / scale).round() as i32,
+                );
+                drag_delta_px = (
+                    target_px.0 - state.applied_px.0,
+                    target_px.1 - state.applied_px.1,
+                );
+                state.applied_px = target_px;
+                dragging = true;
+            }
+            ctx.data_mut(|d| d.insert_temp(drag_state_id, state));
+        }
+    } else if prev_drag.is_some() {
+        ctx.data_mut(|d| d.remove::<LiveTextDrag>(drag_state_id));
+    }
+
+    if dragging || handle_resp.hovered() || border_hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::Move);
+    }
+
+    LiveTextOutput {
+        response,
+        hit_areas: LiveTextHitAreas {
+            frame: border_outer,
+            handle: handle_rect,
+        },
+        drag_delta_px,
+        dragging,
+    }
 }
 
 pub fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, accent: Color32) {
@@ -1455,19 +1708,22 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                let response = live_text_input(
+                let out = live_text_input(
                     ctx,
                     egui::Id::new("test_text"),
                     origin,
                     screen,
+                    1.0,
                     text,
                     font_size,
                     Color32::WHITE,
                     Color32::LIGHT_BLUE,
                     "Text",
                 );
-                rect = response.rect;
-                response.request_focus();
+                rect = out.response.rect;
+                if !out.dragging {
+                    out.response.request_focus();
+                }
             },
         );
         (rect, output)
@@ -1645,6 +1901,249 @@ mod tests {
             two_lines.height(),
             one_line.height()
         );
+    }
+
+    fn run_live_text_editor_frame(
+        ctx: &egui::Context,
+        editor: &mut Editor,
+        px_to_ui: f32,
+        events: Vec<egui::Event>,
+    ) -> (Rect, LiveTextHitAreas, bool) {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut rect = Rect::NOTHING;
+        let mut hit_areas = LiveTextHitAreas {
+            frame: Rect::NOTHING,
+            handle: Rect::NOTHING,
+        };
+        let mut dragging = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let layout = edit::TextLayout { ctx, px_to_ui };
+                editor.sync_text_origin(layout);
+                let at = editor.text_at.expect("text box open");
+                let origin = Pos2::new(at.0 as f32 * px_to_ui, at.1 as f32 * px_to_ui);
+                let font_sz = editor.text_size() * px_to_ui;
+                let out = live_text_input(
+                    ctx,
+                    egui::Id::new("drag_test_text"),
+                    origin,
+                    screen,
+                    px_to_ui,
+                    &mut editor.text,
+                    font_sz,
+                    Color32::WHITE,
+                    Color32::LIGHT_BLUE,
+                    "Text",
+                );
+                rect = out.response.rect;
+                hit_areas = out.hit_areas;
+                dragging = out.dragging;
+                if out.drag_delta_px != (0, 0) {
+                    editor.translate_active_text(out.drag_delta_px.0, out.drag_delta_px.1);
+                }
+                if !out.dragging {
+                    out.response.request_focus();
+                }
+            },
+        );
+        (rect, hit_areas, dragging)
+    }
+
+    fn pointer_drag_events(from: Pos2, to: Pos2) -> [Vec<egui::Event>; 4] {
+        let mid = Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+        [
+            vec![egui::Event::PointerMoved(from)],
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(mid)],
+            vec![
+                egui::Event::PointerMoved(to),
+                egui::Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ]
+    }
+
+    #[test]
+    fn live_text_handle_drag_moves_box_while_typing_and_preserves_resize_anchor() {
+        for px_to_ui in [0.5_f32, 1.0, 2.0] {
+            let ctx = egui::Context::default();
+            crate::app::install_fonts(&ctx);
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            let mut editor = Editor::default();
+            let layout = edit::TextLayout {
+                ctx: &ctx,
+                px_to_ui,
+            };
+            editor.begin_text_centered((200, 150), layout);
+            let start_at = editor.text_at.unwrap();
+
+            // Prime layout and type initial text
+            run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, vec![]);
+            let (_, hit, _) = run_live_text_editor_frame(
+                &ctx,
+                &mut editor,
+                px_to_ui,
+                vec![egui::Event::Text("Merhaba".into())],
+            );
+            assert_eq!(editor.text, "Merhaba");
+
+            // Handle and frame must be registered on foreground layer for overlay hit protection
+            let handle_center = hit.handle.center();
+            assert!(hit.contains(handle_center));
+            assert!(
+                ctx.layer_id_at(handle_center)
+                    .is_some_and(|l| l.order == egui::Order::Foreground),
+                "move handle must sit on Foreground layer"
+            );
+
+            // Drag handle by (+40, +24) UI pts
+            let delta_ui = egui::vec2(40.0, 24.0);
+            let [hover, press, mid, release] =
+                pointer_drag_events(handle_center, handle_center + delta_ui);
+            run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, hover);
+            let (_, _, d1) = run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, press);
+            assert!(d1, "pressing move handle should begin drag immediately");
+            let (_, _, d2) = run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, mid);
+            assert!(d2, "moving pointer on move handle should remain dragging");
+            let (_, _, d3) = run_live_text_editor_frame(
+                &ctx,
+                &mut editor,
+                px_to_ui,
+                vec![egui::Event::PointerMoved(handle_center + delta_ui)],
+            );
+            assert!(d3);
+            let (_, _, d4) = run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, release);
+            assert!(!d4, "releasing pointer must end drag");
+
+            let expected_dx = (delta_ui.x / px_to_ui).round() as i32;
+            let expected_dy = (delta_ui.y / px_to_ui).round() as i32;
+            let moved_at = editor.text_at.expect("text box remains open after drag");
+            assert_eq!(moved_at, (start_at.0 + expected_dx, start_at.1 + expected_dy));
+
+            // Keep typing immediately after drop (focus restored automatically)
+            run_live_text_editor_frame(
+                &ctx,
+                &mut editor,
+                px_to_ui,
+                vec![egui::Event::Text(" dünya".into())],
+            );
+            assert_eq!(editor.text, "Merhaba dünya");
+
+            // Resizing font after drag stays centered at the NEW moved vertical center
+            let moved_center_y = editor
+                .text_vertical_center(edit::TextLayout {
+                    ctx: &ctx,
+                    px_to_ui,
+                })
+                .unwrap();
+            assert_eq!(moved_center_y, 150 + expected_dy);
+            editor.set_width(12.0);
+            let (resized_rect, _, _) =
+                run_live_text_editor_frame(&ctx, &mut editor, px_to_ui, vec![]);
+            assert!(
+                (resized_rect.center().y - moved_center_y as f32 * px_to_ui).abs()
+                    <= px_to_ui.max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn live_text_border_drag_moves_box_and_interior_drag_respects_empty_vs_typed() {
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut editor = Editor::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        editor.begin_text_centered((200, 180), layout);
+        let initial_at = editor.text_at.unwrap();
+
+        // 1. Empty box: dragging inside the box moves it once past 3px threshold
+        let (rect, _, _) = run_live_text_editor_frame(&ctx, &mut editor, 1.0, vec![]);
+        let center = rect.center();
+        let [hover, press, mid, release] =
+            pointer_drag_events(center, center + egui::vec2(30.0, 20.0));
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, hover);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, press);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, mid);
+        run_live_text_editor_frame(
+            &ctx,
+            &mut editor,
+            1.0,
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 20.0))],
+        );
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, release);
+        assert_eq!(editor.text_at, Some((initial_at.0 + 30, initial_at.1 + 20)));
+
+        // 2. Type text, then drag inside text -> must NOT move box (preserves text selection)
+        let (typed_rect, hit, _) = run_live_text_editor_frame(
+            &ctx,
+            &mut editor,
+            1.0,
+            vec![egui::Event::Text("Taşınabilir metin".into())],
+        );
+        let before_select_at = editor.text_at.unwrap();
+        let text_pt = typed_rect.center();
+        let [h2, p2, m2, r2] = pointer_drag_events(text_pt, text_pt + egui::vec2(-25.0, 0.0));
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, h2);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, p2);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, m2);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, r2);
+        assert_eq!(
+            editor.text_at,
+            Some(before_select_at),
+            "dragging inside non-empty text should select text, not move box"
+        );
+
+        // 3. Drag the bottom dashed border strip while text is non-empty -> moves box!
+        let border_pt = Pos2::new(hit.frame.center().x, typed_rect.max.y + 3.0);
+        let [h3, p3, m3, r3] = pointer_drag_events(border_pt, border_pt + egui::vec2(-18.0, 32.0));
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, h3);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, p3);
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, m3);
+        run_live_text_editor_frame(
+            &ctx,
+            &mut editor,
+            1.0,
+            vec![egui::Event::PointerMoved(border_pt + egui::vec2(-18.0, 32.0))],
+        );
+        run_live_text_editor_frame(&ctx, &mut editor, 1.0, r3);
+        assert_eq!(
+            editor.text_at,
+            Some((before_select_at.0 - 18, before_select_at.1 + 32))
+        );
+
+        // 4. Commit, re-open existing text, move it while editing, and re-commit
+        editor.commit_text();
+        assert_eq!(editor.shapes.len(), 1);
+        editor.begin_edit_existing_text(0);
+        let reopened_at = editor.text_at.unwrap();
+        editor.translate_active_text(14, -9);
+        editor.commit_text();
+        let Shape::Text { at, text, .. } = &editor.shapes[0] else {
+            panic!("expected text shape");
+        };
+        assert_eq!(*at, (reopened_at.0 + 14, reopened_at.1 - 9));
+        assert_eq!(text, "Taşınabilir metin");
     }
 
     fn wait_until_idle(studio: &mut ImageStudio, ctx: &egui::Context, s: &Strings) {

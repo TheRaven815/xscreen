@@ -3646,16 +3646,24 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                     ctx.set_cursor_icon(egui::CursorIcon::Default);
                 }
             } else if app.studio.editor.tool == Tool::Text {
-                ctx.set_cursor_icon(egui::CursorIcon::Text);
+                ctx.set_cursor_icon(if app.studio.shape_drag.is_some() {
+                    egui::CursorIcon::Move
+                } else {
+                    egui::CursorIcon::Text
+                });
             } else if img_rect.contains(pos) {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
 
-            // Primary press interaction (only if not clicking inside active TextEdit)
+            // Primary press interaction (only if not clicking inside active TextEdit or its move handle/border)
             let over_text_input = app.studio.editor.text_at.is_some()
                 && ctx
-                    .data_mut(|d| d.get_temp::<Rect>(egui::Id::new("studio_text_edit_rect")))
-                    .is_some_and(|r| r.expand(4.0).contains(pos));
+                    .data_mut(|d| {
+                        d.get_temp::<studio::LiveTextHitAreas>(egui::Id::new(
+                            "studio_text_edit_rect",
+                        ))
+                    })
+                    .is_some_and(|hit| hit.contains(pos));
 
             if primary_pressed && !over_text_input {
                 if let (Some(handle), Some(sel_idx)) =
@@ -4141,27 +4149,56 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             }) {
                 app.studio.editor.commit_text();
             } else {
-                let resp = studio::live_text_input(
+                let out = studio::live_text_input(
                     &ctx,
                     egui::Id::new("studio_text_edit"),
                     screen_pt,
                     canvas_rect,
+                    zoom,
                     &mut app.studio.editor.text,
                     font_sz,
                     ink,
                     p.accent_bright,
                     s.text_placeholder(),
                 );
+                if out.drag_delta_px != (0, 0) {
+                    let next_at = (
+                        at.0.saturating_add(out.drag_delta_px.0),
+                        at.1.saturating_add(out.drag_delta_px.1),
+                    );
+                    let next_screen = to_screen(next_at);
+                    let next_cy = app
+                        .studio
+                        .editor
+                        .text_vertical_center(text_layout)
+                        .map(|cy| to_screen((next_at.0, cy.saturating_add(out.drag_delta_px.1))).y)
+                        .unwrap_or(next_screen.y);
+                    let keep = canvas_rect.expand(20.0);
+                    let clamped_x = next_screen.x.clamp(keep.min.x, keep.max.x);
+                    let clamped_y = next_cy.clamp(keep.min.y, keep.max.y);
+                    let adj_dx = ((clamped_x - next_screen.x) / zoom).round() as i32;
+                    let adj_dy = ((clamped_y - next_cy) / zoom).round() as i32;
+                    app.studio.editor.translate_active_text(
+                        out.drag_delta_px.0 + adj_dx,
+                        out.drag_delta_px.1 + adj_dy,
+                    );
+                    ctx.request_repaint();
+                }
                 ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::new("studio_text_edit_rect"), resp.rect)
+                    d.insert_temp(egui::Id::new("studio_text_edit_rect"), out.hit_areas)
                 });
-                if app.studio.editor.text_at.is_some() && !egui::Popup::is_any_open(&ctx) {
-                    resp.request_focus();
+                if app.studio.editor.text_at.is_some()
+                    && !out.dragging
+                    && !egui::Popup::is_any_open(&ctx)
+                {
+                    out.response.request_focus();
                 }
             }
         }
     } else {
-        ctx.data_mut(|d| d.remove::<Rect>(egui::Id::new("studio_text_edit_rect")));
+        ctx.data_mut(|d| {
+            d.remove::<studio::LiveTextHitAreas>(egui::Id::new("studio_text_edit_rect"))
+        });
     }
 }
 
