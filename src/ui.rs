@@ -832,6 +832,8 @@ pub(super) enum EditorDiscardAction {
     ReturnToAlbum,
     OpenFile(PathBuf),
     Paste,
+    Capture,
+    Pin(Vec<u8>, [u32; 2]),
 }
 
 fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Context) {
@@ -849,15 +851,27 @@ fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Con
             app.studio.paste_from_clipboard(app.config.lang, ctx);
             app.page = Page::Editor;
         }
+        EditorDiscardAction::Capture => app.transfer_selection(ctx),
+        EditorDiscardAction::Pin(bgra, size) => {
+            app.studio
+                .load_captured_bgra(bgra, size, Vec::new(), 1, &app.config, ctx);
+            app.page = Page::Editor;
+        }
     }
+    ctx.request_repaint();
 }
 
-fn request_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Context) {
+pub(super) fn request_editor_action(
+    app: &mut App,
+    action: EditorDiscardAction,
+    ctx: &egui::Context,
+) {
     if app.editor_discard.is_some() {
         return;
     }
     app.studio.editor.commit_text();
-    if app.studio.is_modified() {
+    app.studio.editor.commit();
+    if app.studio.saving || app.studio.loading || app.studio.is_modified() {
         app.studio.shape_drag = None;
         app.editor_discard = Some(action);
     } else {
@@ -934,10 +948,11 @@ fn render_editor_discard(
     };
     let message = match action {
         EditorDiscardAction::ReturnToAlbum => s.discard_to_album(),
-        EditorDiscardAction::OpenFile(_) | EditorDiscardAction::Paste => s.discard_to_replace(),
+        _ => s.discard_to_replace(),
     };
+    let busy = app.studio.saving || app.studio.loading;
     let cancel_key = !opening && fresh_escape(ctx);
-    let (yes, no) = egui::Modal::new(egui::Id::new("xscreen_editor_discard"))
+    let (discard, cancel, save) = egui::Modal::new(egui::Id::new("xscreen_editor_discard"))
         .frame(
             egui::Frame::NONE
                 .fill(p.bar)
@@ -946,45 +961,58 @@ fn render_editor_discard(
                 .inner_margin(Margin::same(16)),
         )
         .show(ctx, |ui| {
-            ui.set_width(320.0);
+            ui.set_width(360.0);
             ui.heading(RichText::new(s.unsaved_changes()).size(15.0).color(p.text));
             ui.add_space(4.0);
             ui.label(RichText::new(message).size(BODY_SIZE).color(p.text));
-            if app.studio.saving {
-                ui.label(
-                    RichText::new(s.saving_image())
-                        .size(LABEL_SIZE)
-                        .color(p.muted),
-                );
+            if busy {
+                let status = if app.studio.saving {
+                    s.saving_image()
+                } else {
+                    s.loading_thumb()
+                };
+                ui.label(RichText::new(status).size(LABEL_SIZE).color(p.muted));
+            } else if let Some(error) = &app.studio.error {
+                ui.label(RichText::new(error).size(LABEL_SIZE).color(p.err));
             }
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let no = compact_btn(
+                let cancel = compact_btn(
                     ui,
                     None,
-                    Some(s.no()),
-                    s.no(),
+                    Some(s.cancel()),
+                    s.cancel(),
                     true,
-                    BtnKind::SolidAccent,
+                    BtnKind::Subtle,
                     p,
                 );
-                let yes = compact_btn(
+                let discard = compact_btn(
                     ui,
                     None,
-                    Some(s.yes()),
-                    s.yes(),
-                    !app.studio.saving,
+                    Some(s.discard_changes()),
+                    s.discard_changes(),
+                    !busy,
                     BtnKind::Danger,
                     p,
                 );
+                let save = compact_btn(
+                    ui,
+                    None,
+                    Some(s.save()),
+                    s.save(),
+                    !busy && app.studio.has_image(),
+                    BtnKind::SolidAccent,
+                    p,
+                );
                 // egui clears focus on Esc before widgets run, even on key repeat.
-                if opening || (!no.has_focus() && !yes.has_focus()) {
-                    no.request_focus();
-                    focus_ring(ui, &no, p);
+                if opening || (!cancel.has_focus() && !discard.has_focus() && !save.has_focus()) {
+                    cancel.request_focus();
+                    focus_ring(ui, &cancel, p);
                 }
-                let enter_on_no = no.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                (yes.clicked(), no.clicked() || enter_on_no)
+                let cancel = cancel.clicked()
+                    || (cancel.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                (discard.clicked(), cancel, save.clicked())
             })
             .inner
         })
@@ -992,9 +1020,19 @@ fn render_editor_discard(
     if opening {
         return;
     }
-    if cancel_key || no {
+    if cancel_key || cancel {
+        if matches!(action, EditorDiscardAction::Capture) {
+            app.settings = false;
+            ctx.request_repaint();
+        }
         app.editor_discard = None;
-    } else if yes && let Some(action) = app.editor_discard.take() {
+    } else if save && !busy {
+        app.studio
+            .save_image(false, app.config.save_folder(), app.config.lang, ctx);
+    } else if discard
+        && !busy
+        && let Some(action) = app.editor_discard.take()
+    {
         run_editor_action(app, action, ctx);
     }
 }
@@ -1027,6 +1065,17 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(notice) = studio_out.notice {
         app.album.set_notice(notice);
+    }
+    // An in-flight save can finish with newer edits still on the canvas.
+    // Only continue when the exact current document is safely on disk.
+    if confirmation_was_open
+        && !app.studio.saving
+        && !app.studio.loading
+        && app.studio.error.is_none()
+        && !app.studio.is_modified()
+        && let Some(action) = app.editor_discard.take()
+    {
+        run_editor_action(app, action, ctx);
     }
     if app.album.active_notice().is_some() || app.studio.recently_saved().is_some() {
         ctx.request_repaint_after(std::time::Duration::from_secs(3));
@@ -2657,7 +2706,7 @@ fn editor_view(
                 } else if app.studio.editor.tool != Tool::Select {
                     app.studio.editor.select_tool(Tool::Select);
                 } else {
-                    run_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
+                    request_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
                 }
             }
 
@@ -4523,6 +4572,12 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         setting_row(ui, s.lbl_copy_and_save(), s.desc_copy_and_save(), p, |ui| {
             if toggle_switch(ui, &mut app.config.copy_and_save, s.lbl_copy_and_save(), p).changed()
             {
+                app.persist();
+            }
+        });
+        row_sep(ui, p);
+        setting_row(ui, s.lbl_save_original(), s.desc_save_original(), p, |ui| {
+            if toggle_switch(ui, &mut app.config.save_original, s.lbl_save_original(), p).changed() {
                 app.persist();
             }
         });

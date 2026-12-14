@@ -12,6 +12,7 @@ mod i18n;
 mod icons;
 mod native;
 mod startup;
+mod storage;
 mod studio;
 mod update;
 

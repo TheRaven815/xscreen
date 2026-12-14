@@ -447,6 +447,62 @@ fn sync_overlay_blurs(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Export {
+    Copy,
+    Save,
+    Both,
+}
+
+impl Export {
+    fn targets(copy: bool, save: bool) -> Option<Self> {
+        match (copy, save) {
+            (true, true) => Some(Self::Both),
+            (false, true) => Some(Self::Save),
+            (true, false) => Some(Self::Copy),
+            (false, false) => None,
+        }
+    }
+
+    // Return only the destinations that still need attention. A retry must never
+    // create a duplicate file or replace a clipboard that was already updated.
+    fn attempt(
+        self,
+        frame: &Frame,
+        folder: Option<&std::path::Path>,
+        copy_png: bool,
+        copy: impl FnOnce(Option<Vec<u8>>) -> windows::core::Result<()>,
+    ) -> Option<Self> {
+        let (w, h) = (frame.bounds.width, frame.bounds.height);
+        let mut png = None;
+        let mut save_failed = false;
+        if self != Self::Copy {
+            let result = crate::native::encode_png_for_disk(w, h, &frame.bgra).and_then(|bytes| {
+                let result = crate::native::save_png(&bytes, folder);
+                if self == Self::Both && copy_png {
+                    png = Some(bytes);
+                }
+                result
+            });
+            if let Err(error) = result {
+                tracing::error!(%error, "PNG save failed");
+                save_failed = true;
+            }
+        }
+        let mut copy_failed = false;
+        if self != Self::Save {
+            if copy_png && png.is_none() {
+                png = crate::native::encode_png(w, h, &frame.bgra).ok();
+            }
+            if let Err(error) = copy(png) {
+                tracing::error!(%error, "clipboard copy failed");
+                copy_failed = true;
+            }
+        }
+        Self::targets(copy_failed, save_failed)
+    }
+}
+
 pub struct App {
     native: Native,
     events: mpsc::Receiver<Event>,
@@ -606,6 +662,9 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        if matches!(self.editor_discard, Some(ui::EditorDiscardAction::Capture)) {
+            self.editor_discard = None;
+        }
         self.cancel_hotkey_recording();
         self.capture_after = None;
         self.generation = self.generation.wrapping_add(1);
@@ -631,20 +690,35 @@ impl App {
         }
     }
 
-    /// Transfer active screen selection + live annotations directly into the In-App Image Editor!
     fn open_selection_in_editor(&mut self, ctx: &egui::Context) {
+        if self.selection.is_none_or(|s| s.width < 8 || s.height < 8) {
+            return;
+        }
+        self.settings = true;
+        self.page = Page::Editor;
+        self.focus_main = true;
+        ui::request_editor_action(self, ui::EditorDiscardAction::Capture, ctx);
+        // The overlay viewports are suspended while Studio asks for confirmation.
+        // Recreate their native bindings if the user returns to the selection.
+        for overlay in &mut self.overlay {
+            overlay.shown = false;
+            overlay.hwnd_bits = None;
+            overlay.applied_theme = None;
+        }
+    }
+
+    fn transfer_selection(&mut self, ctx: &egui::Context) {
         let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
             return;
         };
         self.editor.commit_text();
+        self.editor.commit();
         let composed = Frame::compose(&self.raw_frames, selection);
         let mut shapes = std::mem::take(&mut self.editor.shapes);
         let next_num = self.editor.next_number;
         for sh in &mut shapes {
             edit::translate_shape(sh, -selection.x, -selection.y);
         }
-        let save_folder = self.config.save_folder();
-        let lang = self.config.lang;
         self.restore_main_after_capture = false;
         self.cancel();
         self.studio.load_captured_bgra(
@@ -652,13 +726,9 @@ impl App {
             [composed.bounds.width, composed.bounds.height],
             shapes,
             next_num,
-            save_folder,
-            lang,
+            &self.config,
             ctx,
         );
-        self.settings = true;
-        self.page = Page::Editor;
-        self.focus_main = true;
     }
 
     /// Pin an arbitrary BGRA image onto the desktop as a frameless, draggable always-on-top window.
@@ -748,7 +818,7 @@ impl App {
         );
     }
 
-    fn export_pin_bgra(&mut self, bgra: Vec<u8>, width: u32, height: u32, save: bool) {
+    fn export_pin_bgra(&mut self, bgra: Vec<u8>, width: u32, height: u32, target: Export) {
         let frame = Frame {
             bounds: Region {
                 x: 0,
@@ -758,82 +828,62 @@ impl App {
             },
             bgra,
         };
+        self.export_frame(frame, target);
+    }
+
+    fn export_frame(&mut self, frame: Frame, target: Export) {
         let copy_png = self.config.copy_png;
-        let folder = self.config.save_folder();
+        let folder = if target == Export::Copy {
+            None
+        } else {
+            self.config.save_folder()
+        };
         let native = self.native.hwnd_bits();
+        let s = Strings::new(self.config.lang);
         self.capture_exports.push(thread::spawn(move || {
-            if save {
-                let encoded = crate::native::encode_png_for_disk(
-                    frame.bounds.width,
-                    frame.bounds.height,
-                    &frame.bgra,
-                );
-                match encoded.and_then(|bytes| crate::native::save_png(&bytes, folder.as_deref())) {
-                    Ok(_) => crate::native::Native::post(native, crate::native::SAVED),
-                    Err(error) => {
-                        tracing::error!(%error, "pin save failed");
-                        crate::native::Native::post(native, crate::native::NOTICE);
-                    }
+            let mut pending = target;
+            loop {
+                let failed = pending.attempt(&frame, folder.as_deref(), copy_png, |png| {
+                    crate::native::copy_to_clipboard_with_png(&frame, png)
+                });
+                let Some(failed) = failed else {
+                    let message = match target {
+                        Export::Copy => crate::native::COPIED,
+                        Export::Save => crate::native::SAVED,
+                        Export::Both => crate::native::COPIED_AND_SAVED,
+                    };
+                    Native::post(native, message);
+                    break;
+                };
+                if pending == Export::Both && failed == Export::Copy {
+                    Native::post(native, crate::native::SAVED);
                 }
-            } else {
-                if let Err(error) = crate::native::copy_to_clipboard(&frame, copy_png) {
-                    tracing::error!(%error, "pin clipboard copy failed");
-                    crate::native::Native::post(native, crate::native::NOTICE);
-                    return;
+                let message = match failed {
+                    Export::Copy if target == Export::Both => s.saved_copy_failed(),
+                    Export::Save if target == Export::Both => s.copied_save_failed(),
+                    Export::Copy => s.err_copy_failed(),
+                    Export::Save => s.save_failed(),
+                    Export::Both => s.export_failed(),
+                };
+                if !crate::native::retry_export(message) {
+                    break;
                 }
-                crate::native::Native::post(native, crate::native::COPIED);
+                pending = failed;
             }
         }));
     }
 
-    fn export_selection(&mut self, save: bool) {
+    fn export_selection(&mut self, target: Export) {
         let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
             self.cancel();
             return;
         };
         self.editor.commit_text();
+        self.editor.commit();
         let mut composed = Frame::compose(&self.raw_frames, selection);
         edit::bake(&mut composed.bgra, selection, &self.editor.shapes);
-        let also_save = save || self.config.copy_and_save;
-        let copy_png = self.config.copy_png;
-        let folder = self.config.save_folder();
-        let native = self.native.hwnd_bits();
         self.cancel();
-        self.capture_exports.push(thread::spawn(move || {
-            if also_save {
-                let encoded = crate::native::encode_png_for_disk(
-                    composed.bounds.width,
-                    composed.bounds.height,
-                    &composed.bgra,
-                );
-                let clipboard_png = if copy_png {
-                    encoded.as_ref().ok().cloned()
-                } else {
-                    None
-                };
-                if let Err(error) =
-                    crate::native::copy_to_clipboard_with_png(&composed, clipboard_png)
-                {
-                    tracing::error!(%error, "clipboard copy failed");
-                    crate::native::Native::post(native, crate::native::NOTICE);
-                    return;
-                }
-                match encoded.and_then(|bytes| crate::native::save_png(&bytes, folder.as_deref())) {
-                    Ok(_) => crate::native::Native::post(native, crate::native::SAVED),
-                    Err(error) => {
-                        tracing::error!(%error, "save failed");
-                        crate::native::Native::post(native, crate::native::NOTICE);
-                    }
-                }
-            } else {
-                if let Err(error) = crate::native::copy_to_clipboard(&composed, copy_png) {
-                    tracing::error!(%error, "clipboard copy failed");
-                    crate::native::Native::post(native, crate::native::NOTICE);
-                    return;
-                }
-                crate::native::Native::post(native, crate::native::COPIED);
-            }
-        }));
+        self.export_frame(composed, target);
     }
 
     fn can_install_update(&self) -> bool {
@@ -854,6 +904,10 @@ impl App {
     }
 
     fn toggle(&mut self, ctx: &egui::Context) {
+        if self.editor_discard.is_some() {
+            self.focus_main = true;
+            return;
+        }
         self.cancel_hotkey_recording();
         if self.capture_after.is_some() || self.pending || !self.overlay.is_empty() {
             self.cancel();
@@ -1107,6 +1161,7 @@ impl App {
             self.cancel_hotkey_recording();
             self.settings = false;
             self.editor_discard = None;
+            ctx.request_repaint();
         }
     }
 
@@ -1512,25 +1567,23 @@ impl App {
         if let Some(id) = copy_id
             && let Some(pin) = self.pins.iter().find(|p| p.id == id)
         {
-            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, false);
+            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, Export::Copy);
         }
         if let Some(id) = save_id
             && let Some(pin) = self.pins.iter().find(|p| p.id == id)
         {
-            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, true);
+            self.export_pin_bgra(pin.bgra.clone(), pin.width, pin.height, Export::Save);
         }
         if let Some(id) = edit_id
+            && self.editor_discard.is_none()
+            && self.overlay.is_empty()
             && let Some(pin) = self.pins.iter().find(|p| p.id == id)
         {
-            let bgra = pin.bgra.clone();
-            let size = [pin.width, pin.height];
-            let save_folder = self.config.save_folder();
-            let lang = self.config.lang;
-            self.studio
-                .load_captured_bgra(bgra, size, Vec::new(), 1, save_folder, lang, ctx);
+            let action = ui::EditorDiscardAction::Pin(pin.bgra.clone(), [pin.width, pin.height]);
             self.settings = true;
             self.page = Page::Editor;
             self.focus_main = true;
+            ui::request_editor_action(self, action, ctx);
             ctx.request_repaint();
         }
         if close_all {
@@ -1740,7 +1793,7 @@ impl eframe::App for App {
         let mut open_studio = false;
         let mut edit_action: Option<EditAction> = None;
 
-        if !self.overlay.is_empty() {
+        if !self.overlay.is_empty() && self.editor_discard.is_none() {
             if self.idle_power_mode {
                 self.idle_power_mode = false;
                 crate::native::set_idle_power_mode(false);
@@ -1933,7 +1986,7 @@ impl eframe::App for App {
                                 .selection
                                 .is_some_and(|s| s.width >= 8 && s.height >= 8)
                             {
-                                save = true;
+                                copy = true;
                             }
                         }
                         if !popup_was_open
@@ -1949,10 +2002,9 @@ impl eframe::App for App {
                         {
                             edit_action = Some(EditAction::PasteCopied);
                         }
-                        if viewport_ctx.input(|i| {
-                            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)
-                        }) {
+                        if viewport_ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                             save = true;
+                            copy |= viewport_ctx.input(|i| i.modifiers.shift);
                         }
                         if viewport_ctx.input(|i| {
                             i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E)
@@ -3095,9 +3147,10 @@ impl eframe::App for App {
             self.open_selection_in_editor(ctx);
         } else if pin {
             self.pin_selection(ctx);
-        } else if copy || save {
-            self.editor.commit_text();
-            self.export_selection(save);
+        } else if let Some(target) =
+            Export::targets(copy, save || (copy && self.config.copy_and_save))
+        {
+            self.export_selection(target);
         } else if close {
             self.cancel();
             ctx.request_repaint();
@@ -5672,6 +5725,142 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         let _ = ctx.run(input, |ctx| ui::show(app, ctx));
+    }
+
+    #[test]
+    fn partial_export_retries_only_the_failed_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Some(dir.path());
+        let frame = Frame {
+            bounds: Region {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            bgra: [20, 30, 40, 255].repeat(64),
+        };
+        let retry = Export::Both.attempt(&frame, folder, true, |_| {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_FAIL,
+            ))
+        });
+        assert_eq!(retry, Some(Export::Copy));
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(crate::album::decode_bgra(&path).unwrap().0, frame.bgra);
+        let mut copied = false;
+        let failed = retry.unwrap().attempt(&frame, folder, true, |png| {
+            copied = png.is_some();
+            Ok(())
+        });
+        assert!(copied && failed.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A regular file cannot serve as the destination directory.
+        let mut copied = false;
+        let retry = Export::Both.attempt(&frame, Some(&path), true, |png| {
+            copied = png.is_some();
+            Ok(())
+        });
+        assert!(copied);
+        assert_eq!(retry, Some(Export::Save));
+        let failed = retry
+            .unwrap()
+            .attempt(&frame, folder, true, |_| panic!("duplicate copy"));
+        assert!(failed.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cancelled_capture_transfer_keeps_selection_and_active_studio_text() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        app.studio
+            .load_raw_bgra(Some("existing.png".into()), vec![255; 1024], [16, 16], &ctx);
+        app.studio.editor.begin_text((1, 2));
+        app.studio.editor.text = "unsaved".into();
+        let bounds = Region {
+            x: 15,
+            y: 20,
+            width: 8,
+            height: 8,
+        };
+        app.selection = Some(bounds);
+        app.raw_frames.push(Frame {
+            bounds,
+            bgra: vec![42; 256],
+        });
+        app.editor.place_number((17, 22));
+        app.open_selection_in_editor(&ctx);
+        assert!(matches!(
+            app.editor_discard,
+            Some(ui::EditorDiscardAction::Capture)
+        ));
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+        assert!(app.editor_discard.is_none() && !app.settings);
+        assert_eq!(app.selection, Some(bounds));
+        assert_eq!(app.raw_frames[0].bgra, vec![42; 256]);
+        assert_eq!(app.editor.shapes.len(), 1);
+        assert!(
+            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if text == "unsaved")
+        );
+
+        app.open_selection_in_editor(&ctx);
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, false);
+        studio_key_frame(&mut app, &ctx, egui::Key::Tab, true);
+        studio_key_frame(&mut app, &ctx, egui::Key::Enter, true);
+        assert!(app.selection.is_none());
+        assert_eq!(app.studio.base_bgra, vec![42; 256]);
+        assert!(matches!(
+            app.studio.editor.shapes[0],
+            Shape::Number { at: (2, 2), .. }
+        ));
+        assert!(app.studio.is_modified() && !app.studio.saving);
+    }
+
+    #[test]
+    fn pending_pin_transfer_waits_for_a_successful_save() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.page = Page::Editor;
+        app.studio
+            .load_raw_bgra(None, vec![255; 1024], [16, 16], &ctx);
+        let invalid = dir.path().join("file");
+        std::fs::write(&invalid, b"occupied").unwrap();
+        app.studio
+            .save_image(false, Some(invalid), app.config.lang, &ctx);
+        let pin = ui::EditorDiscardAction::Pin(vec![33; 256], [8, 8]);
+        ui::request_editor_action(&mut app, pin, &ctx);
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.studio.saving {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = ctx.run(studio_raw_input(), |ctx| ui::show(app, ctx));
+            }
+        };
+        wait(&mut app);
+        assert!(app.editor_discard.is_some() && app.studio.error.is_some());
+        assert_eq!(app.studio.base_bgra, vec![255; 1024]);
+        app.config.save_dir = dir.path().to_string_lossy().into_owned();
+        // Cancel has initial focus. Tab past Discard to Save.
+        for _ in 0..2 {
+            studio_key_frame(&mut app, &ctx, egui::Key::Tab, true);
+            studio_key_frame(&mut app, &ctx, egui::Key::Tab, false);
+        }
+        studio_key_frame(&mut app, &ctx, egui::Key::Enter, true);
+        assert!(app.studio.saving);
+        wait(&mut app);
+        assert!(app.editor_discard.is_none());
+        assert_eq!(app.studio.base_bgra, vec![33; 256]);
+        assert!(app.studio.is_modified());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

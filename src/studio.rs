@@ -223,6 +223,8 @@ impl ImageStudio {
         self.shapes_hash = 0;
 
         if !self.is_modified()
+            && self.editor.text_at.is_none()
+            && self.editor.draft.is_none()
             && !self.saving
             && !self.loading
             && !self.origin_saving
@@ -293,22 +295,17 @@ impl ImageStudio {
         });
     }
 
-    /// Load a fresh screen capture into the Editor AND persist the clean original capture to Album
-    /// so `Save` updates it in place while `Save copy` keeps the original intact alongside the new copy.
-    #[allow(clippy::too_many_arguments)]
+    /// Keep the unannotated pixels in memory unless the user opted into saving originals.
     pub fn load_captured_bgra(
         &mut self,
         bgra: Vec<u8>,
         size: [u32; 2],
         shapes: Vec<Shape>,
         next_number: u32,
-        save_folder: Option<PathBuf>,
-        lang: Lang,
+        config: &crate::config::Config,
         ctx: &egui::Context,
     ) {
         self.generation = self.generation.wrapping_add(1);
-        let seq = self.generation;
-        let raw_for_disk = bgra.clone();
         self.load_raw_bgra(None, bgra, size, ctx);
         self.from_capture = true;
         self.editor.shapes = shapes;
@@ -316,6 +313,13 @@ impl ImageStudio {
         self.editor.tool = Tool::Select;
         self.sync_blurs(ctx, true);
 
+        if !config.save_original {
+            return;
+        }
+        let seq = self.generation;
+        let raw_for_disk = self.base_bgra.clone();
+        let save_folder = config.save_folder();
+        let lang = config.lang;
         self.origin_saving = true;
         self.saving = true;
         self.pending_save = None;
@@ -2207,6 +2211,41 @@ mod tests {
     }
 
     #[test]
+    fn capture_only_writes_the_annotated_result_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            save_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        let mask = Shape::Rect {
+            a: (0, 0),
+            b: (15, 15),
+            color: Rgba::rgb(255, 0, 0),
+            width: 2.0,
+            filled: true,
+            angle: 0.0,
+        };
+        studio.load_captured_bgra(
+            vec![255; 16 * 16 * 4],
+            [16, 16],
+            vec![mask],
+            1,
+            &config,
+            &ctx,
+        );
+        assert!(!studio.saving && studio.is_modified());
+        assert!(studio.source_path.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        studio.save_image(true, config.save_folder(), config.lang, &ctx);
+        wait_until_idle(&mut studio, &ctx, &Strings::new(config.lang));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let (pixels, _) = album::decode_bgra(studio.source_path.as_ref().unwrap()).unwrap();
+        assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn captured_image_in_editor_preserves_original_in_album_on_save_copy() {
         let dir =
             std::env::temp_dir().join(format!("xscreen-studio-savecopy-{}", std::process::id()));
@@ -2228,8 +2267,12 @@ mod tests {
             [16, 16],
             Vec::new(),
             1,
-            Some(dir.clone()),
-            Lang::Tr,
+            &crate::config::Config {
+                save_original: true,
+                save_dir: dir.to_string_lossy().into_owned(),
+                lang: Lang::Tr,
+                ..Default::default()
+            },
             &ctx,
         );
         wait_until_idle(&mut studio, &ctx, &s);
@@ -2294,8 +2337,11 @@ mod tests {
             [12, 12],
             Vec::new(),
             1,
-            Some(dir.clone()),
-            Lang::En,
+            &crate::config::Config {
+                save_original: true,
+                save_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
             &ctx,
         );
         // Trigger Save copy immediately BEFORE polling OriginSaved!

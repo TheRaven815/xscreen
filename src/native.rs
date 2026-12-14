@@ -816,16 +816,7 @@ pub fn pictures_dir() -> Option<PathBuf> {
 
 /// Atomically write PNG bytes to an exact target path (overwriting if it exists).
 pub fn save_png_at(bytes: &[u8], path: &std::path::Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("png.part");
-    std::fs::write(&tmp, bytes)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)?;
-    }
-    Ok(())
+    crate::storage::replace(path, bytes)
 }
 
 /// `YYYY-MM-DD_HH-mm-ss.png`, çakışırsa `_2`. Üzerine yazmaz. `folder` boşsa Resimler/xscreen.
@@ -837,11 +828,7 @@ pub fn save_png(bytes: &[u8], folder: Option<&std::path::Path>) -> std::io::Resu
         owned = pictures_dir().ok_or_else(|| std::io::Error::other("Pictures folder missing"))?;
         &owned
     };
-    std::fs::create_dir_all(folder)?;
-    let stamp = stamp_now();
-    let path = unique_path(folder, &stamp);
-    save_png_at(bytes, &path)?;
-    Ok(path)
+    crate::storage::new_png(folder, &stamp_now(), bytes)
 }
 
 fn stamp_now() -> String {
@@ -897,24 +884,6 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
     (year as i32, month, day)
-}
-
-pub fn unique_path(folder: &std::path::Path, stamp: &str) -> PathBuf {
-    let first = folder.join(format!("{stamp}.png"));
-    if !first.exists() {
-        return first;
-    }
-    let mut n = 2u32;
-    loop {
-        let path = folder.join(format!("{stamp}_{n}.png"));
-        if !path.exists() {
-            return path;
-        }
-        n = n.saturating_add(1);
-        if n == 0 {
-            return path;
-        }
-    }
 }
 
 pub fn cursor_pos() -> Option<(i32, i32)> {
@@ -1010,6 +979,20 @@ const PAUSE_HOTKEY: u32 = WM_APP + 8;
 pub const NOTICE: u32 = WM_APP + 3;
 pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
+pub const COPIED_AND_SAVED: u32 = WM_APP + 9;
+
+/// Called on the export worker, which retains the flattened frame until the user decides.
+pub fn retry_export(message: &str) -> bool {
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            windows::core::PCWSTR(text.as_ptr()),
+            w!("xscreen"),
+            MB_RETRYCANCEL | MB_ICONWARNING,
+        ) == IDRETRY
+    }
+}
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
 const TRAY_DISPLAY_NAME: &str = "XScreen";
@@ -2232,9 +2215,14 @@ unsafe extern "system" fn window_proc(
                 let s = Strings::new(crate::config::Config::load().lang);
                 notify(hwnd, s.copied_notice());
             }
-            SAVED => {
+            SAVED | COPIED_AND_SAVED => {
                 let s = Strings::new(crate::config::Config::load().lang);
-                notify(hwnd, s.saved_notice());
+                let text = if message == COPIED_AND_SAVED {
+                    s.copied_and_saved_notice()
+                } else {
+                    s.saved_notice()
+                };
+                notify(hwnd, text);
                 state.send(Event::CaptureSaved);
             }
             TRAY => match lparam.0 as u32 {
@@ -2452,7 +2440,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_local_uses_offset_and_unique_path_skips_existing() {
+    fn format_local_uses_offset_and_png_saves_skip_existing() {
         assert_eq!(
             format_local(0 - i64::from(local_offset_secs())),
             "1970-01-01_00-00-00"
@@ -2461,9 +2449,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("2026-10-23_12-00-00.png"), b"a").unwrap();
-        let path = unique_path(&dir, "2026-10-23_12-00-00");
+        let path = crate::storage::new_png(&dir, "2026-10-23_12-00-00", b"b").unwrap();
         assert_eq!(path.file_name().unwrap(), "2026-10-23_12-00-00_2.png");
-        let fresh = unique_path(&dir, "2026-10-23_12-00-01");
+        let fresh = crate::storage::new_png(&dir, "2026-10-23_12-00-01", b"c").unwrap();
         assert_eq!(fresh.file_name().unwrap(), "2026-10-23_12-00-01.png");
         let _ = std::fs::remove_dir_all(&dir);
     }

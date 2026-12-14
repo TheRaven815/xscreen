@@ -1003,9 +1003,6 @@ impl Editor {
 
     pub fn push(&mut self, shape: Shape) {
         self.record_snapshot();
-        if self.shapes.len() >= HISTORY_LIMIT {
-            self.shapes.remove(0);
-        }
         self.shapes.push(shape);
     }
 
@@ -1160,18 +1157,14 @@ impl Editor {
     }
 
     pub fn place_number(&mut self, at: (i32, i32)) {
-        self.record_snapshot();
         let n = self.next_number;
-        self.next_number = self.next_number.saturating_add(1);
-        if self.shapes.len() >= HISTORY_LIMIT {
-            self.shapes.remove(0);
-        }
-        self.shapes.push(Shape::Number {
+        self.push(Shape::Number {
             at,
             n,
             color: self.color,
             size: self.number_size,
         });
+        self.next_number = self.next_number.saturating_add(1);
     }
 
     pub fn commit_text(&mut self) {
@@ -3357,16 +3350,21 @@ mod tests {
     #[test]
     fn undo_redo_caps_at_limit_and_drops_redo_on_push() {
         let mut ed = Editor::default();
-        for n in 0..HISTORY_LIMIT + 3 {
-            ed.push(Shape::Number {
-                at: (n as i32, 0),
-                n: n as u32,
-                color: PALETTE[0],
-                size: NUMBER_DEFAULT_SIZE,
-            });
+        ed.push(Shape::Blur {
+            a: (0, 0),
+            b: (8, 8),
+            kind: ed.blur,
+        });
+        for n in 1..60 {
+            ed.place_number((n, 0));
         }
-        assert_eq!(ed.shapes.len(), HISTORY_LIMIT);
+        assert_eq!(ed.shapes.len(), 60);
+        assert_eq!(ed.undo_stack.len(), HISTORY_LIMIT);
+        assert!(matches!(ed.shapes[0], Shape::Blur { .. }));
         ed.undo();
+        assert_eq!(ed.shapes.len(), 59);
+        assert_eq!(ed.next_number, 59);
+        assert!(matches!(ed.shapes[0], Shape::Blur { .. }));
         assert!(ed.can_redo());
         ed.push(Shape::Arrow {
             a: (0, 0),

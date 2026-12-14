@@ -150,6 +150,36 @@ impl Strings {
     pub fn saved_notice(&self) -> &'static str {
         self.pick("Saved changes", "Değişiklikler kaydedildi")
     }
+    pub fn copied_and_saved_notice(&self) -> &'static str {
+        self.pick(
+            "Copied and saved as PNG",
+            "Panoya kopyalandı ve PNG olarak kaydedildi",
+        )
+    }
+    pub fn saved_copy_failed(&self) -> &'static str {
+        self.pick(
+            "PNG saved. Could not copy to the clipboard. Retry copying?",
+            "PNG kaydedildi. Panoya kopyalanamadı. Kopyalama yeniden denensin mi?",
+        )
+    }
+    pub fn copied_save_failed(&self) -> &'static str {
+        self.pick(
+            "Copied to the clipboard. Could not save the PNG. Retry saving?",
+            "Panoya kopyalandı. PNG kaydedilemedi. Kayıt yeniden denensin mi?",
+        )
+    }
+    pub fn save_failed(&self) -> &'static str {
+        self.pick(
+            "Could not save the PNG. Retry?",
+            "PNG kaydedilemedi. Yeniden denensin mi?",
+        )
+    }
+    pub fn export_failed(&self) -> &'static str {
+        self.pick(
+            "Could not copy or save the capture. Retry both?",
+            "Görüntü kopyalanamadı ve kaydedilemedi. İki işlem de yeniden denensin mi?",
+        )
+    }
     pub fn saved_copy_notice(&self) -> &'static str {
         self.pick("Saved as new copy", "Yeni kopya olarak kaydedildi")
     }
@@ -250,21 +280,18 @@ impl Strings {
     }
     pub fn discard_to_album(&self) -> &'static str {
         self.pick(
-            "Discard your changes and return to the Album?",
-            "Değişiklikleri kaydetmeden Albüm’e dönmek istiyor musunuz?",
+            "Save your changes before returning to the Album?",
+            "Albüm’e dönmeden önce değişiklikleri kaydetmek istiyor musunuz?",
         )
     }
     pub fn discard_to_replace(&self) -> &'static str {
         self.pick(
-            "Replace this image without saving your changes?",
-            "Değişiklikleri kaydetmeden bu görseli değiştirmek istiyor musunuz?",
+            "Save your changes before opening the next image?",
+            "Yeni görseli açmadan önce değişiklikleri kaydetmek istiyor musunuz?",
         )
     }
-    pub fn yes(&self) -> &'static str {
-        self.pick("Yes", "Evet")
-    }
-    pub fn no(&self) -> &'static str {
-        self.pick("No", "Hayır")
+    pub fn discard_changes(&self) -> &'static str {
+        self.pick("Discard changes", "Değişiklikleri at")
     }
     pub fn clipboard_source(&self) -> &'static str {
         self.pick("Clipboard image", "Pano görseli")
@@ -699,8 +726,20 @@ impl Strings {
     }
     pub fn desc_copy_and_save(&self) -> &'static str {
         self.pick(
-            "Pressing Enter/Copy during capture also writes a PNG to disk",
-            "Yakalama sırasında Kopyala/Enter yapıldığında diske de PNG kaydeder",
+            "Copying a capture (Enter or Ctrl+C) also saves a PNG",
+            "Yakalamayı kopyalarken (Enter veya Ctrl+C) PNG dosyası da kaydeder",
+        )
+    }
+    pub fn lbl_save_original(&self) -> &'static str {
+        self.pick(
+            "Save original to Album on edit",
+            "Editöre geçerken orijinali albüme kaydet",
+        )
+    }
+    pub fn desc_save_original(&self) -> &'static str {
+        self.pick(
+            "Saves the original capture before annotations and blur are applied. Off by default.",
+            "Çizimler ve bulanıklaştırma uygulanmadan önceki görüntüyü kaydeder. Varsayılan olarak kapalıdır.",
         )
     }
 

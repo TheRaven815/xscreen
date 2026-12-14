@@ -109,8 +109,8 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 ## Quick Start
 
 1. **Capture** — Press `Print Screen` (or your custom shortcut) to freeze all monitors and drag a selection. Hold `Alt` to snap to the window under your pointer.
-2. **Annotate** — Mark up directly in the capture overlay, or press `Ctrl+E` to open the selection in **Editor** with all annotations still editable.
-3. **Copy or Save** — Press `Enter` to copy, `Ctrl+C` during capture to copy and save to Album simultaneously, or `Ctrl+S` to save a PNG. Revisit and re-edit any capture anytime from **Album**.
+2. **Annotate** — Mark up directly in the capture overlay, or press `Ctrl+E` to open the selection in **Editor** with all annotations still editable. The original stays in memory by default. Enabling **Save original to Album on edit** writes the unannotated image, including anything hidden by blur, to disk.
+3. **Copy or Save** — Press `Enter` to copy, `Ctrl+S` to save a PNG, or `Ctrl+Shift+S` during capture to do both. **Auto-save file when copying** also saves a PNG when you copy a capture.
 
 ## Keyboard Shortcuts
 
@@ -122,8 +122,9 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 | `Alt` (hold) | Snap selection to window bounds under cursor |
 | `Shift` (hold) | Snap lines/arrows/freehand to `0°/45°/90°`, `1:1` shapes, or `15°` rotation |
 | `Enter` | Copy selected region to clipboard *(or edit selected text)* |
-| `Ctrl+C` | Copy to clipboard and save PNG to Album |
+| `Ctrl+C` | Copy the selected shape, or copy the capture if no shape is selected |
 | `Ctrl+S` | Save selected region as PNG |
+| `Ctrl+Shift+S` | Copy the capture and save a PNG |
 | `Ctrl+E` | Open selection in Studio **Editor** with editable annotations |
 | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / Redo annotation |
 | `F2` / Double-click | Edit selected text annotation |

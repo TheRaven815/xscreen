@@ -325,6 +325,7 @@ pub struct Config {
     pub show_magnifier: bool,
     pub run_at_startup: bool,
     pub copy_and_save: bool,
+    pub save_original: bool,
     /// İlk tray bildirimi gösterildi. Bir kez.
     pub greeted: bool,
     pub light_theme: bool,
@@ -342,6 +343,7 @@ impl Default for Config {
             show_magnifier: false,
             run_at_startup: false,
             copy_and_save: false,
+            save_original: false,
             greeted: false,
             light_theme: false,
             lang: Lang::En,
@@ -369,9 +371,6 @@ impl Config {
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = config_path().ok_or_else(|| std::io::Error::other("APPDATA yok"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         atomic_write(&path, &self.to_json())
     }
 
@@ -384,7 +383,7 @@ impl Config {
 
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_version\": 2,\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
+            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"save_original\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_version\": 2,\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
             self.hotkey.modifiers,
             self.hotkey.key,
             json_escape(&self.save_dir),
@@ -393,6 +392,7 @@ impl Config {
             bool_json(self.show_magnifier),
             bool_json(self.run_at_startup),
             bool_json(self.copy_and_save),
+            bool_json(self.save_original),
             bool_json(self.greeted),
             bool_json(self.light_theme),
             self.lang.code(),
@@ -408,14 +408,7 @@ pub fn config_path() -> Option<PathBuf> {
 }
 
 fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.part");
-    std::fs::write(&tmp, text)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        // Windows: hedef varsa rename olmaz.
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)?;
-    }
-    Ok(())
+    crate::storage::replace(path, text.as_bytes())
 }
 
 fn bool_json(value: bool) -> &'static str {
@@ -460,6 +453,7 @@ fn parse(text: &str) -> Option<Config> {
             }
             "lang" => config.lang = Lang::from_code(&unescape(value)?),
             "copy_and_save" => config.copy_and_save = parse_bool(value)?,
+            "save_original" => config.save_original = parse_bool(value)?,
             "greeted" => config.greeted = parse_bool(value)?,
             "light_theme" => config.light_theme = parse_bool(value)?,
             "toolbar_version" => {
@@ -607,6 +601,7 @@ mod tests {
         assert!(!config.show_magnifier);
         assert_eq!(config.lang, Lang::En);
         assert!(config.copy_png);
+        assert!(!config.save_original);
         assert_eq!(config.hotkey.key, 44);
     }
 
@@ -623,6 +618,7 @@ mod tests {
             show_magnifier: true,
             run_at_startup: true,
             copy_and_save: true,
+            save_original: true,
             greeted: true,
             light_theme: true,
             lang: Lang::Tr,
