@@ -1083,6 +1083,37 @@ fn build_atlas_image(size_px: usize) -> ColorImage {
     }
 }
 
+fn atlas_key(size: usize) -> egui::Id {
+    egui::Id::new(("xscreen_icon_atlas", size))
+}
+
+// Prepare only the two common button sizes and keep no second CPU copy.
+// The first real use wins if a window opens during rasterization.
+pub fn warm_toolbar(ctx: &egui::Context) {
+    let scale = ctx.pixels_per_point().clamp(0.75, 4.0);
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("xscreen-icons".into())
+        .spawn(move || {
+            for logical in [16.0, 15.0] {
+                let size = ((logical * scale).round() as usize).clamp(12, 96);
+                let key = atlas_key(size);
+                if ctx.data(|d| d.get_temp::<TextureHandle>(key).is_some()) {
+                    continue;
+                }
+                let image = build_atlas_image(size);
+                let tex = ctx.load_texture(
+                    format!("xscreen_icons_{size}"),
+                    image,
+                    TextureOptions::LINEAR,
+                );
+                ctx.data_mut(|d| {
+                    d.get_temp_mut_or_insert_with(key, || tex);
+                });
+            }
+        });
+}
+
 /// Paint a crisp, DPI-native glyph centered inside `rect` at logical size `logical_px`.
 pub fn paint_glyph(
     painter: &egui::Painter,
@@ -1095,11 +1126,13 @@ pub fn paint_glyph(
     let ppp = ctx.pixels_per_point().clamp(0.75, 4.0);
     let size_px = ((logical_px * ppp).round() as usize).clamp(12, 96);
 
-    let key = egui::Id::new(("xscreen_icon_atlas", size_px));
+    let key = atlas_key(size_px);
     let tex_id = if let Some(handle) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
         handle.id()
     } else {
+        let start = std::time::Instant::now();
         let image = build_atlas_image(size_px);
+        crate::perf::upload(ctx, image.pixels.len() * 4, start.elapsed());
         let handle = ctx.load_texture(
             format!("xscreen_icons_{size_px}"),
             image,

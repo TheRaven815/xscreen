@@ -11,8 +11,8 @@ use crate::{
 use eframe::egui::{self, Color32, ViewportCommand, ViewportId};
 use std::{
     collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    sync::mpsc,
+    hash::Hasher,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -241,10 +241,7 @@ struct CapturedScreen {
 struct Overlay {
     bounds: Region,
     texture: egui::TextureHandle,
-    committed_bgra: Vec<u8>,
-    blur_patches: Vec<egui::TextureHandle>,
-    shapes_hash: u64,
-    draft_blur: Option<(u64, egui::TextureHandle)>,
+    blurs: crate::blur::Cache,
     shown: bool,
     fitted_cursor: Option<bool>,
     applied_theme: Option<bool>,
@@ -256,12 +253,19 @@ const PIN_MAX_ZOOM: f32 = 4.0;
 const PIN_MIN_OPACITY: f32 = 0.25;
 const PIN_MIN_LOGICAL_SIDE: f32 = 48.0;
 
+struct PreparedPin {
+    frame: Frame,
+    image: egui::ColorImage,
+    bounds: Region,
+    zoom: f32,
+}
+
 struct PinnedWindow {
     id: u64,
     title: String,
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    bgra: Arc<Vec<u8>>,
     texture: egui::TextureHandle,
     initial_bounds: Region,
     zoom: f32,
@@ -288,12 +292,7 @@ fn pin_logical_size(width: u32, height: u32, zoom: f32, ppp: f32) -> egui::Vec2 
 }
 
 fn step_pin_zoom(current: f32, scroll_y: f32) -> f32 {
-    if scroll_y == 0.0 {
-        return current;
-    }
-    let factor = if scroll_y > 0.0 { 1.1 } else { 1.0 / 1.1 };
-    let next = (current * factor).clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM);
-    if (next - 1.0).abs() < 0.03 { 1.0 } else { next }
+    studio::wheel_zoom(current, scroll_y, PIN_MIN_ZOOM, PIN_MAX_ZOOM)
 }
 
 fn fit_pin_in_work_area(width: u32, height: u32, work_area: Region, cascade_index: usize) -> (Region, f32) {
@@ -323,9 +322,14 @@ fn fit_pin_in_work_area(width: u32, height: u32, work_area: Region, cascade_inde
     )
 }
 
-type CaptureResult = (u64, Result<(Vec<CapturedScreen>, u128), String>);
+struct FrozenDesktop {
+    screens: Vec<CapturedScreen>,
+    windows: Vec<Region>,
+    timing: crate::perf::Capture,
+}
+type CaptureResult = (u64, Result<FrozenDesktop, String>);
 
-fn color_image_from_bgra(bgra: &[u8], bounds: Region) -> egui::ColorImage {
+pub(crate) fn color_image_from_bgra(bgra: &[u8], bounds: Region) -> egui::ColorImage {
     let pixels = bgra
         .as_chunks::<4>()
         .0
@@ -337,114 +341,6 @@ fn color_image_from_bgra(bgra: &[u8], bounds: Region) -> egui::ColorImage {
 
 fn color_image(frame: &Frame) -> egui::ColorImage {
     color_image_from_bgra(&frame.bgra, frame.bounds)
-}
-
-fn bgra_patch_to_color_image(patch: edit::BlurPatch) -> egui::ColorImage {
-    let pixels = patch
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
-        .collect();
-    egui::ColorImage::new([patch.width as usize, patch.height as usize], pixels)
-}
-
-fn draft_blur_signature(shapes_hash: u64, a: (i32, i32), b: (i32, i32), kind: BlurKind) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    shapes_hash.hash(&mut hasher);
-    a.hash(&mut hasher);
-    b.hash(&mut hasher);
-    kind.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Optimized blur synchronizer: skips full-frame BGRA copy and CPU rasterization when no blur shapes exist.
-#[allow(clippy::too_many_arguments)]
-fn sync_overlay_blurs(
-    ctx: &egui::Context,
-    index: usize,
-    bounds: Region,
-    raw_bgra: &[u8],
-    committed_bgra: &mut Vec<u8>,
-    blur_patches: &mut Vec<egui::TextureHandle>,
-    shapes_hash: &mut u64,
-    draft_blur: &mut Option<(u64, egui::TextureHandle)>,
-    shapes: &[Shape],
-    draft: Option<&Shape>,
-) {
-    let has_committed_blur = shapes.iter().any(|s| matches!(s, Shape::Blur { .. }));
-    let has_draft_blur = matches!(draft, Some(Shape::Blur { .. }));
-
-    if !has_committed_blur && !has_draft_blur {
-        if !committed_bgra.is_empty() {
-            *committed_bgra = Vec::new();
-        }
-        blur_patches.clear();
-        *draft_blur = None;
-        *shapes_hash = studio::shapes_hash_value(shapes);
-        return;
-    }
-
-    let next_hash = studio::shapes_hash_value(shapes);
-    if *shapes_hash != next_hash || committed_bgra.len() != raw_bgra.len() {
-        if committed_bgra.len() != raw_bgra.len() {
-            *committed_bgra = raw_bgra.to_vec();
-        } else {
-            committed_bgra.copy_from_slice(raw_bgra);
-        }
-        let patches = edit::apply_shapes_at_1x(
-            committed_bgra,
-            bounds.width as i32,
-            bounds.height as i32,
-            (bounds.x, bounds.y),
-            shapes,
-        );
-        *blur_patches = patches
-            .into_iter()
-            .enumerate()
-            .map(|(patch_idx, patch)| {
-                ctx.load_texture(
-                    format!("screen-blur-{index}-{patch_idx}-{next_hash:016x}"),
-                    bgra_patch_to_color_image(patch),
-                    egui::TextureOptions::NEAREST,
-                )
-            })
-            .collect();
-        *shapes_hash = next_hash;
-    }
-
-    if let Some(Shape::Blur { a, b, kind }) = draft {
-        let d_hash = draft_blur_signature(next_hash, *a, *b, *kind);
-        if draft_blur.as_ref().map(|(h, _)| *h) != Some(d_hash) {
-            if let Some(patch) = edit::blur_patch_at_1x(
-                committed_bgra,
-                bounds.width as i32,
-                bounds.height as i32,
-                (bounds.x, bounds.y),
-                *a,
-                *b,
-                *kind,
-            ) {
-                let image = bgra_patch_to_color_image(patch);
-                if let Some((hash, tex)) = draft_blur {
-                    tex.set(image, egui::TextureOptions::NEAREST);
-                    *hash = d_hash;
-                } else {
-                    let tex = ctx.load_texture(
-                        format!("screen-blur-draft-{index}"),
-                        image,
-                        egui::TextureOptions::NEAREST,
-                    );
-                    *draft_blur = Some((d_hash, tex));
-                }
-            } else {
-                *draft_blur = None;
-            }
-        }
-    } else if draft_blur.is_some() {
-        *draft_blur = None;
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,15 +409,16 @@ pub struct App {
     overlay: Vec<Overlay>,
     pins: Vec<PinnedWindow>,
     next_pin_id: u64,
-    raw_frames: Vec<Frame>,
+    raw_frames: Arc<Vec<Frame>>,
+    preparing_pins: std::collections::VecDeque<thread::JoinHandle<PreparedPin>>,
     selection: Option<Region>,
     drag: DragState,
     overlay_shape_drag: Option<ShapeDrag>,
     editor: Editor,
     /// A tool (including `Tool::Select`) is armed on the capture overlay.
     editing: bool,
-    capture_at: Option<std::time::Instant>,
-    capture_ms: u128,
+    timing: Option<crate::perf::Capture>,
+    perf: crate::perf::Session,
     pub(crate) settings: bool,
     hotkey: Option<Hotkey>,
     draft: Hotkey,
@@ -543,9 +440,8 @@ pub struct App {
     scroll_updates_frames: u8,
     install_requested: bool,
     installs: Option<mpsc::Sender<(crate::update::Staged, crate::i18n::Lang)>>,
-    capture_exports: Vec<thread::JoinHandle<()>>,
+    capture_exports: Vec<thread::JoinHandle<Result<(), ()>>>,
     editor_discard: Option<ui::EditorDiscardAction>,
-    capture_after: Option<std::time::Instant>,
     restore_main_after_capture: bool,
     focus_main: bool,
     main_window_pos: Option<egui::Pos2>,
@@ -555,8 +451,10 @@ pub struct App {
     was_settings_open: bool,
     idle_power_mode: bool,
     idle_trim_frames: u8,
+    toolbar_warmed: bool,
     dxgi_idle_evict_at: Option<std::time::Instant>,
-    cached_window_hit: Option<((i32, i32), Option<Region>)>,
+    windows: Vec<Region>,
+    last_pointer: Option<((i32, i32), bool)>,
 }
 
 impl App {
@@ -584,14 +482,15 @@ impl App {
             overlay: Vec::new(),
             pins: Vec::new(),
             next_pin_id: 1,
-            raw_frames: Vec::new(),
+            raw_frames: Default::default(),
+            preparing_pins: Default::default(),
             selection: None,
             drag: DragState::Idle,
             overlay_shape_drag: None,
             editor: Editor::default(),
             editing: false,
-            capture_at: None,
-            capture_ms: 0,
+            timing: None,
+            perf: Default::default(),
             settings: false,
             hotkey: None,
             draft: config.hotkey,
@@ -615,7 +514,6 @@ impl App {
             installs: Some(installs),
             capture_exports: Vec::new(),
             editor_discard: None,
-            capture_after: None,
             restore_main_after_capture: false,
             focus_main: false,
             main_window_pos: None,
@@ -625,8 +523,10 @@ impl App {
             was_settings_open: false,
             idle_power_mode: false,
             idle_trim_frames: 1,
+            toolbar_warmed: false,
             dxgi_idle_evict_at: None,
-            cached_window_hit: None,
+            windows: Vec::new(),
+            last_pointer: None,
         })
     }
 
@@ -650,37 +550,28 @@ impl App {
         }
     }
 
-    fn window_at_cached(&mut self, pt: (i32, i32)) -> Option<Region> {
-        if let Some((cached_pt, cached_win)) = self.cached_window_hit
-            && cached_pt == pt
-        {
-            return cached_win;
-        }
-        let win = crate::native::window_at(pt);
-        self.cached_window_hit = Some((pt, win));
-        win
-    }
-
     fn cancel(&mut self) {
+        if self.pending || !self.overlay.is_empty() {
+            self.perf.end_capture();
+        }
         if matches!(self.editor_discard, Some(ui::EditorDiscardAction::Capture)) {
             self.editor_discard = None;
         }
         self.cancel_hotkey_recording();
-        self.capture_after = None;
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
         let had_overlay = !self.overlay.is_empty() || !self.raw_frames.is_empty();
         self.overlay.clear();
         self.overlay.shrink_to_fit();
-        self.raw_frames.clear();
-        self.raw_frames.shrink_to_fit();
-        self.cached_window_hit = None;
+        self.raw_frames = Default::default();
+        self.windows.clear();
+        self.last_pointer = None;
         self.selection = None;
         self.drag = DragState::Idle;
         self.overlay_shape_drag = None;
         self.editor = Editor::default();
         self.editing = false;
-        self.capture_at = None;
+        self.timing = None;
         if had_overlay {
             self.idle_trim_frames = self.idle_trim_frames.max(2);
         }
@@ -698,6 +589,10 @@ impl App {
         self.page = Page::Editor;
         self.focus_main = true;
         ui::request_editor_action(self, ui::EditorDiscardAction::Capture, ctx);
+        self.suspend_overlays();
+    }
+
+    fn suspend_overlays(&mut self) {
         // The overlay viewports are suspended while Studio asks for confirmation.
         // Recreate their native bindings if the user returns to the selection.
         for overlay in &mut self.overlay {
@@ -716,7 +611,7 @@ impl App {
         let composed = Frame::compose(&self.raw_frames, selection);
         let mut shapes = std::mem::take(&mut self.editor.shapes);
         let next_num = self.editor.next_number;
-        for sh in &mut shapes {
+        for sh in shapes.iter_mut() {
             edit::translate_shape(sh, -selection.x, -selection.y);
         }
         self.restore_main_after_capture = false;
@@ -724,7 +619,7 @@ impl App {
         self.studio.load_captured_bgra(
             composed.bgra,
             [composed.bounds.width, composed.bounds.height],
-            shapes,
+            std::mem::take(&mut *shapes),
             next_num,
             &self.config,
             ctx,
@@ -732,35 +627,28 @@ impl App {
     }
 
     /// Pin an arbitrary BGRA image onto the desktop as a frameless, draggable always-on-top window.
-    pub(crate) fn pin_image(
-        &mut self,
-        bgra: Vec<u8>,
-        width: u32,
-        height: u32,
-        initial_bounds: Region,
-        initial_zoom: f32,
-        ctx: &egui::Context,
-    ) {
+    fn pin_image(&mut self, pin: PreparedPin, ctx: &egui::Context) {
+        let PreparedPin {
+            frame,
+            image,
+            bounds: initial_bounds,
+            zoom: initial_zoom,
+        } = pin;
+        let Region { width, height, .. } = frame.bounds;
+        let bgra = frame.bgra;
         if width < 2 || height < 2 || bgra.len() < (width as usize) * (height as usize) * 4 {
             return;
         }
         let id = self.next_pin_id;
         self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
         let title = format!("xscreen · Pin #{id}");
-        let img_bounds = Region {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let image = color_image_from_bgra(&bgra, img_bounds);
         let texture = ctx.load_texture(format!("pin-{id}"), image, egui::TextureOptions::LINEAR);
         self.pins.push(PinnedWindow {
             id,
             title,
             width,
             height,
-            bgra,
+            bgra: Arc::new(bgra),
             texture,
             initial_bounds,
             zoom: initial_zoom.clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM),
@@ -775,29 +663,51 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Pin the active capture selection (with baked annotations) at its exact desktop location.
+    fn image_job_available(&mut self) -> bool {
+        if self.preparing_pins.len() + self.capture_exports.len() < 3 {
+            return true;
+        }
+        self.error = Some(Strings::new(self.config.lang).queue_full().into());
+        self.native.error();
+        false
+    }
+
+    fn prepare_pin(
+        &mut self,
+        snapshot: studio::Snapshot,
+        bounds: Region,
+        zoom: f32,
+        ctx: &egui::Context,
+    ) {
+        self.preparing_pins.push_back(thread::spawn(move || {
+            let frame = snapshot.render();
+            let image = color_image(&frame);
+            PreparedPin {
+                frame,
+                image,
+                bounds,
+                zoom,
+            }
+        }));
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
     fn pin_selection(&mut self, ctx: &egui::Context) {
-        let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
+        let Some(snapshot) = self.selection_snapshot() else {
             return;
         };
-        self.editor.commit_text();
-        let mut composed = Frame::compose(&self.raw_frames, selection);
-        edit::bake(&mut composed.bgra, selection, &self.editor.shapes);
+        let bounds = snapshot.bounds;
+        self.prepare_pin(snapshot, bounds, 1.0, ctx);
         self.restore_main_after_capture = false;
         self.cancel();
-        self.pin_image(
-            composed.bgra,
-            composed.bounds.width,
-            composed.bounds.height,
-            selection,
-            1.0,
-            ctx,
-        );
     }
 
     /// Pin the flattened Studio Editor image onto the desktop as an always-on-top floating window.
     pub(crate) fn pin_studio_image(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.studio.bake_flattened() else {
+        if !self.image_job_available() {
+            return;
+        }
+        let Some(frame) = self.studio.snapshot() else {
             return;
         };
         let anchor = crate::native::cursor_pos();
@@ -806,32 +716,29 @@ impl App {
             frame.bounds.width,
             frame.bounds.height,
             work_area,
-            self.pins.len(),
+            self.pins.len() + self.preparing_pins.len(),
         );
-        self.pin_image(
-            frame.bgra,
-            frame.bounds.width,
-            frame.bounds.height,
-            bounds,
-            zoom,
-            ctx,
-        );
+        self.prepare_pin(frame, bounds, zoom, ctx);
     }
 
-    fn export_pin_bgra(&mut self, bgra: Vec<u8>, width: u32, height: u32, target: Export) {
-        let frame = Frame {
+    fn export_pin_bgra(&mut self, bgra: Arc<Vec<u8>>, width: u32, height: u32, target: Export) {
+        if !self.image_job_available() {
+            return;
+        }
+        let frame = studio::Snapshot {
             bounds: Region {
                 x: 0,
                 y: 0,
                 width,
                 height,
             },
-            bgra,
+            source: studio::Source::Image(bgra),
+            shapes: Default::default(),
         };
         self.export_frame(frame, target);
     }
 
-    fn export_frame(&mut self, frame: Frame, target: Export) {
+    fn export_frame(&mut self, snapshot: studio::Snapshot, target: Export) {
         let copy_png = self.config.copy_png;
         let folder = if target == Export::Copy {
             None
@@ -841,6 +748,7 @@ impl App {
         let native = self.native.hwnd_bits();
         let s = Strings::new(self.config.lang);
         self.capture_exports.push(thread::spawn(move || {
+            let frame = snapshot.render();
             let mut pending = target;
             loop {
                 let failed = pending.attempt(&frame, folder.as_deref(), copy_png, |png| {
@@ -853,7 +761,7 @@ impl App {
                         Export::Both => crate::native::COPIED_AND_SAVED,
                     };
                     Native::post(native, message);
-                    break;
+                    return Ok(());
                 };
                 if pending == Export::Both && failed == Export::Copy {
                     Native::post(native, crate::native::SAVED);
@@ -866,24 +774,123 @@ impl App {
                     Export::Both => s.export_failed(),
                 };
                 if !crate::native::retry_export(message) {
-                    break;
+                    return Err(());
                 }
                 pending = failed;
             }
         }));
     }
 
-    fn export_selection(&mut self, target: Export) {
-        let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
-            self.cancel();
-            return;
-        };
+    fn selection_snapshot(&mut self) -> Option<studio::Snapshot> {
+        if !self.image_job_available() {
+            return None;
+        }
+        let selection = self.selection.filter(|s| s.width >= 8 && s.height >= 8)?;
         self.editor.commit_text();
         self.editor.commit();
-        let mut composed = Frame::compose(&self.raw_frames, selection);
-        edit::bake(&mut composed.bgra, selection, &self.editor.shapes);
-        self.cancel();
-        self.export_frame(composed, target);
+        Some(studio::Snapshot {
+            source: studio::Source::Desktop(self.raw_frames.clone()),
+            bounds: selection,
+            shapes: self.editor.shapes.clone(),
+        })
+    }
+
+    fn export_selection(&mut self, target: Export) {
+        if let Some(frame) = self.selection_snapshot() {
+            self.export_frame(frame, target);
+            self.cancel();
+        }
+    }
+
+    fn quitting(&self) -> bool {
+        matches!(
+            self.editor_discard,
+            Some(ui::EditorDiscardAction::Quit | ui::EditorDiscardAction::QuitCapture)
+        )
+    }
+
+    fn work_pending(&self) -> bool {
+        self.studio.saving
+            || self.studio.loading
+            || self.studio.pending_copies != 0
+            || self.album.copying
+            || self.album.deleting()
+            || !self.capture_exports.is_empty()
+            || !self.preparing_pins.is_empty()
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.cancel_hotkey_recording();
+        self.focus_main = true;
+        if self.editor_discard.is_some() {
+            return;
+        }
+        self.album.cancel_delete();
+        self.studio.editor.commit_text();
+        self.studio.editor.commit();
+        self.studio.shape_drag = None;
+        self.editor.commit_text();
+        self.editor.commit();
+        self.overlay_shape_drag = None;
+        self.suspend_overlays();
+        self.editor_discard = Some(if !self.editor.shapes.is_empty() {
+            ui::EditorDiscardAction::QuitCapture
+        } else {
+            ui::EditorDiscardAction::Quit
+        });
+        ctx.request_repaint();
+    }
+
+    fn cancel_quit(&mut self, ctx: &egui::Context) {
+        self.editor_discard = None;
+        if !self.overlay.is_empty() {
+            self.settings = false;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Return true while a progress or confirmation dialog is needed. The root
+    /// viewport must keep polling even when Studio was hidden at tray exit.
+    fn advance_quit(&mut self, ctx: &egui::Context) -> bool {
+        if self.work_pending() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        } else if matches!(self.editor_discard, Some(ui::EditorDiscardAction::Quit))
+            && !self.studio.is_modified()
+        {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            return false;
+        }
+        self.settings = true;
+        self.page = Page::Editor;
+        true
+    }
+
+    fn collect_exports(&mut self, ctx: &egui::Context) {
+        let mut failed = false;
+        while self
+            .preparing_pins
+            .front()
+            .is_some_and(|job| job.is_finished())
+        {
+            match self.preparing_pins.pop_front().unwrap().join() {
+                Ok(pin) => self.pin_image(pin, ctx),
+                Err(_) => failed = true,
+            }
+        }
+        if !self.preparing_pins.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+        for i in (0..self.capture_exports.len()).rev() {
+            if self.capture_exports[i].is_finished() {
+                let worker = self.capture_exports.swap_remove(i);
+                failed |= !matches!(worker.join(), Ok(Ok(())));
+            }
+        }
+        if failed && self.quitting() {
+            self.error = Some(Strings::new(self.config.lang).exit_cancelled().into());
+            self.settings = true;
+            self.cancel_quit(ctx);
+        }
     }
 
     fn can_install_update(&self) -> bool {
@@ -892,36 +899,39 @@ impl App {
             && self.studio.editor.text_at.is_none()
             && !self.studio.crop_mode
             && self.studio.shape_drag.is_none()
-            && !self.studio.saving
-            && !self.studio.loading
+            && !self.work_pending()
             && !self.pending
-            && self.capture_after.is_none()
             && self.overlay.is_empty()
-            && self
-                .capture_exports
-                .iter()
-                .all(|thread| thread.is_finished())
     }
 
     fn toggle(&mut self, ctx: &egui::Context) {
-        if self.editor_discard.is_some() {
+        self.toggle_at(ctx, Instant::now());
+    }
+
+    fn toggle_at(&mut self, ctx: &egui::Context, requested: Instant) {
+        if self.editor_discard.is_some()
+            || (self.settings && self.page == Page::Album && self.album.deletion.is_some())
+        {
             self.focus_main = true;
             return;
         }
         self.cancel_hotkey_recording();
-        if self.capture_after.is_some() || self.pending || !self.overlay.is_empty() {
+        if self.pending || !self.overlay.is_empty() {
             self.cancel();
             return;
         }
-        if self.settings {
+        let studio = self.settings;
+        let mut timing = self.perf.capture(requested, studio);
+        let studio_handle = if studio {
             self.restore_main_after_capture = true;
             self.settings = false;
-            self.capture_after =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(180));
-            ctx.request_repaint();
-            return;
-        }
-        self.settings = false;
+            self.focus_main = false;
+            ctx.request_repaint_of(ViewportId::ROOT);
+            crate::native::hide_studio()
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_millis(180);
         self.pending = true;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -929,8 +939,11 @@ impl App {
         let ctx = ctx.clone();
         let include_cursor = self.config.include_cursor;
         thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let capture = || -> Result<Vec<CapturedScreen>, String> {
+            let capture = || -> Result<FrozenDesktop, String> {
+                if studio && !crate::native::wait_for_desktop(studio_handle, deadline) {
+                    return Err("Studio is still visible".into());
+                }
+                timing.start = Instant::now();
                 let cursor = if include_cursor {
                     CursorSnapshot::capture().map_err(|e| e.to_string())?
                 } else {
@@ -941,7 +954,8 @@ impl App {
                 if monitors.is_empty() {
                     return Err("No active display.".into());
                 }
-                let frames = thread::scope(|scope| {
+                let (frames, windows) = thread::scope(|scope| {
+                    let windows = scope.spawn(crate::native::capture_windows);
                     let workers: Vec<_> = monitors
                         .iter()
                         .map(|monitor| scope.spawn(move || DesktopCapture.frame(monitor)))
@@ -955,14 +969,16 @@ impl App {
                                 .map_err(|e| e.to_string())
                         })
                         .collect::<Result<Vec<_>, String>>()
+                        .map(|frames| (frames, windows.join().unwrap_or_default()))
                 })?;
+                timing.acquired = Instant::now();
                 let current = backend.monitors().map_err(|e| e.to_string())?;
                 if monitors.iter().map(|m| m.bounds).collect::<Vec<_>>()
                     != current.iter().map(|m| m.bounds).collect::<Vec<_>>()
                 {
                     return Err("Display layout changed during capture. Try again.".into());
                 }
-                frames
+                let screens = frames
                     .into_iter()
                     .map(|mut frame| {
                         if let Some(layer) =
@@ -981,19 +997,15 @@ impl App {
                             }
                         }
                         let image = color_image(&frame);
-                        Ok(CapturedScreen { frame, image })
+                        CapturedScreen { frame, image }
                     })
-                    .collect()
+                    .collect();
+                timing.converted = Instant::now();
+                Ok(FrozenDesktop { screens, windows, timing })
             };
-            let capture = capture().map(|screens| {
-                let capture_ms = started.elapsed().as_millis();
-                if capture_ms > 100 {
-                    tracing::error!(capture_ms, "capture missed the 100 ms target");
-                }
-                (screens, capture_ms)
-            });
+            let capture = capture();
             let _ = sender.send((generation, capture));
-            ctx.request_repaint();
+            ctx.request_repaint_of(ViewportId::ROOT);
         });
     }
 
@@ -1122,6 +1134,7 @@ impl App {
             builder = builder.with_position(pos);
         }
         ctx.show_viewport_immediate(settings_id(), builder, |ctx, _| {
+            self.perf.input(ctx);
             let (outer, minimized) =
                 ctx.input(|i| (i.viewport().outer_rect, i.viewport().minimized));
             if let Some(rect) = outer
@@ -1136,7 +1149,9 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 }
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
-                self.album.refresh(self.config.save_folder(), ctx, true);
+                if !self.quitting() && self.page == Page::Album {
+                    self.album.refresh(self.config.save_folder(), ctx, false);
+                }
             }
             if self.applied_window_theme != Some(self.config.light_theme) {
                 ctx.send_viewport_cmd(ViewportCommand::SetTheme(if self.config.light_theme {
@@ -1149,9 +1164,12 @@ impl App {
             if ctx.input(|i| i.viewport().close_requested()) {
                 close = true;
             }
-            ui::show(self, ctx);
+            if !close {
+                ui::show(self, ctx);
+            }
         });
-        if want_focus {
+        self.perf.painted(ctx);
+        if want_focus && self.settings {
             self.focus_main = false;
             if !close {
                 crate::native::focus_main_window();
@@ -1161,6 +1179,7 @@ impl App {
             self.cancel_hotkey_recording();
             self.settings = false;
             self.editor_discard = None;
+            self.album.cancel_delete();
             ctx.request_repaint();
         }
     }
@@ -1211,6 +1230,7 @@ impl App {
 
             let mut resized = false;
             ctx.show_viewport_immediate(pin_id(pin.id), builder, |viewport_ctx, _| {
+                self.perf.input(viewport_ctx);
                 if pin.applied_theme != Some(light_theme) {
                     viewport_ctx.set_visuals(capture_visuals(palette));
                     viewport_ctx.style_mut(|style| {
@@ -1253,14 +1273,14 @@ impl App {
                     if viewport_ctx.input(|i| {
                         i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)
                     }) {
-                        let next = step_pin_zoom(pin.zoom, 1.0);
+                        let next = step_pin_zoom(pin.zoom, 120.0);
                         if (next - pin.zoom).abs() > 1e-4 {
                             pin.zoom = next;
                             resized = true;
                         }
                     }
                     if viewport_ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-                        let next = step_pin_zoom(pin.zoom, -1.0);
+                        let next = step_pin_zoom(pin.zoom, -120.0);
                         if (next - pin.zoom).abs() > 1e-4 {
                             pin.zoom = next;
                             resized = true;
@@ -1283,7 +1303,17 @@ impl App {
                             pin.opacity = (pin.opacity + delta).clamp(PIN_MIN_OPACITY, 1.0);
                         } else {
                             let next = step_pin_zoom(pin.zoom, scroll_y);
-                            if (next - pin.zoom).abs() > 1e-4 {
+                            if next != pin.zoom {
+                                if let Some((origin, cursor)) = viewport_ctx.input(|i| {
+                                    Some((i.viewport().outer_rect?.min, i.pointer.hover_pos()?))
+                                }) {
+                                    let ppp = viewport_ctx.pixels_per_point();
+                                    let before = pin_logical_size(pin.width, pin.height, pin.zoom, ppp);
+                                    let after = pin_logical_size(pin.width, pin.height, next, ppp);
+                                    viewport_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
+                                        origin + cursor.to_vec2() * (egui::Vec2::splat(1.0) - after / before),
+                                    ));
+                                }
                                 pin.zoom = next;
                                 resized = true;
                             }
@@ -1532,6 +1562,7 @@ impl App {
                 }
             });
 
+            self.perf.painted(ctx);
             if !pin.placed {
                 let _ = crate::native::place_pin_window(
                     &pin.title,
@@ -1579,7 +1610,7 @@ impl App {
             && self.overlay.is_empty()
             && let Some(pin) = self.pins.iter().find(|p| p.id == id)
         {
-            let action = ui::EditorDiscardAction::Pin(pin.bgra.clone(), [pin.width, pin.height]);
+            let action = ui::EditorDiscardAction::Pin((*pin.bgra).clone(), [pin.width, pin.height]);
             self.settings = true;
             self.page = Page::Editor;
             self.focus_main = true;
@@ -1608,12 +1639,20 @@ impl eframe::App for App {
             return; // Restart committed. Ignore queued capture and tray events during shutdown.
         }
         self.poll_updates(ctx);
-        self.capture_exports.retain(|thread| !thread.is_finished());
         while let Ok(event) = self.events.try_recv() {
+            if self.quitting()
+                && matches!(
+                    event,
+                    Event::Activate | Event::Toggle(_) | Event::Settings | Event::Album | Event::Editor
+                )
+            {
+                self.focus_main = true;
+                continue;
+            }
             match event {
                 Event::Activate => {
                     self.restore_main_after_capture = false;
-                    if self.capture_after.is_some() || self.pending || !self.overlay.is_empty() {
+                    if self.pending || !self.overlay.is_empty() {
                         self.cancel();
                     }
                     if !self.settings {
@@ -1627,7 +1666,7 @@ impl eframe::App for App {
                     self.focus_main = true;
                     ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Focus);
                 }
-                Event::Toggle => self.toggle(ctx),
+                Event::Toggle(at) => self.toggle_at(ctx, at),
                 Event::Cancel => self.cancel(),
                 Event::Settings => {
                     self.cancel();
@@ -1660,13 +1699,10 @@ impl eframe::App for App {
                 }
                 Event::CaptureSaved => {
                     if self.settings {
-                        self.album.refresh(self.config.save_folder(), ctx, true);
+                        self.album.refresh_after_write(self.config.save_folder(), ctx);
                     }
                 }
-                Event::Quit => {
-                    self.cancel_hotkey_recording();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+                Event::Quit => self.request_quit(ctx),
                 Event::Hotkey(hotkey) => {
                     self.hotkey = hotkey;
                     if let Some(hk) = hotkey {
@@ -1687,18 +1723,53 @@ impl eframe::App for App {
                 }
             }
         }
+        self.collect_exports(ctx);
+        // A closed Studio has no viewport to consume worker completions.
+        // Drain stale decodes and pending saves even when only the tray exists.
+        if !self.settings && !self.restore_main_after_capture && !self.quitting() {
+            let s = Strings::new(self.config.lang);
+            if self.album.jobs() > 0 {
+                self.album.poll(ctx, &s);
+            }
+            if self.studio.jobs() > 0 {
+                let outcome = self.studio.poll(ctx, &s);
+                if let Some(path) = outcome.invalidate_album_path {
+                    self.album.invalidate_path(&path);
+                }
+                if self.studio.jobs() == 0 {
+                    self.studio.release_idle_memory();
+                    self.idle_trim_frames = 2;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let jobs = self.album.jobs()
+            + self.capture_exports.len()
+            + self.preparing_pins.len()
+            + self.studio.jobs()
+            + self.pending as usize;
+        self.perf.active(
+            self.settings || jobs > 0 || !self.overlay.is_empty() || !self.pins.is_empty(),
+            jobs,
+        );
+        if self.quitting() {
+            self.pins_ui(ctx);
+            if self.advance_quit(ctx) {
+                self.was_settings_open = true;
+                self.settings_ui(ctx);
+            }
+            return;
+        }
         while let Ok((generation, frame)) = self.frames.try_recv() {
             if generation != self.generation {
                 continue;
             }
             self.pending = false;
             match frame {
-                Ok((screens, capture_ms)) => {
-                    self.capture_at = Some(std::time::Instant::now());
-                    self.capture_ms = capture_ms;
+                Ok(FrozenDesktop { screens, windows, mut timing }) => {
+                    timing.received = Instant::now();
                     let mut raw_frames = Vec::with_capacity(screens.len());
                     let mut overlays = Vec::with_capacity(screens.len());
-                    let initial_hash = studio::shapes_hash_value(&[]);
                     for (index, screen) in screens.into_iter().enumerate() {
                         let CapturedScreen { frame, image } = screen;
                         let bounds = frame.bounds;
@@ -1711,19 +1782,18 @@ impl eframe::App for App {
                                 egui::TextureOptions::NEAREST,
                             ),
                             // Lazy allocation: only populated if user actually uses Blur tool!
-                            committed_bgra: Vec::new(),
-                            blur_patches: Vec::new(),
-                            shapes_hash: initial_hash,
-                            draft_blur: None,
+                            blurs: Default::default(),
                             shown: false,
                             fitted_cursor: None,
                             applied_theme: None,
                             hwnd_bits: None,
                         });
                     }
-                    self.raw_frames = raw_frames;
+                    self.raw_frames = Arc::new(raw_frames);
+                    timing.queued = Instant::now();
                     self.overlay = overlays;
-                    self.cached_window_hit = None;
+                    self.windows = windows;
+                    self.timing = Some(timing);
                     self.selection = None;
                     self.drag = DragState::Idle;
                     self.overlay_shape_drag = None;
@@ -1735,14 +1805,6 @@ impl eframe::App for App {
                     self.cancel();
                     self.native.error();
                 }
-            }
-        }
-        if let Some(at) = self.capture_after {
-            if std::time::Instant::now() >= at {
-                self.capture_after = None;
-                self.toggle(ctx);
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(30));
             }
         }
         if self.settings {
@@ -1799,22 +1861,23 @@ impl eframe::App for App {
                 crate::native::set_idle_power_mode(false);
             }
             let cursor_phys = crate::native::cursor_pos();
-            let need_snap_win = !matches!(self.drag, DragState::Idle);
-            let cached_win = if need_snap_win {
-                cursor_phys.and_then(|pt| self.window_at_cached(pt))
-            } else {
-                None
-            };
+            let free = crate::native::free_selection();
+            let pointer = cursor_phys.map(|pt| (pt, free));
+            let changed = self.last_pointer != pointer;
+            self.last_pointer = pointer;
+            let cached_win = cursor_phys.and_then(|pt| crate::native::window_at(&self.windows, pt));
 
             let mut targets_x = Vec::with_capacity(self.overlay.len() * 2 + 2);
             let mut targets_y = Vec::with_capacity(self.overlay.len() * 2 + 2);
-            for ov in &self.overlay {
-                targets_x.push(ov.bounds.x);
-                targets_x.push(ov.bounds.x + ov.bounds.width as i32);
-                targets_y.push(ov.bounds.y);
-                targets_y.push(ov.bounds.y + ov.bounds.height as i32);
+            if !free {
+                for ov in &self.overlay {
+                    targets_x.push(ov.bounds.x);
+                    targets_x.push(ov.bounds.x + ov.bounds.width as i32);
+                    targets_y.push(ov.bounds.y);
+                    targets_y.push(ov.bounds.y + ov.bounds.height as i32);
+                }
             }
-            if let Some(win) = cached_win {
+            if !free && let Some(win) = cached_win {
                 targets_x.push(win.x);
                 targets_x.push(win.x + win.width as i32);
                 targets_y.push(win.y);
@@ -1830,37 +1893,11 @@ impl eframe::App for App {
                 (0, 0)
             };
 
-            if let Some(started) = self.capture_at.take() {
-                let capture_ms = self.capture_ms;
-                let overlay_ms = capture_ms + started.elapsed().as_millis();
-                if overlay_ms > 150 {
-                    tracing::error!(
-                        capture_ms,
-                        overlay_ms,
-                        "overlay first frame missed the 150 ms target"
-                    );
-                }
-            }
-
             let i18n = Strings::new(self.config.lang);
             let clip_selection = |selection| {
                 clip_capture_selection(selection, self.raw_frames.iter().map(|frame| frame.bounds))
             };
-            let mut cached_window_hit = self.cached_window_hit;
-            let mut lookup_window = |pt: (i32, i32)| -> Option<Region> {
-                let window = if let Some((cached_pt, cached_w)) = cached_window_hit
-                    && cached_pt == pt
-                {
-                    cached_w
-                } else {
-                    let window = crate::native::window_at(pt);
-                    cached_window_hit = Some((pt, window));
-                    window
-                };
-                window
-                    .and_then(clip_selection)
-                    .filter(|region| region.width >= 8 && region.height >= 8)
-            };
+            let window = cached_win.and_then(clip_selection).filter(|r| r.width >= 8 && r.height >= 8);
 
             let toolbar_monitor = self
                 .selection
@@ -1875,14 +1912,13 @@ impl eframe::App for App {
             let bar_h_key = bar_entries_key(&bar_h_entries);
             let bar_v_key = bar_entries_key(&bar_v_entries);
 
+            let mut all_visible = true;
+            let monitor_count = self.overlay.len();
             for (index, overlay) in self.overlay.iter_mut().enumerate() {
                 let Overlay {
                     bounds,
                     texture,
-                    committed_bgra,
-                    blur_patches,
-                    shapes_hash,
-                    draft_blur,
+                    blurs,
                     shown,
                     fitted_cursor,
                     applied_theme,
@@ -1908,18 +1944,13 @@ impl eframe::App for App {
                         .with_window_level(egui::WindowLevel::AlwaysOnTop)
                         .with_visible(false),
                     |viewport_ctx, _| {
+                        self.perf.input(viewport_ctx);
                         let text_layout = edit::TextLayout {
                             ctx: viewport_ctx,
                             px_to_ui: 1.0 / scale,
                         };
                         let popup_was_open = egui::Popup::is_any_open(viewport_ctx);
                         let focused = viewport_ctx.input(|i| i.focused);
-                        let active_interaction = !matches!(self.drag, DragState::Idle)
-                            || self.editor.draft.is_some()
-                            || self.overlay_shape_drag.is_some();
-                        if !focused && active_interaction {
-                            viewport_ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                        }
                         let palette = capture_palette(self.config.light_theme);
                         if *applied_theme != Some(self.config.light_theme) {
                             viewport_ctx.set_visuals(capture_visuals(palette));
@@ -2087,10 +2118,13 @@ impl eframe::App for App {
 
                         // Right-click any drawn shape on overlay to select it immediately!
                         let hit_tol = (6.5 * scale).max(4.0);
+                        let hovered_obj = if is_inside_sel && (secondary_clicked || (self.editing
+                            && self.editor.tool == Tool::Select && self.overlay_shape_drag.is_none())) {
+                            self.editor.shapes.hit((cx,cy), hit_tol, text_layout)
+                        } else { None };
                         if secondary_clicked
                             && is_inside_sel
-                            && let Some(hit_idx) =
-                                edit::hit_shape(&self.editor.shapes, (cx, cy), hit_tol, text_layout)
+                            && let Some(hit_idx) = hovered_obj
                         {
                             self.editor.commit_text();
                             self.editor.select_tool(Tool::Select);
@@ -2110,8 +2144,6 @@ impl eframe::App for App {
                                     text_layout,
                                 )
                             });
-                        let hovered_obj =
-                            edit::hit_shape(&self.editor.shapes, (cx, cy), hit_tol, text_layout);
 
                         if let Some(oh) = hovered_obj_handle {
                             viewport_ctx.set_cursor_icon(studio::cursor_for_shape_handle(oh));
@@ -2181,7 +2213,7 @@ impl eframe::App for App {
                                     self.editing = false;
                                     self.drag = DragState::Resizing {
                                         handle,
-                                        start_mouse: (snapped_x, snapped_y),
+                                        start_mouse: (cx, cy),
                                         origin,
                                     };
                                 }
@@ -2225,14 +2257,14 @@ impl eframe::App for App {
                                     _ => {}
                                 }
                             } else if alt {
-                                if let Some(win) = lookup_window((cx, cy)) {
+                                if let Some(win) = window {
                                     self.selection = Some(win);
                                     self.drag = DragState::Idle;
                                     self.editing = false;
                                 }
                             } else if is_inside_sel {
                                 self.drag = DragState::Moving {
-                                    start_mouse: (snapped_x, snapped_y),
+                                    start_mouse: (cx, cy),
                                     origin: self.selection.unwrap(),
                                 };
                             } else {
@@ -2261,14 +2293,15 @@ impl eframe::App for App {
                         }
                     }
 
-                    if self.editing && primary_down && self.editor.draft.is_some() {
+                    let drag_input = primary_released || (primary_down && (changed || primary_pressed));
+                    if self.editing && drag_input && self.editor.draft.is_some() {
                         if let Some((cx, cy)) = cursor_phys {
                             self.editor.extend_with_shift((cx, cy), shift);
                         }
                         viewport_ctx.request_repaint();
                     }
 
-                    if primary_down
+                    if drag_input
                         && let Some(sd) = &mut self.overlay_shape_drag
                         && let Some((cx, cy)) = cursor_phys
                     {
@@ -2383,7 +2416,7 @@ impl eframe::App for App {
                         viewport_ctx.request_repaint();
                     }
 
-                    if (primary_down || primary_released)
+                    if drag_input
                         && let DragState::Creating {
                             start,
                             start_cursor,
@@ -2398,8 +2431,8 @@ impl eframe::App for App {
                                 .filter(|region| region.width >= 8 && region.height >= 8);
                         }
                         viewport_ctx.request_repaint();
-                    } else if (primary_down || primary_released)
-                        && cursor_phys.is_some()
+                    } else if drag_input
+                        && let Some((cx, cy)) = cursor_phys
                         && !matches!(self.drag, DragState::Idle)
                         && !self.editing
                     {
@@ -2409,11 +2442,9 @@ impl eframe::App for App {
                                 start_mouse,
                                 origin,
                             } => {
-                                let dx = snapped_x - start_mouse.0;
-                                let dy = snapped_y - start_mouse.1;
                                 self.selection = clip_selection(Region {
-                                    x: origin.x + dx,
-                                    y: origin.y + dy,
+                                    x: if cx == start_mouse.0 { origin.x } else { crate::native::snap_edge(origin.x + cx - start_mouse.0, origin.width, &targets_x) },
+                                    y: if cy == start_mouse.1 { origin.y } else { crate::native::snap_edge(origin.y + cy - start_mouse.1, origin.height, &targets_y) },
                                     width: origin.width,
                                     height: origin.height,
                                 });
@@ -2423,8 +2454,8 @@ impl eframe::App for App {
                                 start_mouse,
                                 origin,
                             } => {
-                                let dx = snapped_x - start_mouse.0;
-                                let dy = snapped_y - start_mouse.1;
+                                let dx = cx - start_mouse.0;
+                                let dy = cy - start_mouse.1;
                                 let mut l = origin.x;
                                 let mut r = origin.x + origin.width as i32;
                                 let mut t = origin.y;
@@ -2451,6 +2482,10 @@ impl eframe::App for App {
                                     }
                                     Handle::Left => l += dx,
                                 }
+                                if l != origin.x { l = crate::native::snap_value(l, &targets_x, 6); }
+                                if r != origin.x + origin.width as i32 { r = crate::native::snap_value(r, &targets_x, 6); }
+                                if t != origin.y { t = crate::native::snap_value(t, &targets_y, 6); }
+                                if b != origin.y + origin.height as i32 { b = crate::native::snap_value(b, &targets_y, 6); }
                                 self.selection = clip_selection(edit::norm_rect((l, t), (r, b)));
                             }
                             DragState::Idle | DragState::Creating { .. } => {}
@@ -2464,12 +2499,11 @@ impl eframe::App for App {
 
                     if primary_released && !matches!(self.drag, DragState::Idle) {
                         match self.drag {
-                            DragState::Creating { preview, .. } => {
-                                if let Some(region) = preview {
-                                    self.selection = Some(region);
-                                    self.editing = false;
-                                }
+                            DragState::Creating { preview: Some(region), .. } => {
+                                self.selection = Some(region);
+                                self.editing = false;
                             }
+                            DragState::Creating { preview: None, .. } => {}
                             _ if self.selection.is_some_and(|s| s.width < 8 || s.height < 8) => {
                                 self.selection = None;
                                 self.editing = false;
@@ -2481,24 +2515,13 @@ impl eframe::App for App {
                     }
 
                     if let Some(raw_frame) = self.raw_frames.get(index) {
-                        sync_overlay_blurs(
-                            viewport_ctx,
-                            index,
-                            *bounds,
-                            &raw_frame.bgra,
-                            committed_bgra,
-                            blur_patches,
-                            shapes_hash,
-                            draft_blur,
-                            &self.editor.shapes,
-                            self.editor.draft.as_ref(),
-                        );
+                        blurs.sync(viewport_ctx, *bounds, &raw_frame.bgra, &self.editor, true);
                     }
 
                     let active_selection = match self.drag {
                         DragState::Creating { preview, .. } => preview.or(self.selection),
                         DragState::Idle if alt => {
-                            cursor_phys.and_then(&mut lookup_window).or(self.selection)
+                            window.or(self.selection)
                         }
                         _ => self.selection,
                     };
@@ -2518,6 +2541,7 @@ impl eframe::App for App {
                         && !alt
                         && toolbar_monitor == Some(index)
                     {
+                        self.perf.toolbar();
                         self.selection
                             .filter(|s| s.width >= 8 && s.height >= 8)
                             .map(|sel| {
@@ -2575,6 +2599,9 @@ impl eframe::App for App {
                                     bounds.height as f32 / scale,
                                 ),
                             );
+                            if index == 0 && let Some(timing) = &mut self.timing {
+                                timing.mark_upload(ui.painter(), screen_rect);
+                            }
                             ui.painter().image(
                                 texture.id(),
                                 screen_rect,
@@ -2758,11 +2785,8 @@ impl eframe::App for App {
                                 bounds,
                                 egui::Pos2::ZERO,
                                 1.0 / scale,
-                                &self.editor.shapes,
-                                self.editor.editing_text_index,
-                                self.editor.draft.as_ref(),
-                                blur_patches,
-                                draft_blur.as_ref().map(|(_, t)| t),
+                                &self.editor,
+                                blurs,
                             );
 
                             if let Some(Shape::Blur { a, b, .. }) = &self.editor.draft
@@ -3117,6 +3141,9 @@ impl eframe::App for App {
                     }
                 },
             );
+                if index + 1 == monitor_count && let Some(timing) = &mut self.timing {
+                    timing.uploaded.get_or_insert_with(Instant::now);
+                }
                 if !*shown || *fitted_cursor != Some(want_precision_cursor) {
                     if let Err(error) =
                         crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
@@ -3131,6 +3158,9 @@ impl eframe::App for App {
                 if hwnd_bits.is_none() {
                     *hwnd_bits = crate::native::attach_paste_shortcut_hook(&title, ctx);
                 }
+                if self.timing.is_some() && !close && !crate::native::reveal_overlay(&title, !*shown) {
+                    all_visible = false;
+                }
                 if !*shown {
                     *shown = true;
                     ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
@@ -3140,7 +3170,18 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
             }
-            self.cached_window_hit = cached_window_hit;
+            self.perf.painted(ctx);
+            if let Some(timing) = &mut self.timing {
+                if all_visible && !close {
+                    let bytes = self.raw_frames.iter().map(|f| f.bgra.len()).sum();
+                    self.perf.visible(self.timing.take().unwrap(), self.overlay.len(), bytes, self.windows.len());
+                } else if timing.received.elapsed() < Duration::from_secs(2) {
+                    ctx.request_repaint_after(Duration::from_millis(8));
+                } else {
+                    self.timing = None;
+                    tracing::error!("overlay visibility timeout");
+                }
+            }
         }
 
         if open_studio {
@@ -3170,25 +3211,9 @@ impl eframe::App for App {
                     }
                 }
             }
-            for (index, overlay) in self.overlay.iter_mut().enumerate() {
-                if let Some(raw_frame) = self.raw_frames.get(index) {
-                    sync_overlay_blurs(
-                        ctx,
-                        index,
-                        overlay.bounds,
-                        &raw_frame.bgra,
-                        &mut overlay.committed_bgra,
-                        &mut overlay.blur_patches,
-                        &mut overlay.shapes_hash,
-                        &mut overlay.draft_blur,
-                        &self.editor.shapes,
-                        self.editor.draft.as_ref(),
-                    );
-                }
-            }
             ctx.request_repaint();
         }
-        if self.focus_main {
+        if self.focus_main && self.settings {
             ctx.request_repaint();
         }
 
@@ -3196,18 +3221,18 @@ impl eframe::App for App {
             && self.overlay.is_empty()
             && self.pins.is_empty()
             && !self.pending
-            && self.capture_after.is_none()
-            && self.capture_exports.is_empty()
-            && !self.studio.saving
-            && !self.studio.loading
+            && !self.work_pending()
             && !self.album.loading
-            && !self.album.copying
             && !matches!(
                 self.updater,
                 Updater::Checking(_) | Updater::Downloading(_, _, _)
             );
 
         if is_tray_idle {
+            if !self.toolbar_warmed {
+                self.toolbar_warmed = true;
+                icons::warm_toolbar(ctx);
+            }
             if self.idle_trim_frames > 0 {
                 self.idle_trim_frames -= 1;
                 if self.idle_trim_frames > 0 {
@@ -4951,7 +4976,7 @@ fn capture_ui_hit(ctx: &egui::Context, popup_was_open: bool) -> bool {
         })
 }
 
-fn intersect(frame: Region, selection: Region) -> Option<Region> {
+pub(crate) fn intersect(frame: Region, selection: Region) -> Option<Region> {
     let left = frame.x.max(selection.x);
     let top = frame.y.max(selection.y);
     let right = (i64::from(frame.x) + i64::from(frame.width))
@@ -4990,37 +5015,67 @@ fn clip_capture_selection(selection: Region, screens: impl Iterator<Item = Regio
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_shapes_view(
     painter: &egui::Painter,
     bounds: &Region,
     origin_ui: egui::Pos2,
     px_to_ui: f32,
-    shapes: &[Shape],
-    skip_text_index: Option<usize>,
-    draft: Option<&Shape>,
-    blur_patches: &[egui::TextureHandle],
-    draft_blur: Option<&egui::TextureHandle>,
+    editor: &Editor,
+    blurs: &crate::blur::Cache,
 ) {
+    let shapes = &editor.shapes;
+    let info = shapes.analysis();
     let mut blur_i = 0;
     for (idx, shape) in shapes.iter().enumerate() {
         let patch = if matches!(shape, Shape::Blur { .. }) {
-            let tex = blur_patches.get(blur_i);
+            let tex = blurs.texture(blur_i);
             blur_i += 1;
             tex
         } else {
             None
         };
-        if skip_text_index == Some(idx) {
+        if editor.editing_text_index == Some(idx) {
             continue;
         }
-        paint_shape_mapped(painter, bounds, origin_ui, px_to_ui, shape, patch);
+        if let Some(r) = info.bounds[idx] {
+            let min = map_view(bounds, origin_ui, px_to_ui, (r.x, r.y));
+            let size = egui::vec2(r.width as f32, r.height as f32) * px_to_ui;
+            if !painter.clip_rect().intersects(egui::Rect::from_min_size(min, size).expand(6.0)) { continue; }
+        }
+        if matches!(shape, Shape::Marker { .. }) {
+            paint_marker_cached(painter, bounds, origin_ui, px_to_ui, shape, info.keys[idx], 1.0);
+        } else {
+            paint_shape_mapped(painter, bounds, origin_ui, px_to_ui, shape, patch);
+        }
     }
-    if let Some(shape) = draft {
-        let patch = matches!(shape, Shape::Blur { .. })
-            .then_some(draft_blur)
-            .flatten();
-        paint_shape_mapped(painter, bounds, origin_ui, px_to_ui, shape, patch);
+    let id = egui::Id::new("live-marker");
+    if let Some(Shape::Marker {
+        points,
+        color,
+        width,
+    }) = &editor.draft
+    {
+        let state = painter.ctx().data_mut(|d| {
+            d.get_temp_mut_or_default::<Arc<std::sync::Mutex<LiveMarker>>>(id)
+                .clone()
+        });
+        let mut marker = state.lock().unwrap();
+        marker.update(painter.ctx(), editor.stroke_id, points, *color, *width);
+        marker.paint(painter, bounds, origin_ui, px_to_ui);
+    } else {
+        painter
+            .ctx()
+            .data_mut(|d| d.remove::<Arc<std::sync::Mutex<LiveMarker>>>(id));
+        if let Some(shape) = &editor.draft {
+            paint_shape_mapped(
+                painter,
+                bounds,
+                origin_ui,
+                px_to_ui,
+                shape,
+                blurs.draft_texture(),
+            );
+        }
     }
 }
 
@@ -5050,8 +5105,142 @@ fn map_view_f32(
     )
 }
 
+// A single sparse mask per stroke. Each tile is updated by max coverage,
+// never by blending two translucent segments onto each other.
+const TILE: i32 = 128;
+#[derive(Default)]
+struct LiveMarker {
+    tiles: std::collections::HashMap<(i32, i32), MarkerTile>,
+    id: u64,
+    count: usize,
+    last: Option<(i32, i32)>,
+    style: Option<(edit::Rgba, f32)>,
+}
+#[derive(Default)]
+struct MarkerTile {
+    mask: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+}
+impl LiveMarker {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        points: &[(i32, i32)],
+        color: edit::Rgba,
+        width: f32,
+    ) {
+        let style = Some((color, width));
+        if id != self.id
+            || style != self.style
+            || self.count > points.len()
+            || (self.count > 0 && self.last != points.get(self.count - 1).copied())
+        {
+            *self = Self {
+                id,
+                style,
+                ..Default::default()
+            };
+        }
+        if points.len() == self.count {
+            return;
+        }
+        let radius = (width * 0.5).max(0.5);
+        let pad = radius.ceil() as i32 + 2;
+        let size = [TILE as usize; 2];
+        let mut dirty = std::collections::HashMap::new();
+        for i in self.count..points.len() {
+            let a = points[i.saturating_sub(1)];
+            let b = points[i];
+            // Split large jumps into short spans for tile discovery only.
+            let spans =
+                a.0.abs_diff(b.0)
+                    .max(a.1.abs_diff(b.1))
+                    .div_ceil(TILE as u32)
+                    .max(1);
+            let mut seen = std::collections::HashSet::new();
+            let mut p = a;
+            for step in 1..=spans {
+                let lerp =
+                    |x: i32, y: i32| x + ((y - x) as i64 * step as i64 / spans as i64) as i32;
+                let q = (lerp(a.0, b.0), lerp(a.1, b.1));
+                for y in
+                    (p.1.min(q.1) - pad).div_euclid(TILE)..=(p.1.max(q.1) + pad).div_euclid(TILE)
+                {
+                    for x in (p.0.min(q.0) - pad).div_euclid(TILE)
+                        ..=(p.0.max(q.0) + pad).div_euclid(TILE)
+                    {
+                        let origin = (x * TILE, y * TILE);
+                        if !seen.insert(origin) {
+                            continue;
+                        }
+                        let tile = self.tiles.entry(origin).or_default();
+                        tile.mask.resize((TILE * TILE) as usize, 0);
+                        if let Some((lo, hi)) =
+                            edit::stamp_marker(&mut tile.mask, size, origin, 1.0, radius, &[a, b])
+                        {
+                            let (min, max) = dirty.entry(origin).or_insert((lo, hi));
+                            for axis in 0..2 {
+                                min[axis] = min[axis].min(lo[axis]);
+                                max[axis] = max[axis].max(hi[axis]);
+                            }
+                        }
+                    }
+                }
+                p = q;
+            }
+        }
+        for (origin, ([x, y], [right, bottom])) in dirty {
+            let tile = self.tiles.get_mut(&origin).unwrap();
+            let opts = egui::TextureOptions::NEAREST;
+            if let Some(tex) = &mut tile.texture {
+                let width = right - x;
+                let height = bottom - y;
+                let pixels = tile
+                    .mask
+                    .chunks_exact(size[0])
+                    .skip(y)
+                    .take(height)
+                    .flat_map(|row| row[x..right].iter().copied());
+                let image =
+                    egui::ColorImage::new([width, height], edit::marker_pixels(pixels, color));
+                tex.set_partial([x, y], image, opts);
+                crate::perf::upload(ctx, width * height * 4, Duration::ZERO);
+            } else {
+                let image = egui::ColorImage::new(
+                    size,
+                    edit::marker_pixels(tile.mask.iter().copied(), color),
+                );
+                tile.texture = Some(ctx.load_texture("marker-draft", image, opts));
+                crate::perf::upload(ctx, tile.mask.len() * 4, Duration::ZERO);
+            }
+        }
+        self.count = points.len();
+        self.last = points.last().copied();
+    }
+    fn paint(&self, painter: &egui::Painter, bounds: &Region, origin: egui::Pos2, scale: f32) {
+        for (&(x, y), tile) in &self.tiles {
+            let rect = egui::Rect::from_min_max(
+                map_view(bounds, origin, scale, (x, y)),
+                map_view(bounds, origin, scale, (x + TILE, y + TILE)),
+            );
+            if painter.clip_rect().intersects(rect)
+                && let Some(tex) = &tile.texture
+            {
+                painter.image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct MarkerTexCache {
+    bytes: usize,
     entries: std::collections::HashMap<u64, (Region, egui::TextureHandle)>,
     order: std::collections::VecDeque<u64>,
 }
@@ -5061,34 +5250,31 @@ fn paint_marker_cached(
     bounds: &Region,
     origin_ui: egui::Pos2,
     px_to_ui: f32,
-    points: &[(i32, i32)],
-    color: edit::Rgba,
-    width: f32,
+    shape: &Shape,
+    key: u64,
     opacity: f32,
 ) {
+    let Shape::Marker {
+        points,
+        color,
+        width,
+    } = shape
+    else {
+        return;
+    };
     if points.is_empty() || color.a == 0 {
         return;
     }
-    let mut h = DefaultHasher::new();
-    points.hash(&mut h);
-    color.r.hash(&mut h);
-    color.g.hash(&mut h);
-    color.b.hash(&mut h);
-    color.a.hash(&mut h);
-    width.to_bits().hash(&mut h);
-    let key = h.finish();
-
     let ctx = painter.ctx();
     let cache_id = egui::Id::new("xscreen_marker_tex_cache");
     let cached = ctx.data_mut(|d| {
-        d.get_temp::<MarkerTexCache>(cache_id)
-            .and_then(|c| c.entries.get(&key).cloned())
+        d.get_temp_mut_or_default::<MarkerTexCache>(cache_id).entries.get(&key).cloned()
     });
 
     let (world_rect, tex) = if let Some(hit) = cached {
         hit
     } else {
-        let Some((world_rect, size, pixels)) = edit::rasterize_marker_rgba(points, color, width, 1024)
+        let Some((world_rect, size, pixels)) = edit::rasterize_marker_rgba(points, *color, *width, 1024)
         else {
             return;
         };
@@ -5100,9 +5286,10 @@ fn paint_marker_cached(
         );
         ctx.data_mut(|d| {
             let cache = d.get_temp_mut_or_default::<MarkerTexCache>(cache_id);
-            while cache.entries.len() >= 48 {
+            cache.bytes += tex.byte_size();
+            while cache.bytes > 32 * 1024 * 1024 {
                 if let Some(old) = cache.order.pop_front() {
-                    cache.entries.remove(&old);
+                    if let Some((_, old)) = cache.entries.remove(&old) { cache.bytes -= old.byte_size(); }
                 } else {
                     break;
                 }
@@ -5392,7 +5579,12 @@ pub(super) fn paint_shape_mapped_with_opacity(
             width,
         } => {
             if points.len() >= 2 {
-                let pts: Vec<_> = points.iter().copied().map(map).collect();
+                let mut pts = Vec::new();
+                for (i, p) in points.iter().copied().map(map).enumerate() {
+                    if i + 1 == points.len() || pts.last().is_none_or(|prev| p.distance_sq(*prev) >= 1.0) {
+                        pts.push(p);
+                    }
+                }
                 stroke_open_polyline(
                     painter,
                     &pts,
@@ -5400,14 +5592,10 @@ pub(super) fn paint_shape_mapped_with_opacity(
                 );
             }
         }
-        Shape::Marker {
-            points,
-            color,
-            width,
-        } => {
-            paint_marker_cached(
-                painter, bounds, origin_ui, px_to_ui, points, *color, *width, opacity,
-            );
+        Shape::Marker { .. } => {
+            let mut hash = DefaultHasher::new();
+            studio::hash_shape(shape, &mut hash);
+            paint_marker_cached(painter, bounds, origin_ui, px_to_ui, shape, hash.finish(), opacity);
         }
         Shape::Text {
             at,
@@ -5462,9 +5650,6 @@ pub(super) fn paint_shape_mapped_with_opacity(
             let Some(r) = intersect(*bounds, edit::norm_rect(*a, *b)) else {
                 return;
             };
-            if r.width < 2 || r.height < 2 {
-                return;
-            }
             let rect = egui::Rect::from_min_max(
                 map((r.x, r.y)),
                 map((r.x + r.width as i32, r.y + r.height as i32)),
@@ -5653,14 +5838,15 @@ mod tests {
             overlay: Vec::new(),
             pins: Vec::new(),
             next_pin_id: 1,
-            raw_frames: Vec::new(),
+            raw_frames: Default::default(),
+            preparing_pins: Default::default(),
             selection: None,
             drag: DragState::Idle,
             overlay_shape_drag: None,
             editor: Editor::default(),
             editing: false,
-            capture_at: None,
-            capture_ms: 0,
+            timing: None,
+            perf: Default::default(),
             settings: true,
             hotkey: None,
             draft: Hotkey::default(),
@@ -5690,7 +5876,6 @@ mod tests {
             installs: Some(mpsc::channel().0),
             capture_exports: Vec::new(),
             editor_discard: None,
-            capture_after: None,
             restore_main_after_capture: false,
             focus_main: false,
             main_window_pos: None,
@@ -5700,8 +5885,10 @@ mod tests {
             was_settings_open: false,
             idle_power_mode: false,
             idle_trim_frames: 0,
+            toolbar_warmed: false,
             dxgi_idle_evict_at: None,
-            cached_window_hit: None,
+            windows: Vec::new(),
+            last_pointer: None,
         }
     }
 
@@ -5712,6 +5899,117 @@ mod tests {
                 egui::vec2(1020.0, 660.0),
             )),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn incremental_marker_matches_full_mask_at_tile_seams_and_crossings() {
+        let ctx = egui::Context::default();
+        let mut live = LiveMarker::default();
+        let color = edit::MARKER_YELLOW;
+        let points = [(-10, 10), (200, 200), (0, 200), (200, 10), (-10, 10)];
+        for count in 1..=points.len() {
+            live.update(&ctx, 10, &points[..count], color, 12.0);
+        }
+        let mut reference = vec![0; 384 * 256];
+        edit::stamp_marker(&mut reference, [384, 256], (-128, 0), 1.0, 6.0, &points);
+        for (i, &pixel) in reference.iter().enumerate() {
+            let x = (i % 384) as i32 - 128;
+            let y = (i / 384) as i32;
+            let pos = (x.div_euclid(TILE) * TILE, y.div_euclid(TILE) * TILE);
+            let actual = live
+                .tiles
+                .get(&pos)
+                .map_or(0, |t| t.mask[((y - pos.1) * TILE + x - pos.0) as usize]);
+            assert_eq!(actual, pixel, "{x},{y}");
+        }
+        let _ = ctx.tex_manager().write().take_delta();
+        live.update(&ctx, 10, &points, color, 12.0);
+        assert!(ctx.tex_manager().write().take_delta().set.is_empty());
+        live.update(&ctx, 11, &[(1000, 1000)], color, 12.0);
+        assert!(!live.tiles.contains_key(&(0, 0)));
+        let _ = ctx.tex_manager().write().take_delta();
+        live.update(&ctx, 11, &[(1000, 1000), (1004, 1000)], color, 12.0);
+        let delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta.set.len(), 1);
+        assert!(delta.set[0].1.pos.is_some());
+        assert!(delta.set[0].1.image.size().iter().product::<usize>() < 256);
+    }
+
+    #[test]
+    #[ignore = "release benchmark: three 30-second synthetic Studio drags, no OS input or display"]
+    fn studio_drag_benchmark() {
+        if cfg!(debug_assertions) {
+            panic!("run with --release");
+        }
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Editor;
+        app.studio
+            .load_raw_bgra(None, vec![255; 3840 * 2160 * 4], [3840, 2160], &ctx);
+        app.studio.editor.push(Shape::Blur {
+            a: (0, 0),
+            b: (500, 400),
+            kind: BlurKind::Heavy,
+        });
+        for round in 1..=3 {
+            app.studio.editor.select_tool(Tool::Marker);
+            let mut frame = |pos, button: Option<bool>| {
+                let mut input = studio_raw_input();
+                input.events.push(egui::Event::PointerMoved(pos));
+                if let Some(pressed) = button {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    });
+                }
+                let out = ctx.run(input, |ctx| ui::show(&mut app, ctx));
+                std::hint::black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+                out.textures_delta.set.iter().map(|(_, delta)| {
+                    delta.image.size().iter().product::<usize>() * 4
+                }).sum::<usize>()
+            };
+            let start = egui::pos2(450.0, 350.0);
+            let cold = Instant::now();
+            frame(start, None);
+            let toolbar = cold.elapsed();
+            frame(start, Some(true));
+            let mut samples = Vec::new();
+            let mut uploaded = 0;
+            let begin = Instant::now();
+            let mut prev = begin;
+            let mut last = start;
+            while begin.elapsed() < Duration::from_secs(30) {
+                let t = begin.elapsed().as_secs_f32();
+                last = start + egui::vec2((t * 3.0).sin() * 180.0, (t * 6.0).sin() * 110.0);
+                let before = Instant::now();
+                uploaded += frame(last, None);
+                let now = Instant::now();
+                samples.push((
+                    (now - prev).as_secs_f64() * 1000.0,
+                    (now - before).as_secs_f64() * 1000.0,
+                ));
+                prev = now;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            frame(last, Some(false));
+            assert!(
+                matches!(app.studio.editor.shapes.last(),Some(Shape::Marker {points,..}) if points.len()>100)
+            );
+            samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let n = samples.len();
+            let p95 = samples[n * 95 / 100].0;
+            let p99 = samples[n * 99 / 100].0;
+            let slow = samples.iter().filter(|v| v.0 > 33.0).count();
+            samples.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+            println!(
+                "round={round} n={n} toolbar={toolbar:?} interval p95={p95:.3}ms p99={p99:.3}ms over33={slow} upload_bytes={uploaded} cpu_frame_p95={:.3}ms",
+                samples[n * 95 / 100].1
+            );
+            app.studio.editor.undo();
         }
     }
 
@@ -5791,7 +6089,7 @@ mod tests {
             height: 8,
         };
         app.selection = Some(bounds);
-        app.raw_frames.push(Frame {
+        Arc::make_mut(&mut app.raw_frames).push(Frame {
             bounds,
             bgra: vec![42; 256],
         });
@@ -5815,7 +6113,7 @@ mod tests {
         studio_key_frame(&mut app, &ctx, egui::Key::Tab, true);
         studio_key_frame(&mut app, &ctx, egui::Key::Enter, true);
         assert!(app.selection.is_none());
-        assert_eq!(app.studio.base_bgra, vec![42; 256]);
+        assert_eq!(*app.studio.base_bgra, vec![42; 256]);
         assert!(matches!(
             app.studio.editor.shapes[0],
             Shape::Number { at: (2, 2), .. }
@@ -5847,7 +6145,7 @@ mod tests {
         };
         wait(&mut app);
         assert!(app.editor_discard.is_some() && app.studio.error.is_some());
-        assert_eq!(app.studio.base_bgra, vec![255; 1024]);
+        assert_eq!(*app.studio.base_bgra, vec![255; 1024]);
         app.config.save_dir = dir.path().to_string_lossy().into_owned();
         // Cancel has initial focus. Tab past Discard to Save.
         for _ in 0..2 {
@@ -5858,7 +6156,7 @@ mod tests {
         assert!(app.studio.saving);
         wait(&mut app);
         assert!(app.editor_discard.is_none());
-        assert_eq!(app.studio.base_bgra, vec![33; 256]);
+        assert_eq!(*app.studio.base_bgra, vec![33; 256]);
         assert!(app.studio.is_modified());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
@@ -5940,6 +6238,132 @@ mod tests {
             !app.studio.has_image(),
             "closing a clean image from Editor must clear it so reopening Editor tab starts clean"
         );
+    }
+
+    #[test]
+    fn tray_exit_protects_active_capture_and_studio_edits() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        app.studio
+            .load_raw_bgra(Some("saved.png".into()), vec![255; 4096], [32, 32], &ctx);
+        app.studio.editor.begin_text((1, 2));
+        app.studio.editor.text = "unfinished".into();
+        app.editor.select_tool(Tool::Pen);
+        app.editor.begin((2, 2));
+        app.editor.extend((20, 10));
+        app.selection = Some(Region {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        });
+        app.settings = false;
+        app.request_quit(&ctx);
+        assert!(app.advance_quit(&ctx));
+        assert!(matches!(
+            app.editor_discard,
+            Some(ui::EditorDiscardAction::QuitCapture)
+        ));
+        let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+        studio_key_frame(&mut app, &ctx, egui::Key::Tab, true);
+        studio_key_frame(&mut app, &ctx, egui::Key::Enter, true);
+        assert!(matches!(
+            app.editor_discard,
+            Some(ui::EditorDiscardAction::Quit)
+        ));
+        assert!(app.advance_quit(&ctx));
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+        assert!(!app.quitting());
+        assert!(
+            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if text == "unfinished")
+        );
+        assert!(matches!(app.editor.shapes[0], Shape::Pen { .. }));
+        assert!(app.selection.is_some());
+    }
+
+    #[test]
+    fn tray_exit_waits_for_hidden_studio_save_and_rechecks_newer_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        app.config.save_dir = dir.path().to_string_lossy().into_owned();
+        let pixels: Vec<u8> = (0..1920 * 1080_u32)
+            .flat_map(|i| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 255])
+            .collect();
+        app.studio
+            .load_raw_bgra(None, pixels.clone(), [1920, 1080], &ctx);
+        let save = |app: &mut App| {
+            app.studio
+                .save_image(false, app.config.save_folder(), app.config.lang, &ctx);
+            app.settings = false;
+            app.studio.release_idle_memory();
+            app.request_quit(&ctx);
+            assert!(app.advance_quit(&ctx) && app.settings);
+        };
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.studio.saving {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = ctx.run(studio_raw_input(), |ctx| ui::show(app, ctx));
+            }
+        };
+        save(&mut app);
+        wait(&mut app);
+        assert!(!app.advance_quit(&ctx));
+        let path = app.studio.source_path.clone().unwrap();
+        let (saved, size) = crate::album::decode_bgra(&path).unwrap();
+        assert_eq!(size, [1920, 1080]);
+        assert!(saved == pixels);
+
+        app.cancel_quit(&ctx);
+        app.studio.editor.place_number((50, 50));
+        app.studio.save_image(false, None, app.config.lang, &ctx);
+        app.studio.editor.select_tool(Tool::Arrow);
+        app.studio.editor.begin((20, 30));
+        app.studio.editor.extend((60, 80));
+        app.request_quit(&ctx);
+        assert!(app.advance_quit(&ctx));
+        wait(&mut app);
+        assert!(app.advance_quit(&ctx) && app.studio.is_modified());
+        assert_eq!(app.studio.editor.shapes.len(), 2);
+    }
+
+    #[test]
+    fn failed_save_or_export_keeps_exit_cancellable() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"occupied").unwrap();
+        app.studio
+            .load_raw_bgra(None, vec![255; 1024], [16, 16], &ctx);
+        app.studio
+            .save_image(false, Some(blocked), app.config.lang, &ctx);
+        app.request_quit(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.studio.saving {
+            assert!(app.advance_quit(&ctx) && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
+        }
+        assert!(app.studio.error.is_some() && app.advance_quit(&ctx));
+        studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+        assert!(!app.quitting() && app.studio.is_modified());
+
+        let (tx, rx) = mpsc::channel();
+        app.capture_exports
+            .push(thread::spawn(move || rx.recv().unwrap()));
+        app.request_quit(&ctx);
+        app.collect_exports(&ctx);
+        assert!(app.advance_quit(&ctx) && app.work_pending());
+        tx.send(Err(())).unwrap();
+        while app.work_pending() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            app.collect_exports(&ctx);
+        }
+        assert!(!app.quitting() && app.error.is_some());
     }
 
     #[test]
@@ -6030,6 +6454,103 @@ mod tests {
     }
 
     #[test]
+    fn album_tile_menu_and_preview_all_require_confirmation_and_allow_escape() {
+        use egui::{Event, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.png");
+        let png = crate::native::encode_png(4, 4, &[80u8; 64]).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        for source in ["tile", "menu", "preview"] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut app = stub_app();
+            let s = Strings::new(app.config.lang);
+            app.album.entries.push(crate::album::Entry {
+                path: path.clone(),
+                name: "test.png".into(),
+                name_lower: "test.png".into(),
+                bytes: png.len() as u64,
+                modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
+            });
+            let render = |app: &mut App, events| {
+                let mut input = studio_raw_input();
+                input.events = events;
+                ctx.run(input, |ctx| ui::show(app, ctx))
+            };
+            let click = |app: &mut App, pos, button| {
+                render(app, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    render(
+                        app,
+                        vec![Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            };
+            let tile = egui::pos2(80.0, 100.0);
+            render(&mut app, vec![Event::PointerMoved(tile)]);
+            let grid = render(&mut app, vec![]);
+            let target = match source {
+                "tile" => grid
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Rect(r)
+                            if r.fill == Color32::from_rgba_unmultiplied(20, 22, 26, 225) =>
+                        {
+                            Some(r.rect.right_center() - egui::vec2(13.0, 0.0))
+                        }
+                        _ => None,
+                    })
+                    .expect("quick delete button"),
+                "menu" => {
+                    click(&mut app, tile, PointerButton::Secondary);
+                    render(&mut app, vec![]);
+                    render(&mut app, vec![])
+                        .shapes
+                        .iter()
+                        .find_map(|item| match &item.shape {
+                            egui::Shape::Text(t) if t.galley.text() == s.delete() => {
+                                Some(t.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .expect("menu delete button")
+                }
+                _ => {
+                    app.album.open_preview(path.clone(), &ctx);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while app.album.preview.as_ref().is_some_and(|p| p.loading) {
+                        assert!(Instant::now() < deadline);
+                        app.album.poll(&ctx, &s);
+                        thread::yield_now();
+                    }
+                    render(&mut app, vec![]);
+                    render(&mut app, vec![]);
+                    egui::pos2(955.0, 22.0)
+                }
+            };
+            click(&mut app, target, PointerButton::Primary);
+            assert!(
+                matches!(
+                    app.album.deletion,
+                    Some(crate::album::DeleteState::Confirm(_))
+                ),
+                "{source} {target:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), png);
+            studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
+            assert!(app.album.deletion.is_none() && app.settings);
+            assert_eq!(app.album.preview.is_some(), source == "preview");
+            assert_eq!(std::fs::read(&path).unwrap(), png);
+        }
+    }
+
+    #[test]
     fn album_preview_opens_without_entering_editor_and_closes_on_escape() {
         let dir = std::env::temp_dir().join(format!("xscreen-preview-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6102,6 +6623,7 @@ mod tests {
             egui::TextureOptions::LINEAR,
         );
         app.album.preview = Some(crate::album::AlbumPreview {
+            transparent: false,
             path: "first.png".into(),
             texture: Some(texture),
             size: Some([640, 160]),
@@ -6820,10 +7342,9 @@ mod tests {
                     bar_rect = area.response.rect;
                     ctx.memory(|mem| {
                         for layer in mem.areas().visible_layer_ids() {
-                            if let Some(rect) = mem.area_rect(layer.id) {
-                                if layer.id != bar_id && rect.width() < 500.0 {
-                                    popup_size = rect.size();
-                                }
+                            if let Some(rect) = mem.area_rect(layer.id)
+                                && layer.id != bar_id && rect.width() < 500.0 {
+                                popup_size = rect.size();
                             }
                         }
                     });
@@ -7101,6 +7622,15 @@ mod tests {
         ));
     }
 
+    fn wait_for_pins(app: &mut App, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.preparing_pins.is_empty() {
+            assert!(Instant::now() < deadline);
+            app.collect_exports(ctx);
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn pin_selection_creates_topmost_pinned_window_with_baked_annotations_and_clears_overlay() {
         let ctx = egui::Context::default();
@@ -7119,7 +7649,7 @@ mod tests {
             width: 120,
             height: 90,
         };
-        app.raw_frames.push(Frame {
+        Arc::make_mut(&mut app.raw_frames).push(Frame {
             bounds,
             bgra: raw_bgra.clone(),
         });
@@ -7141,6 +7671,7 @@ mod tests {
         assert!(app.overlay.is_empty());
         assert!(app.raw_frames.is_empty());
         assert!(app.selection.is_none());
+        wait_for_pins(&mut app, &ctx);
         assert_eq!(app.pins.len(), 1);
 
         let pin = &app.pins[0];
@@ -7157,7 +7688,7 @@ mod tests {
         assert_eq!(pin.bgra[idx], 30);
 
         // Pinning a second selection produces a distinct id & title
-        app.raw_frames.push(Frame {
+        Arc::make_mut(&mut app.raw_frames).push(Frame {
             bounds,
             bgra: raw_bgra,
         });
@@ -7170,6 +7701,7 @@ mod tests {
         let _ = ctx.run(studio_raw_input(), |ctx| {
             app.pin_selection(ctx);
         });
+        wait_for_pins(&mut app, &ctx);
         assert_eq!(app.pins.len(), 2);
         assert_ne!(app.pins[0].id, app.pins[1].id);
         assert_ne!(app.pins[0].title, app.pins[1].title);
@@ -7242,6 +7774,8 @@ mod tests {
         });
         let _ = ctx.run(input, |ctx| ui::show(&mut app, ctx));
 
+        app.studio.editor.clear_all();
+        wait_for_pins(&mut app, &ctx);
         assert_eq!(app.pins.len(), 1);
         let pin = &app.pins[0];
         assert_eq!(pin.width, 160);

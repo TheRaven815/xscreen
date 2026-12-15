@@ -510,9 +510,135 @@ pub fn norm_rect(a: (i32, i32), b: (i32, i32)) -> Region {
     }
 }
 
+/// History and export snapshots share immutable geometry. Even indexed edits
+/// have to pass through DerefMut, invalidating the derived data once.
+#[derive(Clone, Debug, Default)]
+pub struct Shapes {
+    items: Arc<Vec<Shape>>,
+    analysis: OnceLock<Arc<Analysis>>,
+}
+
+#[derive(Debug)]
+pub struct Analysis {
+    pub signature: u64,
+    pub keys: Vec<u64>,
+    pub bounds: Vec<Option<Region>>,
+    pub blurs: Vec<usize>,
+}
+
+impl From<Vec<Shape>> for Shapes {
+    fn from(items: Vec<Shape>) -> Self {
+        Self {
+            items: Arc::new(items),
+            analysis: OnceLock::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Shapes {
+    type Target = Vec<Shape>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+impl std::ops::DerefMut for Shapes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.analysis.take();
+        Arc::make_mut(&mut self.items)
+    }
+}
+
+impl Shapes {
+    pub fn analysis(&self) -> &Analysis {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        self.analysis.get_or_init(|| {
+            let mut keys = Vec::with_capacity(self.len());
+            let mut bounds = Vec::with_capacity(self.len());
+            let mut blurs = Vec::new();
+            for (i, shape) in self.iter().enumerate() {
+                let mut hash = DefaultHasher::new();
+                crate::studio::hash_shape(shape, &mut hash);
+                keys.push(hash.finish());
+                bounds.push(ink_bounds(shape));
+                if matches!(shape, Shape::Blur { .. }) {
+                    blurs.push(i);
+                }
+            }
+            let mut all = DefaultHasher::new();
+            keys.hash(&mut all);
+            Arc::new(Analysis {
+                keys,
+                bounds,
+                blurs,
+                signature: all.finish(),
+            })
+        })
+    }
+
+    pub fn hit(&self, p: (i32, i32), tolerance: f32, layout: TextLayout<'_>) -> Option<usize> {
+        let info = self.analysis();
+        let pad = tolerance.max(4.0).ceil() as i32;
+        self.iter().enumerate().rev().find_map(|(i, shape)| {
+            if let Some(b) = info.bounds[i]
+                && (p.0 < b.x - pad
+                    || p.1 < b.y - pad
+                    || p.0 > b.x + b.width as i32 + pad
+                    || p.1 > b.y + b.height as i32 + pad)
+            {
+                return None;
+            }
+            hit_shape(std::slice::from_ref(shape), p, tolerance, layout).map(|_| i)
+        })
+    }
+}
+
+pub fn expand(r: Region, pad: i32) -> Region {
+    Region {
+        x: r.x - pad,
+        y: r.y - pad,
+        width: r.width + 2 * pad as u32,
+        height: r.height + 2 * pad as u32,
+    }
+}
+
+fn ink_bounds(shape: &Shape) -> Option<Region> {
+    let pad = shape.stroke_width().unwrap_or(0.0).ceil() as i32 + 2;
+    let r = match shape {
+        Shape::Blur { a, b, .. } => return Some(norm_rect(*a, *b)),
+        Shape::Arrow { a, b, .. } => return Some(expand(norm_rect(*a, *b), pad * 2 + 6)),
+        Shape::Line { a, b, .. } => norm_rect(*a, *b),
+        Shape::Rect { a, b, angle, .. }
+        | Shape::Ellipse { a, b, angle, .. }
+        | Shape::Triangle { a, b, angle, .. } => {
+            let corners = rect_corners_f32(*a, *b, *angle);
+            let min = corners.iter().fold((i32::MAX, i32::MAX), |(x, y), p| {
+                (x.min(p.0.floor() as i32), y.min(p.1.floor() as i32))
+            });
+            let max = corners.iter().fold((i32::MIN, i32::MIN), |(x, y), p| {
+                (x.max(p.0.ceil() as i32), y.max(p.1.ceil() as i32))
+            });
+            norm_rect(min, max)
+        }
+        Shape::Text { .. } => return None,
+        Shape::Number { at, size, .. } => {
+            return Some(expand(norm_rect(*at, *at), size.ceil() as i32 + 2));
+        }
+        Shape::Pen { points, .. } | Shape::Marker { points, .. } => {
+            let mut min = *points.first()?;
+            let mut max = min;
+            for &(x, y) in points {
+                min = (min.0.min(x), min.1.min(y));
+                max = (max.0.max(x), max.1.max(y));
+            }
+            norm_rect(min, max)
+        }
+    };
+    Some(expand(r, pad))
+}
+
 #[derive(Clone, Debug)]
 struct Snapshot {
-    shapes: Vec<Shape>,
+    shapes: Shapes,
     next_number: u32,
     selected: Option<usize>,
 }
@@ -527,7 +653,8 @@ pub struct Editor {
     pub number_size: f32,
     pub filled: bool,
     pub blur: BlurKind,
-    pub shapes: Vec<Shape>,
+    pub shapes: Shapes,
+    pub stroke_id: u64,
     pub selected: Option<usize>,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -555,7 +682,8 @@ impl Default for Editor {
             number_size: NUMBER_DEFAULT_SIZE,
             filled: false,
             blur: BlurKind::Soft,
-            shapes: Vec::new(),
+            shapes: Shapes::default(),
+            stroke_id: 0,
             selected: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1011,6 +1139,8 @@ impl Editor {
     }
 
     pub fn begin(&mut self, at: (i32, i32)) {
+        static STROKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.stroke_id = STROKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !self.tool.is_drag() {
             return;
         }
@@ -1987,11 +2117,21 @@ pub fn arrow_geometry_f32(a: (f32, f32), b: (f32, f32), width: f32) -> Option<Ar
 }
 
 pub fn box_blur(bgra: &mut [u8], width: usize, height: usize, radius: usize) {
+    box_blur_into(bgra, width, height, radius, &mut Vec::new());
+}
+
+pub fn box_blur_into(
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    tmp: &mut Vec<u8>,
+) {
     if width == 0 || height == 0 || bgra.len() < width * height * 4 || radius == 0 {
         return;
     }
-    let src = bgra.to_vec();
-    let mut tmp = vec![0u8; src.len()];
+    let src = &*bgra;
+    tmp.resize(src.len(), 0);
     let mut sums = [0u32; 4];
 
     for y in 0..height {
@@ -2057,9 +2197,9 @@ pub fn box_blur(bgra: &mut [u8], width: usize, height: usize, radius: usize) {
     }
 }
 
-const BLUR_RADIUS: usize = 4;
-const HEAVY_BLUR_RADIUS: usize = 10;
-const MOSAIC_BLOCK: i32 = 12;
+pub const BLUR_RADIUS: usize = 4;
+pub const HEAVY_BLUR_RADIUS: usize = 10;
+pub const MOSAIC_BLOCK: i32 = 12;
 
 pub fn bake(bgra: &mut [u8], sel: Region, shapes: &[Shape]) {
     let _ = apply_shapes(
@@ -2073,6 +2213,7 @@ pub fn bake(bgra: &mut [u8], sel: Region, shapes: &[Shape]) {
     );
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct BlurPatch {
     pub width: u32,
     pub height: u32,
@@ -2093,61 +2234,6 @@ pub fn blur_patches(
     }
     let mut bgra = source.to_vec();
     apply_shapes(&mut bgra, width, height, origin, scale, shapes, true)
-}
-
-pub fn apply_shapes_at_1x(
-    bgra: &mut [u8],
-    width: i32,
-    height: i32,
-    origin: (i32, i32),
-    shapes: &[Shape],
-) -> Vec<BlurPatch> {
-    apply_shapes(bgra, width, height, origin, 1, shapes, true)
-}
-
-pub fn blur_patch_at_1x(
-    canvas_bgra: &[u8],
-    width: i32,
-    height: i32,
-    origin: (i32, i32),
-    a: (i32, i32),
-    b: (i32, i32),
-    kind: BlurKind,
-) -> Option<BlurPatch> {
-    if width <= 0 || height <= 0 || canvas_bgra.len() < width as usize * height as usize * 4 {
-        return None;
-    }
-    let r = mapped_blur_rect(a, b, origin, 1);
-    let x0 = r.x.max(0);
-    let y0 = r.y.max(0);
-    let x1 = (r.x + r.width as i32).min(width);
-    let y1 = (r.y + r.height as i32).min(height);
-    if x1 - x0 < 2 || y1 - y0 < 2 {
-        return None;
-    }
-    let pad = HEAVY_BLUR_RADIUS as i32;
-    let wx0 = ((x0 - pad).max(0) / MOSAIC_BLOCK) * MOSAIC_BLOCK;
-    let wy0 = ((y0 - pad).max(0) / MOSAIC_BLOCK) * MOSAIC_BLOCK;
-    let wx1 = (x1 + pad).min(width);
-    let wy1 = (y1 + pad).min(height);
-    let ww = wx1 - wx0;
-    let wh = wy1 - wy0;
-    let stride = width as usize * 4;
-    let w_stride = ww as usize * 4;
-    let mut window = vec![0u8; wh as usize * w_stride];
-    for row in 0..wh as usize {
-        let src = (wy0 as usize + row) * stride + wx0 as usize * 4;
-        window[row * w_stride..(row + 1) * w_stride]
-            .copy_from_slice(&canvas_bgra[src..src + w_stride]);
-    }
-    let local_r = Region {
-        x: x0 - wx0,
-        y: y0 - wy0,
-        width: (x1 - x0) as u32,
-        height: (y1 - y0) as u32,
-    };
-    apply_blur(&mut window, ww, wh, local_r, kind, 1);
-    Some(copy_patch(&window, ww, wh, local_r))
 }
 
 fn apply_shapes(
@@ -2704,6 +2790,30 @@ pub fn rasterize_marker_rgba(
     let s = (mw as f32 / ww as f32).min(mh as f32 / wh as f32);
 
     let mut mask = vec![0u8; mw * mh];
+    stamp_marker(&mut mask, [mw, mh], (x0, y0), s, r, points);
+    let pixels = marker_pixels(mask, color);
+    Some((
+        Region {
+            x: x0,
+            y: y0,
+            width: ww,
+            height: wh,
+        },
+        [mw, mh],
+        pixels,
+    ))
+}
+
+pub fn stamp_marker(
+    mask: &mut [u8],
+    [mw, mh]: [usize; 2],
+    (x0, y0): (i32, i32),
+    s: f32,
+    r: f32,
+    points: &[(i32, i32)],
+) -> Option<([usize; 2], [usize; 2])> {
+    let mut min = [mw, mh];
+    let mut max = [0, 0];
     let rs = (r * s).max(0.5);
     let aa = 0.65_f32;
     let r_outer = rs + aa;
@@ -2722,8 +2832,8 @@ pub fn rasterize_marker_rgba(
         let len2 = vx * vx + vy * vy;
         let sx0 = ((ax.min(bx) - r_outer - 1.0).floor() as isize).max(0) as usize;
         let sy0 = ((ay.min(by) - r_outer - 1.0).floor() as isize).max(0) as usize;
-        let sx1 = ((ax.max(bx) + r_outer + 1.0).ceil() as isize).min(mw as isize) as usize;
-        let sy1 = ((ay.max(by) + r_outer + 1.0).ceil() as isize).min(mh as isize) as usize;
+        let sx1 = ((ax.max(bx) + r_outer + 1.0).ceil() as usize).min(mw);
+        let sy1 = ((ay.max(by) + r_outer + 1.0).ceil() as usize).min(mh);
         for y in sy0..sy1 {
             let py = y as f32 + 0.5;
             let row = y * mw;
@@ -2750,6 +2860,10 @@ pub fn rasterize_marker_rgba(
                     let slot = &mut mask[row + x];
                     if cov > *slot {
                         *slot = cov;
+                        min[0] = min[0].min(x);
+                        min[1] = min[1].min(y);
+                        max[0] = max[0].max(x + 1);
+                        max[1] = max[1].max(y + 1);
                     }
                 }
             }
@@ -2763,25 +2877,16 @@ pub fn rasterize_marker_rgba(
             stamp_seg(pair[0], pair[1]);
         }
     }
+    (min[0] < max[0]).then_some((min, max))
+}
 
-    let pixels: Vec<egui::Color32> = mask
-        .into_iter()
+pub fn marker_pixels(mask: impl IntoIterator<Item = u8>, color: Rgba) -> Vec<egui::Color32> {
+    mask.into_iter()
         .map(|cov| {
             let a = ((u32::from(color.a) * u32::from(cov) + 127) / 255) as u8;
             egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, a)
         })
-        .collect();
-
-    Some((
-        Region {
-            x: x0,
-            y: y0,
-            width: ww,
-            height: wh,
-        },
-        [mw, mh],
-        pixels,
-    ))
+        .collect()
 }
 
 fn stroke_marker(

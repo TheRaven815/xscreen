@@ -5,12 +5,14 @@ compile_error!("xscreen currently supports Windows 10/11 only.");
 
 mod album;
 mod app;
+mod blur;
 mod capture;
 mod config;
 mod edit;
 mod i18n;
 mod icons;
 mod native;
+mod perf;
 mod startup;
 mod storage;
 mod studio;

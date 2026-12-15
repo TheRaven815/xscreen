@@ -824,11 +824,79 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn delete_confirm_id() -> egui::Id {
-    egui::Id::new("xscreen_tile_delete_confirm")
+fn confirmation_frame(p: Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(p.bar)
+        .stroke(Stroke::new(1.0_f32, p.line))
+        .corner_radius(CornerRadius::same(RADIUS_MD_U8))
+        .inner_margin(Margin::same(16))
+}
+
+fn render_delete_dialog(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
+    use crate::album::DeleteState::*;
+    let Some(state) = &app.album.deletion else {
+        return;
+    };
+    let (title, file, message, action) = match state {
+        Confirm(e) => (s.delete(), Some(&e.name), None, Some(s.recycle())),
+        ConfirmPermanent(e) => (
+            s.delete_permanently(),
+            Some(&e.name),
+            Some(s.recycle_failed()),
+            Some(s.delete_permanently()),
+        ),
+        Running(e) => (s.deleting(), Some(&e.name), None, None),
+        Failed(error) => (s.delete(), None, Some(error.as_str()), None),
+    };
+    // Separate widget identities keep a double click or held key from authorizing
+    // permanent deletion when recycling fails immediately.
+    let id = egui::Id::new(("album_delete", std::mem::discriminant(state)));
+    let escape = fresh_escape(ctx);
+    let (cancel, confirm) = egui::Modal::new(id)
+        .frame(confirmation_frame(p))
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(RichText::new(title).size(15.0).color(p.text));
+            if let Some(name) = file {
+                ui.add(egui::Label::new(RichText::new(name).size(BODY_SIZE).color(p.text)).wrap());
+            }
+            if let Some(msg) = message {
+                ui.label(RichText::new(msg).size(BODY_SIZE).color(p.err));
+            }
+            if matches!(state, Running(_)) {
+                ui.spinner();
+                return (false, false);
+            }
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if action.is_some() {
+                    s.cancel()
+                } else {
+                    s.dismiss()
+                };
+                let cancel = compact_btn(ui, None, Some(label), label, true, BtnKind::Subtle, p);
+                let confirm = action.map(|label| {
+                    compact_btn(ui, None, Some(label), label, true, BtnKind::Danger, p)
+                });
+                if !cancel.has_focus() && !confirm.as_ref().is_some_and(|r| r.has_focus()) {
+                    cancel.request_focus();
+                    focus_ring(ui, &cancel, p);
+                }
+                (cancel.clicked(), confirm.is_some_and(|r| r.clicked()))
+            })
+            .inner
+        })
+        .inner;
+    if cancel || escape {
+        app.album.cancel_delete();
+    } else if confirm {
+        app.album.confirm_delete(ctx);
+    }
 }
 
 pub(super) enum EditorDiscardAction {
+    Quit,
+    QuitCapture,
     ReturnToAlbum,
     OpenFile(PathBuf),
     Paste,
@@ -838,6 +906,12 @@ pub(super) enum EditorDiscardAction {
 
 fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Context) {
     match action {
+        EditorDiscardAction::Quit => {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        }
+        EditorDiscardAction::QuitCapture => {
+            app.editor_discard = Some(EditorDiscardAction::Quit);
+        }
         EditorDiscardAction::ReturnToAlbum => {
             app.studio.discard_image();
             app.page = Page::Album;
@@ -947,32 +1021,49 @@ fn render_editor_discard(
         return;
     };
     let message = match action {
+        EditorDiscardAction::Quit => s.save_before_exit(),
+        EditorDiscardAction::QuitCapture => s.save_capture_before_exit(),
         EditorDiscardAction::ReturnToAlbum => s.discard_to_album(),
         _ => s.discard_to_replace(),
     };
-    let busy = app.studio.saving || app.studio.loading;
+    let quitting = app.quitting();
+    let capture = matches!(action, EditorDiscardAction::QuitCapture);
+    let busy = if quitting {
+        app.work_pending()
+    } else {
+        app.studio.saving || app.studio.loading
+    };
     let cancel_key = !opening && fresh_escape(ctx);
-    let (discard, cancel, save) = egui::Modal::new(egui::Id::new("xscreen_editor_discard"))
-        .frame(
-            egui::Frame::NONE
-                .fill(p.bar)
-                .stroke(Stroke::new(1.0_f32, p.line))
-                .corner_radius(CornerRadius::same(RADIUS_MD_U8))
-                .inner_margin(Margin::same(16)),
-        )
+    let id = egui::Id::new(("xscreen_editor_discard", capture));
+    let (discard, cancel, save) = egui::Modal::new(id)
+        .frame(confirmation_frame(p))
         .show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading(RichText::new(s.unsaved_changes()).size(15.0).color(p.text));
+            let waiting = quitting && busy;
+            let title = if waiting {
+                s.tray_exit()
+            } else {
+                s.unsaved_changes()
+            };
+            ui.heading(RichText::new(title).size(15.0).color(p.text));
             ui.add_space(4.0);
-            ui.label(RichText::new(message).size(BODY_SIZE).color(p.text));
-            if busy {
+            ui.label(
+                RichText::new(if waiting {
+                    s.finishing_exports()
+                } else {
+                    message
+                })
+                .size(BODY_SIZE)
+                .color(p.text),
+            );
+            if busy && !waiting {
                 let status = if app.studio.saving {
                     s.saving_image()
                 } else {
                     s.loading_thumb()
                 };
                 ui.label(RichText::new(status).size(LABEL_SIZE).color(p.muted));
-            } else if let Some(error) = &app.studio.error {
+            } else if !capture && let Some(error) = &app.studio.error {
                 ui.label(RichText::new(error).size(LABEL_SIZE).color(p.err));
             }
             ui.add_space(12.0);
@@ -987,6 +1078,10 @@ fn render_editor_discard(
                     BtnKind::Subtle,
                     p,
                 );
+                if waiting {
+                    cancel.request_focus();
+                    return (false, cancel.clicked(), false);
+                }
                 let discard = compact_btn(
                     ui,
                     None,
@@ -1001,7 +1096,12 @@ fn render_editor_discard(
                     None,
                     Some(s.save()),
                     s.save(),
-                    !busy && app.studio.has_image(),
+                    !busy
+                        && if capture {
+                            app.selection.is_some_and(|r| r.width >= 8 && r.height >= 8)
+                        } else {
+                            app.studio.has_image()
+                        },
                     BtnKind::SolidAccent,
                     p,
                 );
@@ -1021,11 +1121,21 @@ fn render_editor_discard(
         return;
     }
     if cancel_key || cancel {
+        if quitting {
+            app.cancel_quit(ctx);
+            return;
+        }
         if matches!(action, EditorDiscardAction::Capture) {
             app.settings = false;
             ctx.request_repaint();
         }
         app.editor_discard = None;
+    } else if save && !busy && capture {
+        if let Some(frame) = app.selection_snapshot() {
+            app.export_frame(frame, super::Export::Save);
+            app.editor_discard = Some(EditorDiscardAction::Quit);
+            ctx.request_repaint();
+        }
     } else if save && !busy {
         app.studio
             .save_image(false, app.config.save_folder(), app.config.lang, ctx);
@@ -1048,27 +1158,47 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     let s = Strings::new(app.config.lang);
     let confirmation_was_open = app.editor_discard.is_some();
 
-    app.album.poll(ctx, &s);
+    let album_failed = app.album.poll(ctx, &s);
+    if album_failed && app.quitting() {
+        app.cancel_quit(ctx);
+        app.error = Some(s.exit_cancelled().into());
+        app.page = Page::Album;
+    }
     if app.page == Page::Album && app.album.entries.is_empty() && !app.album.loading {
         app.album.refresh(app.config.save_folder(), ctx, false);
     }
-    if app.page == Page::Editor {
+    if app.page == Page::Editor && (!app.quitting() || app.studio.has_image()) {
         app.studio.ensure_ready(ctx);
     }
 
+    let waiting_for_studio =
+        app.studio.saving || app.studio.loading || app.studio.pending_copies > 0;
     let studio_out = app.studio.poll(ctx, &s);
     if let Some(inv) = studio_out.invalidate_album_path {
         app.album.invalidate_path(&inv);
     }
     if studio_out.refresh_album {
-        app.album.refresh(app.config.save_folder(), ctx, true);
+        app.album.refresh_after_write(app.config.save_folder(), ctx);
     }
     if let Some(notice) = studio_out.notice {
         app.album.set_notice(notice);
     }
+    if app.quitting() {
+        if waiting_for_studio && app.studio.error.is_some() && !app.studio.is_modified() {
+            app.cancel_quit(ctx);
+            app.error = Some(s.exit_cancelled().into());
+        } else if !app.work_pending()
+            && !app.studio.is_modified()
+            && matches!(app.editor_discard, Some(EditorDiscardAction::Quit))
+        {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+    }
     // An in-flight save can finish with newer edits still on the canvas.
     // Only continue when the exact current document is safely on disk.
     if confirmation_was_open
+        && !app.quitting()
         && !app.studio.saving
         && !app.studio.loading
         && app.studio.error.is_none()
@@ -1087,6 +1217,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
 
     // Global window Escape behavior (when not caught by Editor canvas/crop/text or shortcut recorder)
     if !confirmation_was_open
+        && app.album.deletion.is_none()
         && !was_recording_hotkey
         && !app.recording_hotkey
         && app.page != Page::Editor
@@ -1094,8 +1225,6 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     {
         if app.page == Page::Album && app.album.preview.is_some() {
             app.album.close_preview();
-        } else if ctx.data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()).is_some()) {
-            ctx.data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         } else {
             app.cancel_hotkey_recording();
             app.settings = false;
@@ -1206,6 +1335,9 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
     render_editor_discard(app, ctx, p, &s, !confirmation_was_open);
+    if app.page == Page::Album && app.editor_discard.is_none() {
+        render_delete_dialog(app, ctx, p, &s);
+    }
 }
 
 fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
@@ -1572,7 +1704,7 @@ fn render_status_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings
                         }
                         if status_chip(ui, "+", false, p).clicked() {
                             app.studio.fit_mode = false;
-                            app.studio.zoom = (app.studio.zoom * 1.25).clamp(0.10, 8.0);
+                            app.studio.zoom = (app.studio.zoom * 1.25).clamp(0.05, 8.0);
                         }
                         let zoom_lbl = format!("{:.0}%", app.studio.zoom * 100.0);
                         if status_chip(
@@ -1590,7 +1722,7 @@ fn render_status_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings
                         }
                         if status_chip(ui, "−", false, p).clicked() {
                             app.studio.fit_mode = false;
-                            app.studio.zoom = (app.studio.zoom / 1.25).clamp(0.10, 8.0);
+                            app.studio.zoom = (app.studio.zoom / 1.25).clamp(0.05, 8.0);
                         }
                         ui.label(
                             RichText::new(format!(
@@ -1775,19 +1907,8 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         return;
     }
 
-    let query_lower = app.album.query.trim().to_lowercase();
-    let filtered_indices: Vec<usize> = if query_lower.is_empty() {
-        (0..app.album.entries.len()).collect()
-    } else {
-        app.album
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| e.name_lower.contains(&query_lower).then_some(i))
-            .collect()
-    };
-
-    if !preview_open && filtered_indices.is_empty() {
+    let total = app.album.update_filter();
+    if !preview_open && total == 0 {
         ui.add_space(48.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -1821,7 +1942,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let meta_h = 30.0;
     let well_h = (width * 0.58).round();
     let height = well_h + meta_h;
-    let rows = filtered_indices.len().div_ceil(columns);
+    let rows = total.div_ceil(columns);
 
     let mut preview_path: Option<PathBuf> = None;
     let mut open_in_editor: Option<PathBuf> = None;
@@ -1829,17 +1950,15 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let mut open_ext_path: Option<PathBuf> = None;
     let mut delete_path: Option<PathBuf> = None;
 
-    let armed_delete = ui
-        .ctx()
-        .data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()));
-
     ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, height, rows, |ui, range| {
+            app.album.visible_range(range.start * columns..(range.end * columns).min(total));
             for row in range {
                 ui.horizontal(|ui| {
-                    for &entry_idx in filtered_indices.iter().skip(row * columns).take(columns) {
+                    for pos in row * columns..((row + 1) * columns).min(total) {
+                        let entry_idx = app.album.filtered_index(pos);
                         let entry = app.album.entries[entry_idx].clone();
                         let sense = if preview_open {
                             egui::Sense::hover()
@@ -1855,8 +1974,6 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
                         // Hover quick actions at top-right of thumbnail
                         let pointer_in_tile = !preview_open && ui.rect_contains_pointer(rect);
-                        let is_armed =
-                            !preview_open && armed_delete.as_deref() == Some(entry.path.as_path());
                         let highlighted =
                             !preview_open && (response.has_focus() || pointer_in_tile);
 
@@ -1940,7 +2057,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
                         // Hover quick action overlay bar (Edit, Copy, Open, Delete)
                         let mut quick_clicked = false;
-                        if pointer_in_tile || is_armed {
+                        if pointer_in_tile {
                             let btn_sz = 22.0;
                             let strip_w = btn_sz * 4.0 + 7.0;
                             let strip_rect = Rect::from_min_size(
@@ -1965,19 +2082,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 (UiIcon::Editor, s.edit_image(), false),
                                 (UiIcon::Copy, s.copy_image(), false),
                                 (UiIcon::Open, s.open_external(), false),
-                                (
-                                    if is_armed {
-                                        UiIcon::Check
-                                    } else {
-                                        UiIcon::Delete
-                                    },
-                                    if is_armed {
-                                        s.confirm_delete()
-                                    } else {
-                                        s.delete()
-                                    },
-                                    true,
-                                ),
+                                (UiIcon::Delete, s.delete(), true),
                             ]
                             .into_iter()
                             .enumerate()
@@ -1994,7 +2099,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                     ui.make_persistent_id(("tile_q", &entry.path, slot)),
                                     egui::Sense::click(),
                                 );
-                                if q_resp.hovered() || (danger && is_armed) {
+                                if q_resp.hovered() {
                                     ui.painter().rect_filled(
                                         cell_r,
                                         2.0,
@@ -2021,18 +2126,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                         0 => open_in_editor = Some(entry.path.clone()),
                                         1 => copy_path = Some(entry.path.clone()),
                                         2 => open_ext_path = Some(entry.path.clone()),
-                                        3 => {
-                                            if is_armed {
-                                                delete_path = Some(entry.path.clone());
-                                            } else {
-                                                ui.ctx().data_mut(|d| {
-                                                    d.insert_temp(
-                                                        delete_confirm_id(),
-                                                        entry.path.clone(),
-                                                    )
-                                                });
-                                            }
-                                        }
+                                        3 => delete_path = Some(entry.path.clone()),
                                         _ => {}
                                     }
                                 }
@@ -2098,15 +2192,13 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         });
 
     if let Some(path) = preview_path {
-        ui.ctx()
-            .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         app.album.open_preview(path, ui.ctx());
     }
     if app.album.preview.is_some() {
         render_album_preview(
             app,
             ui.ctx(),
-            &filtered_indices,
+            total,
             p,
             s,
             &mut open_in_editor,
@@ -2122,49 +2214,10 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         app.native.open_path(&path);
     }
     if let Some(path) = delete_path {
-        ui.ctx()
-            .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
-        let was_previewed = app
-            .album
-            .preview
-            .as_ref()
-            .is_some_and(|pv| pv.path == path);
-        let next_preview = if was_previewed {
-            filtered_indices
-                .iter()
-                .position(|&i| app.album.entries[i].path == path)
-                .and_then(|pos| {
-                    if pos + 1 < filtered_indices.len() {
-                        Some(app.album.entries[filtered_indices[pos + 1]].path.clone())
-                    } else if pos > 0 {
-                        Some(app.album.entries[filtered_indices[pos - 1]].path.clone())
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                app.album.invalidate_path(&path);
-                if was_previewed {
-                    if let Some(np) = next_preview {
-                        app.album.open_preview(np, ui.ctx());
-                    } else {
-                        app.album.close_preview();
-                    }
-                }
-                app.album.set_notice(s.deleted_notice());
-                app.album.refresh(app.config.save_folder(), ui.ctx(), true);
-            }
-            Err(e) => app.error = Some(s.err_delete_file(&e)),
-        }
+        app.album.request_delete(&path);
     }
     if let Some(path) = open_in_editor {
         app.album.close_preview();
-        ui.ctx()
-            .data_mut(|d| d.remove::<PathBuf>(delete_confirm_id()));
         request_editor_action(app, EditorDiscardAction::OpenFile(path), ui.ctx());
     }
 }
@@ -2173,7 +2226,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 fn render_album_preview(
     app: &mut App,
     ctx: &egui::Context,
-    filtered_indices: &[usize],
+    total: usize,
     p: Palette,
     s: &Strings,
     open_in_editor: &mut Option<PathBuf>,
@@ -2184,28 +2237,28 @@ fn render_album_preview(
     let Some(cur_path) = app.album.preview.as_ref().map(|pv| pv.path.clone()) else {
         return;
     };
-    let cur_pos = filtered_indices
-        .iter()
-        .position(|&i| app.album.entries[i].path == cur_path);
-    let total = filtered_indices.len();
+    let cur_pos = app.album.position(&cur_path);
+    let entry_at = |pos| &app.album.entries[app.album.filtered_index(pos)];
     let prev_target = cur_pos
         .and_then(|pos| pos.checked_sub(1))
-        .map(|pos| app.album.entries[filtered_indices[pos]].path.clone());
+        .map(|pos| entry_at(pos).path.clone());
     let next_target = cur_pos
         .filter(|&pos| pos + 1 < total)
-        .map(|pos| app.album.entries[filtered_indices[pos + 1]].path.clone());
+        .map(|pos| entry_at(pos + 1).path.clone());
 
-    let entry_meta = cur_pos.map(|pos| app.album.entries[filtered_indices[pos]].clone());
+    let entry_meta = cur_pos.map(|pos| entry_at(pos).clone());
 
     // Keep drawing the preview while a keyboard navigation request is handled.
     let mut nav_to = None;
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
-        nav_to = prev_target.clone();
-    } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
-        nav_to = next_target.clone();
-    }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
-        *copy_path = Some(cur_path.clone());
+    if app.album.deletion.is_none() {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+            nav_to = prev_target.clone();
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+            nav_to = next_target.clone();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
+            *copy_path = Some(cur_path.clone());
+        }
     }
 
     let screen = ctx.content_rect();
@@ -2290,37 +2343,19 @@ fn render_album_preview(
                             close_now = true;
                         }
                         bar_divider(ui, 24.0, p);
-                        let armed = ctx
-                            .data_mut(|d| d.get_temp::<PathBuf>(delete_confirm_id()))
-                            .as_deref()
-                            == Some(cur_path.as_path());
                         if compact_btn(
                             ui,
-                            Some(if armed { UiIcon::Check } else { UiIcon::Delete }),
-                            armed.then_some(s.confirm_delete()),
-                            if armed {
-                                s.confirm_delete()
-                            } else {
-                                s.delete()
-                            },
+                            Some(UiIcon::Delete),
+                            None,
+                            s.delete(),
                             true,
                             BtnKind::Danger,
                             p,
                         )
-                        .on_hover_text(if armed {
-                            s.confirm_delete()
-                        } else {
-                            s.delete()
-                        })
+                        .on_hover_text(s.delete())
                         .clicked()
                         {
-                            if armed {
-                                *delete_path = Some(cur_path.clone());
-                            } else {
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(delete_confirm_id(), cur_path.clone())
-                                });
-                            }
+                            *delete_path = Some(cur_path.clone());
                         }
                         if compact_btn(
                             ui,
@@ -2413,10 +2448,9 @@ fn render_album_preview(
                     // Scroll wheel zoom inside lightbox
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
                     if stage_resp.hovered() && scroll_y != 0.0 {
-                        let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
                         let old_z = pv.zoom;
-                        let new_z = (old_z * factor).clamp(0.10, 8.0);
-                        if (new_z - old_z).abs() > 1e-4 {
+                        let new_z = studio::wheel_zoom(old_z, scroll_y, 0.05, 8.0);
+                        if new_z != old_z {
                             if let Some(cursor) = ctx.input(|i| i.pointer.interact_pos()) {
                                 let rel = cursor - (stage_rect.center() + pv.pan);
                                 pv.pan += rel * (1.0 - new_z / old_z);
@@ -2456,7 +2490,7 @@ fn render_album_preview(
 
                     let painter = ui.painter().with_clip_rect(stage_rect);
                     let visible_img = img_rect.intersect(stage_rect);
-                    if visible_img.is_positive() {
+                    if pv.transparent && visible_img.is_positive() {
                         studio::paint_checkerboard(&painter, visible_img, p.light);
                     }
                     painter.image(
@@ -2607,13 +2641,7 @@ fn render_album_preview(
     }
 }
 
-fn editor_view(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    p: Palette,
-    s: &Strings,
-    native_paste: bool,
-) {
+fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native_paste: bool) {
     let ctx = ui.ctx().clone();
     let text_editing = app.studio.editor.text_at.is_some();
     if app.editor_discard.is_none() && text_editing && fresh_escape(&ctx) {
@@ -2668,14 +2696,14 @@ fn editor_view(
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
                 && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
             {
-                app.studio.sync_blurs(&ctx, true);
+                app.studio.sync_blurs(&ctx);
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
             }) && app.studio.editor.delete_selected()
             {
-                app.studio.sync_blurs(&ctx, true);
+                app.studio.sync_blurs(&ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 if app.studio.crop_mode && app.studio.crop_rect.is_some() {
@@ -2919,7 +2947,7 @@ fn editor_view(
                     {
                         app.studio.editor.commit_text();
                         app.studio.editor.clear_all();
-                        app.studio.sync_blurs(&ctx, true);
+                        app.studio.sync_blurs(&ctx);
                     }
                     if compact_btn(
                         ui,
@@ -3328,7 +3356,7 @@ fn editor_view(
                             {
                                 app.studio.editor.break_coalesce();
                                 app.studio.editor.select_blur(kind);
-                                app.studio.sync_blurs(&ctx, true);
+                                app.studio.sync_blurs(&ctx);
                             }
                         }
                     }
@@ -3471,7 +3499,7 @@ fn editor_view(
                             .clicked()
                                 && app.studio.editor.delete_selected()
                             {
-                                app.studio.sync_blurs(&ctx, true);
+                                app.studio.sync_blurs(&ctx);
                             }
                             if compact_btn(
                                 ui,
@@ -3486,7 +3514,7 @@ fn editor_view(
                             .clicked()
                                 && app.studio.editor.bring_selected_to_front()
                             {
-                                app.studio.sync_blurs(&ctx, true);
+                                app.studio.sync_blurs(&ctx);
                             }
                             if compact_btn(
                                 ui,
@@ -3501,7 +3529,7 @@ fn editor_view(
                             .clicked()
                                 && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
                             {
-                                app.studio.sync_blurs(&ctx, true);
+                                app.studio.sync_blurs(&ctx);
                             }
                         });
                     }
@@ -3544,10 +3572,9 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     // Zoom with Scroll wheel around pointer
     let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
     if in_canvas && scroll_y != 0.0 && app.studio.editor.text_at.is_none() {
-        let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
         let old_zoom = app.studio.zoom;
-        let new_zoom = (old_zoom * factor).clamp(0.10, 8.0);
-        if (new_zoom - old_zoom).abs() > 1e-4 {
+        let new_zoom = studio::wheel_zoom(old_zoom, scroll_y, 0.05, 8.0);
+        if new_zoom != old_zoom {
             if let Some(cursor) = pointer_pos {
                 let rel = cursor - (canvas_rect.center() + app.studio.pan);
                 app.studio.pan += rel * (1.0 - new_zoom / old_zoom);
@@ -3666,9 +3693,10 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             }
         } else {
             // Right-click anywhere on an annotation immediately selects it and switches to Select!
-            if secondary_clicked
-                && let Some(hit_idx) =
-                    edit::hit_shape(&app.studio.editor.shapes, pt, hit_tol_px, text_layout)
+            let hovered_shape = if secondary_clicked || (app.studio.editor.tool == Tool::Select && app.studio.shape_drag.is_none()) {
+                app.studio.editor.shapes.hit(pt, hit_tol_px, text_layout)
+            } else { None };
+            if secondary_clicked && let Some(hit_idx) = hovered_shape
             {
                 app.studio.editor.commit_text();
                 app.studio.editor.select_tool(Tool::Select);
@@ -3682,8 +3710,6 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                 .and_then(|idx| app.studio.editor.shapes.get(idx))
                 .and_then(|sh| edit::hit_shape_handle(sh, pt, handle_tol_px, text_layout));
 
-            let hovered_shape =
-                edit::hit_shape(&app.studio.editor.shapes, pt, hit_tol_px, text_layout);
 
             // Cursor feedback
             if let Some(sh_h) = hovered_shape_handle {
@@ -3807,7 +3833,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
 
     // Ongoing drag updates
     if app.editor_discard.is_none()
-        && primary_down
+        && (primary_down || primary_released)
         && let Some(pos) = pointer_pos
     {
         let pt = to_img(pos);
@@ -3975,7 +4001,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         }
     }
 
-    app.studio.sync_blurs(&ctx, false);
+    app.studio.sync_blurs(&ctx);
 
     // Paint workspace, checkerboard, base image, annotations, selection handles, and crop overlay
     let painter = ui.painter().with_clip_rect(canvas_rect);
@@ -3993,7 +4019,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     ));
 
     let visible_img = img_rect.intersect(canvas_rect);
-    if visible_img.is_positive() {
+    if app.studio.transparent && visible_img.is_positive() {
         studio::paint_checkerboard(&painter, visible_img, p.light);
     }
     if let Some(tex) = &app.studio.texture {
@@ -4024,11 +4050,8 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         &img_bounds,
         img_rect.min,
         zoom,
-        &app.studio.editor.shapes,
-        app.studio.editor.editing_text_index,
-        app.studio.editor.draft.as_ref(),
-        &app.studio.blur_patches,
-        app.studio.draft_blur.as_ref().map(|(_, t)| t),
+        &app.studio.editor,
+        &app.studio.blurs,
     );
 
     // Draft blur outline

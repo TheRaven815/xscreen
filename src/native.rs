@@ -897,18 +897,13 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-pub fn window_at(point: (i32, i32)) -> Option<Region> {
+pub fn capture_windows() -> Vec<Region> {
     struct Context {
-        pt: POINT,
-        found: Option<Region>,
+        found: Vec<Region>,
         own_pid: u32,
     }
     let mut ctx = Context {
-        pt: POINT {
-            x: point.0,
-            y: point.1,
-        },
-        found: None,
+        found: Vec::new(),
         own_pid: std::process::id(),
     };
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
@@ -932,21 +927,19 @@ pub fn window_at(point: (i32, i32)) -> Option<Region> {
             if hr.is_err() {
                 let _ = GetWindowRect(hwnd, &mut rect);
             }
-            if rect.left <= ctx.pt.x
-                && ctx.pt.x < rect.right
-                && rect.top <= ctx.pt.y
-                && ctx.pt.y < rect.bottom
-            {
+            let mut cloaked = 0u32;
+            let _ =
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+            if cloaked == 0 && rect.right > rect.left && rect.bottom > rect.top {
                 let width = (rect.right - rect.left) as u32;
                 let height = (rect.bottom - rect.top) as u32;
                 if width >= 8 && height >= 8 {
-                    ctx.found = Some(Region {
+                    ctx.found.push(Region {
                         x: rect.left,
                         y: rect.top,
                         width,
                         height,
                     });
-                    return FALSE;
                 }
             }
             TRUE
@@ -956,6 +949,68 @@ pub fn window_at(point: (i32, i32)) -> Option<Region> {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
     }
     ctx.found
+}
+
+pub fn window_at(windows: &[Region], (x, y): (i32, i32)) -> Option<Region> {
+    windows
+        .iter()
+        .copied()
+        .find(|r| x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32)
+}
+
+pub fn free_selection() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+pub fn snap_edge(start: i32, length: u32, targets: &[i32]) -> i32 {
+    let end = start + length as i32;
+    let a = snap_value(start, targets, 6) - start;
+    let b = snap_value(end, targets, 6) - end;
+    let cost = |edge: i32, delta: i32| {
+        if delta == 0 && !targets.contains(&edge) {
+            7
+        } else {
+            delta.abs()
+        }
+    };
+    start + if cost(start, a) <= cost(end, b) { a } else { b }
+}
+
+pub fn hide_studio() -> Option<isize> {
+    let hwnd = find_main_window()?;
+    unsafe {
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    Some(hwnd.0 as isize)
+}
+
+/// Called on the capture worker after hiding Studio on its owning thread.
+pub fn wait_for_desktop(handle: Option<isize>, deadline: std::time::Instant) -> bool {
+    let hidden =
+        || handle.is_some_and(|bits| unsafe { !IsWindowVisible(HWND(bits as _)).as_bool() });
+    if hidden() && unsafe { DwmFlush() }.is_ok() && hidden() {
+        return true;
+    }
+    thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    !find_main_window().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+}
+
+/// Only reveal a fitted overlay after its first buffer swap. Waiting for the
+/// next eframe command batch would add a second full pass over every monitor.
+pub fn reveal_overlay(title: &str, first: bool) -> bool {
+    find_own_window(title).is_ok_and(|hwnd| unsafe {
+        if first {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        IsWindowVisible(hwnd).as_bool()
+    })
 }
 
 pub fn snap_value(val: i32, targets: &[i32], threshold: i32) -> i32 {
@@ -980,6 +1035,26 @@ pub const NOTICE: u32 = WM_APP + 3;
 pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
 pub const COPIED_AND_SAVED: u32 = WM_APP + 9;
+
+/// Called on an album worker. Unlike DeleteItem with undo flags, RecycleItem
+/// fails rather than silently deleting a file on a volume without a bin.
+pub fn recycle_file(path: &std::path::Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| {
+            let file: IShellItem = SHCreateItemFromParsingName(&name, None)?;
+            let bin: IShellItem =
+                SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+            let source: ITransferSource = file.GetParent()?.BindToHandler(None, &BHID_Transfer)?;
+            source.RecycleItem(&file, &bin, TSF_NORMAL.0 as u32)?;
+            Ok(())
+        })();
+        CoUninitialize();
+        result
+    }
+}
 
 /// Called on the export worker, which retains the flattened frame until the user decides.
 pub fn retry_export(message: &str) -> bool {
@@ -1458,7 +1533,6 @@ pub fn ensure_main_paste_shortcut_hook(ctx: &egui::Context) {
     #[cfg(test)]
     {
         let _ = ctx;
-        return;
     }
     #[cfg(not(test))]
     {
@@ -1500,7 +1574,7 @@ pub fn attach_paste_shortcut_hook(title: &str, ctx: &egui::Context) -> Option<is
     #[cfg(test)]
     {
         let _ = (title, ctx);
-        return None;
+        None
     }
     #[cfg(not(test))]
     {
@@ -1864,7 +1938,7 @@ pub fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
 
 pub enum Event {
     Activate,
-    Toggle,
+    Toggle(std::time::Instant),
     Cancel,
     Settings,
     Album,
@@ -2165,14 +2239,14 @@ unsafe extern "system" fn window_proc(
         let state = &mut *state;
         match message {
             WM_COMMAND => match wparam.0 as u32 & 0xffff {
-                CAPTURE => state.send(Event::Toggle),
+                CAPTURE => state.send(Event::Toggle(std::time::Instant::now())),
                 SETTINGS => state.send(Event::Settings),
                 ALBUM => state.send(Event::Album),
                 EDITOR => state.send(Event::Editor),
                 EXIT => state.send(Event::Quit),
                 _ => {}
             },
-            WM_HOTKEY => state.send(Event::Toggle),
+            WM_HOTKEY => state.send(Event::Toggle(std::time::Instant::now())),
             WM_DISPLAYCHANGE => state.send(Event::Cancel),
             PAUSE_HOTKEY => {
                 if wparam.0 != 0 {
@@ -2233,7 +2307,7 @@ unsafe extern "system" fn window_proc(
                         .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(400));
                     if !debounced {
                         state.last_tray_click = Some(now);
-                        state.send(Event::Toggle);
+                        state.send(Event::Toggle(std::time::Instant::now()));
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, state),
@@ -2383,7 +2457,7 @@ unsafe fn menu(hwnd: HWND, state: &State) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         match selected {
-            CAPTURE => state.send(Event::Toggle),
+            CAPTURE => state.send(Event::Toggle(std::time::Instant::now())),
             ALBUM => state.send(Event::Album),
             FOLDER => reveal_folder(hwnd, &cfg.save_folder().unwrap_or_default()),
             SETTINGS => state.send(Event::Settings),
@@ -2440,6 +2514,89 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "shows small black/white test windows on a live Windows desktop"]
+    fn studio_hide_pixel_probe() {
+        use crate::capture::{Capture, DesktopCapture};
+        use std::time::{Duration, Instant};
+        const SS_BLACKRECT: u32 = 4;
+        const SS_WHITERECT: u32 = 6;
+        struct Probe(HWND);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let monitors = DesktopCapture.monitors().unwrap();
+            assert!(!monitors.is_empty());
+            for (i, monitor) in monitors.iter().enumerate() {
+                let create = |title, fill, pad: i32| {
+                    Probe(
+                        CreateWindowExW(
+                            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            w!("STATIC"),
+                            title,
+                            WS_POPUP | WINDOW_STYLE(fill),
+                            monitor.bounds.x + 64 - pad,
+                            monitor.bounds.y + 64 - pad,
+                            64 + pad * 2,
+                            64 + pad * 2,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                };
+                let background = create(w!("Probe backdrop"), SS_BLACKRECT, 24);
+                let studio = create(w!("xscreen — Probe"), SS_WHITERECT, 8);
+                let _ = ShowWindow(background.0, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(background.0);
+                DwmFlush().unwrap();
+                let sample = || {
+                    let frame = DesktopCapture.frame(monitor).unwrap();
+                    frame
+                        .bgra
+                        .chunks_exact(monitor.bounds.width as usize * 4)
+                        .skip(64)
+                        .take(64)
+                        .flat_map(|row| row[64 * 4..128 * 4].as_chunks::<4>().0)
+                        .filter(|p| p[0] > 128)
+                        .count()
+                };
+                assert_eq!(sample(), 0, "invalid backdrop on display {i}");
+                let count = (100 + monitors.len() - 1 - i) / monitors.len();
+                for attempt in 0..count {
+                    let _ = ShowWindow(studio.0, SW_SHOWNOACTIVATE);
+                    let _ = UpdateWindow(studio.0);
+                    DwmFlush().unwrap();
+                    assert_eq!(
+                        sample(),
+                        4096,
+                        "probe not visible on display {i}, attempt {attempt}"
+                    );
+                    let hwnd = hide_studio();
+                    assert_eq!(hwnd, Some(studio.0.0 as isize));
+                    assert!(wait_for_desktop(
+                        hwnd,
+                        Instant::now() + Duration::from_millis(180)
+                    ));
+                    assert_eq!(
+                        sample(),
+                        0,
+                        "visible pixels on display {i}, attempt {attempt}"
+                    );
+                }
+                println!("display {i}: {count} verified hides");
+            }
+        }
+    }
+
+    #[test]
     fn format_local_uses_offset_and_png_saves_skip_existing() {
         assert_eq!(
             format_local(0 - i64::from(local_offset_secs())),
@@ -2471,6 +2628,35 @@ mod tests {
         let (decoded_dib, sz2) = parse_dib_to_bgra(&dib).unwrap();
         assert_eq!(sz2, [2, 2]);
         assert_eq!(decoded_dib, bgra);
+    }
+
+    #[test]
+    fn frozen_windows_keep_z_order_and_snap_the_nearest_edge() {
+        let front = Region {
+            x: -20,
+            y: 10,
+            width: 80,
+            height: 100,
+        };
+        for n in [5, 50] {
+            let mut windows = vec![
+                Region {
+                    x: -100,
+                    y: 0,
+                    width: 400,
+                    height: 200
+                };
+                n
+            ];
+            windows[0] = front;
+            for x in -20..60 {
+                assert_eq!(window_at(&windows, (x, 30)), Some(front));
+            }
+            assert_eq!(window_at(&windows, (60, 30)), Some(windows[1]));
+        }
+        assert_eq!(snap_edge(4, 95, &[0, 100]), 5);
+        assert_eq!(snap_edge(4, 95, &[]), 4);
+        assert_eq!(snap_edge(0, 95, &[0, 100]), 0);
     }
 
     #[test]

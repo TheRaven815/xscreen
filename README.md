@@ -120,6 +120,7 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 | --- | --- |
 | `Print Screen` | Start capture globally *(customizable via live recorder in Settings)* |
 | `Alt` (hold) | Snap selection to window bounds under cursor |
+| `Shift` (hold while selecting, moving or resizing a capture) | Temporarily disable edge snapping for pixel-precise positioning |
 | `Shift` (hold) | Snap lines/arrows/freehand to `0°/45°/90°`, `1:1` shapes, or `15°` rotation |
 | `Enter` | Copy selected region to clipboard *(or edit selected text)* |
 | `Ctrl+C` | Copy the selected shape, or copy the capture if no shape is selected |
@@ -140,7 +141,7 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 | `P` / `H` / `T` / `N` / `B` | Editor | Pen / Highlighter / Text / Step Number / Blur & Mosaic |
 | `C` | Editor | Toggle non-destructive Crop (`Enter` applies) |
 | `Space + Drag` / Middle-drag | Editor | Pan canvas |
-| `Mouse Wheel` | Editor | Zoom around cursor (`10%–800%`) |
+| `Mouse Wheel` | Editor / Lightbox | Zoom around cursor (`5%–800%`), proportional to scroll distance |
 | `Ctrl+V` | Editor | Paste image from clipboard |
 | `Ctrl+C` | Editor / Lightbox | Copy image to clipboard |
 | `Ctrl+S` / `Ctrl+Shift+S` | Editor | Overwrite PNG / Save separate PNG copy |
@@ -167,6 +168,25 @@ cargo run --locked
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+### Local performance checks
+
+Exit any running instance before testing. These PowerShell checks open real windows on the current Windows desktop. The drag benchmark sends window messages to Studio using a temporary 3840×2160 PNG; keep the test window unobstructed.
+
+```powershell
+cargo build --locked --release
+pwsh -NoProfile -File tests/native-smoke.ps1 -Performance
+pwsh -NoProfile -File tests/native-smoke.ps1 -DragBenchmark
+cargo test --locked studio_hide_pixel_probe -- --ignored --nocapture
+```
+
+`-Performance` compares the first tray capture, returns after 5 and 95 seconds, and capture from Studio. `-DragBenchmark` prints three 30-second summaries and removes its temporary profile. The pixel probe checks 100 hide/capture cycles with black and white test windows. For a CPU-only comparison without display timing, run `cargo test --locked --release studio_drag_benchmark -- --ignored --nocapture`.
+
+For manual diagnostics, start xscreen with `XSCREEN_PERF=1`. Closing a capture or returning to the tray writes a summary to `%APPDATA%\xscreen\perf.jsonl` (size capped, no image data, coordinates or file names). Long sessions split at 32,768 input samples. Compare the same workload on each display setup.
+
+- `capture_ms` starts at the shortcut notification and includes hiding Studio, capture and conversion. `first_visible_ms` includes the first buffer swap and native window visibility on every monitor. Targets are 100 and 150 ms respectively. These are application timings, not physical display scanout.
+- `upload_submit_ms` includes UI preparation and tessellation up to the first Glow callback after texture submission. `tracked_upload_bytes` counts instrumented texture updates. `input_to_swap` starts when egui processes input.
+- `interaction` reports intervals between active drag/scroll frames, excluding input gaps of 250 ms or more. Compare p95 with 16.7/8.3/6.9 ms at 60/120/144 Hz, plus p99 and `over_33ms`. `peak_jobs` includes active and pending image work. CPU, busiest process GPU engine and working set are sampled every 500 ms; unavailable counters are `null`.
 
 <details>
 <summary><strong>Build a portable release EXE &amp; publish a GitHub Release</strong></summary>

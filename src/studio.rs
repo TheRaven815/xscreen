@@ -11,7 +11,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 #[derive(Clone, Debug)]
@@ -54,15 +54,49 @@ pub enum CropDrag {
     },
 }
 
+pub enum Source {
+    Image(Arc<Vec<u8>>),
+    Desktop(Arc<Vec<Frame>>),
+}
+
+pub struct Snapshot {
+    pub source: Source,
+    pub bounds: Region,
+    pub shapes: edit::Shapes,
+}
+
+impl Snapshot {
+    pub fn render(self) -> Frame {
+        let bounds = self.bounds;
+        let mut frame = match self.source {
+            Source::Image(pixels) => Frame {
+                bounds,
+                bgra: Arc::unwrap_or_clone(pixels),
+            },
+            Source::Desktop(frames) => Frame::compose(&frames, bounds),
+        };
+        edit::bake(&mut frame.bgra, bounds, &self.shapes);
+        frame
+    }
+}
+
+struct SaveRequest {
+    image: Snapshot,
+    signature: u64,
+    as_copy: bool,
+    save_folder: Option<PathBuf>,
+    lang: Lang,
+}
+
 struct CropRoot {
-    bgra: Vec<u8>,
+    bgra: Arc<Vec<u8>>,
     width: u32,
     height: u32,
 }
 
 struct CanvasBackup {
     region: Region,
-    shapes: Vec<Shape>,
+    shapes: edit::Shapes,
     next_number: u32,
 }
 
@@ -82,14 +116,12 @@ enum StudioMsg {
 pub struct ImageStudio {
     pub source_path: Option<PathBuf>,
     pub from_capture: bool,
-    pub base_bgra: Vec<u8>,
+    pub base_bgra: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub texture: Option<egui::TextureHandle>,
-    committed_bgra: Vec<u8>,
-    pub blur_patches: Vec<egui::TextureHandle>,
-    shapes_hash: u64,
-    pub draft_blur: Option<(u64, egui::TextureHandle)>,
+    pub transparent: bool,
+    pub blurs: crate::blur::Cache,
     pub editor: Editor,
     copied_shape_clipboard_seq: Option<u32>,
     pub shape_drag: Option<ShapeDrag>,
@@ -107,9 +139,10 @@ pub struct ImageStudio {
     nearest_filter: bool,
     pub loading: bool,
     pub saving: bool,
+    pub pending_copies: usize,
     pub last_saved_at: Option<(std::time::Instant, bool)>,
     origin_saving: bool,
-    pending_save: Option<(bool, Option<PathBuf>, Lang)>,
+    pending_save: Option<SaveRequest>,
     needs_initial_save: bool,
     pub error: Option<String>,
     pub cursor_img_pos: Option<(i32, i32)>,
@@ -127,14 +160,12 @@ impl Default for ImageStudio {
         Self {
             source_path: None,
             from_capture: false,
-            base_bgra: Vec::new(),
+            base_bgra: Default::default(),
             width: 0,
             height: 0,
             texture: None,
-            committed_bgra: Vec::new(),
-            blur_patches: Vec::new(),
-            shapes_hash: 0,
-            draft_blur: None,
+            transparent: false,
+            blurs: Default::default(),
             editor,
             copied_shape_clipboard_seq: None,
             shape_drag: None,
@@ -152,6 +183,7 @@ impl Default for ImageStudio {
             nearest_filter: false,
             loading: false,
             saving: false,
+            pending_copies: 0,
             last_saved_at: None,
             origin_saving: false,
             pending_save: None,
@@ -195,7 +227,13 @@ impl ImageStudio {
         let marker_color = self.editor.marker_color;
         let width = self.editor.width;
         let custom = self.editor.custom;
-        *self = Self::default();
+        // Clipboard workers can outlive the document that started them.
+        let mut empty = Self::default();
+        std::mem::swap(&mut empty.tx, &mut self.tx);
+        std::mem::swap(&mut empty.rx, &mut self.rx);
+        empty.pending_copies = self.pending_copies;
+        empty.generation = self.generation.wrapping_add(1);
+        *self = empty;
         self.editor.color = color;
         self.editor.marker_color = marker_color;
         self.editor.width = width;
@@ -207,7 +245,7 @@ impl ImageStudio {
         self.width.hash(&mut h);
         self.height.hash(&mut h);
         self.canvas_offset.hash(&mut h);
-        shapes_hash_value(&self.editor.shapes).hash(&mut h);
+        self.editor.shapes.analysis().signature.hash(&mut h);
         h.finish()
     }
 
@@ -216,11 +254,7 @@ impl ImageStudio {
     /// release `base_bgra` and reload seamlessly when the Editor is reopened.
     pub fn release_idle_memory(&mut self) {
         self.texture = None;
-        self.committed_bgra = Vec::new();
-        self.blur_patches.clear();
-        self.blur_patches.shrink_to_fit();
-        self.draft_blur = None;
-        self.shapes_hash = 0;
+        self.blurs = Default::default();
 
         if !self.is_modified()
             && self.editor.text_at.is_none()
@@ -230,7 +264,7 @@ impl ImageStudio {
             && !self.origin_saving
             && self.source_path.is_some()
         {
-            self.base_bgra = Vec::new();
+            self.base_bgra = Default::default();
             self.width = 0;
             self.height = 0;
             self.crop_root = None;
@@ -255,7 +289,7 @@ impl ImageStudio {
         }
         if self.has_image() && self.texture.is_none() {
             self.rebuild_base_texture(ctx);
-            self.sync_blurs(ctx, true);
+            self.sync_blurs(ctx);
         }
     }
 
@@ -308,10 +342,10 @@ impl ImageStudio {
         self.generation = self.generation.wrapping_add(1);
         self.load_raw_bgra(None, bgra, size, ctx);
         self.from_capture = true;
-        self.editor.shapes = shapes;
+        self.editor.shapes = shapes.into();
         self.editor.next_number = next_number;
         self.editor.tool = Tool::Select;
-        self.sync_blurs(ctx, true);
+        self.sync_blurs(ctx);
 
         if !config.save_original {
             return;
@@ -347,10 +381,8 @@ impl ImageStudio {
         self.from_capture = false;
         self.width = size[0];
         self.height = size[1];
-        self.base_bgra = bgra;
-        self.committed_bgra = Vec::new();
-        self.blur_patches.clear();
-        self.draft_blur = None;
+        self.base_bgra = Arc::new(bgra);
+        self.blurs = Default::default();
         let prev_color = self.editor.color;
         let prev_marker_color = self.editor.marker_color;
         let prev_width = self.editor.width;
@@ -382,7 +414,6 @@ impl ImageStudio {
         self.error = None;
         self.needs_initial_save = source_path.is_none();
         self.rebuild_base_texture(ctx);
-        self.shapes_hash = shapes_hash_value(&[]);
         self.saved_sig = self.state_signature();
     }
 
@@ -391,7 +422,9 @@ impl ImageStudio {
             self.texture = None;
             return;
         }
+        self.transparent = crate::album::has_alpha(&self.base_bgra);
         let img = bgra_to_color_image(&self.base_bgra, self.width, self.height);
+        crate::perf::upload(ctx, self.base_bgra.len(), Default::default());
         self.nearest_filter = self.zoom >= 2.0;
         let opts = if self.nearest_filter {
             egui::TextureOptions::NEAREST
@@ -407,8 +440,23 @@ impl ImageStudio {
 
     pub fn sync_zoom_filter(&mut self, ctx: &egui::Context) {
         let want_nearest = self.zoom >= 2.0;
-        if self.has_image() && want_nearest != self.nearest_filter {
-            self.rebuild_base_texture(ctx);
+        if self.has_image()
+            && want_nearest != self.nearest_filter
+            && let Some(tex) = &mut self.texture
+        {
+            // egui_glow applies sampler parameters on partial updates too.
+            let opts = if want_nearest {
+                egui::TextureOptions::NEAREST
+            } else {
+                egui::TextureOptions::LINEAR
+            };
+            tex.set_partial(
+                [0, 0],
+                bgra_to_color_image(&self.base_bgra[..4], 1, 1),
+                opts,
+            );
+            crate::perf::upload(ctx, 4, Default::default());
+            self.nearest_filter = want_nearest;
         }
     }
 
@@ -439,8 +487,8 @@ impl ImageStudio {
                         }
                         Err(e) => self.error = Some(e),
                     }
-                    if let Some((as_copy, folder, lang)) = self.pending_save.take() {
-                        self.save_image(as_copy, folder, lang, ctx);
+                    if let Some(request) = self.pending_save.take() {
+                        self.start_save(request, ctx);
                     }
                 }
                 StudioMsg::Saved {
@@ -474,10 +522,13 @@ impl ImageStudio {
                         Err(_) => {}
                     }
                 }
-                StudioMsg::Copied(res) => match res {
-                    Ok(()) => out.notice = Some(s.copied_notice().to_owned()),
-                    Err(e) => self.error = Some(e),
-                },
+                StudioMsg::Copied(res) => {
+                    self.pending_copies = self.pending_copies.saturating_sub(1);
+                    match res {
+                        Ok(()) => out.notice = Some(s.copied_notice().to_owned()),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
                 _ => {}
             }
         }
@@ -507,7 +558,7 @@ impl ImageStudio {
             && w == region.width
             && h == region.height
         {
-            cropped
+            Arc::new(cropped)
         } else {
             return false;
         };
@@ -522,7 +573,7 @@ impl ImageStudio {
         self.editor.commit_text();
         if self.editor.can_undo() {
             self.editor.undo();
-            self.sync_blurs(ctx, true);
+            self.sync_blurs(ctx);
         } else if let Some(prev) = self.crop_undo.pop() {
             let cur_region = Region {
                 x: self.canvas_offset.0,
@@ -539,8 +590,8 @@ impl ImageStudio {
                 self.crop_redo.push(cur);
                 self.editor.selected = None;
                 self.rebuild_base_texture(ctx);
-                self.shapes_hash = 0;
-                self.sync_blurs(ctx, true);
+                self.blurs = Default::default();
+                self.sync_blurs(ctx);
             }
         }
     }
@@ -549,7 +600,7 @@ impl ImageStudio {
         self.editor.commit_text();
         if self.editor.can_redo() {
             self.editor.redo();
-            self.sync_blurs(ctx, true);
+            self.sync_blurs(ctx);
         } else if let Some(next) = self.crop_redo.pop() {
             let cur_region = Region {
                 x: self.canvas_offset.0,
@@ -566,8 +617,8 @@ impl ImageStudio {
                 self.crop_undo.push(cur);
                 self.editor.selected = None;
                 self.rebuild_base_texture(ctx);
-                self.shapes_hash = 0;
-                self.sync_blurs(ctx, true);
+                self.blurs = Default::default();
+                self.sync_blurs(ctx);
             }
         }
     }
@@ -600,7 +651,7 @@ impl ImageStudio {
             width: self.width,
             height: self.height,
         };
-        let old_bgra = std::mem::replace(&mut self.base_bgra, cropped_bgra);
+        let old_bgra = std::mem::replace(&mut self.base_bgra, Arc::new(cropped_bgra));
         if self.crop_root.is_none() {
             self.crop_root = Some(CropRoot {
                 bgra: old_bgra,
@@ -621,7 +672,7 @@ impl ImageStudio {
         }
         self.crop_undo.push(backup);
         self.crop_redo.clear();
-        for shape in &mut self.editor.shapes {
+        for shape in self.editor.shapes.iter_mut() {
             edit::translate_shape(shape, -x, -y);
         }
         self.editor.translate_copied_shape(-x, -y);
@@ -629,25 +680,20 @@ impl ImageStudio {
         self.pan = Vec2::ZERO;
         self.fit_mode = true;
         self.rebuild_base_texture(ctx);
-        self.shapes_hash = 0;
-        self.sync_blurs(ctx, true);
+        self.blurs = Default::default();
+        self.sync_blurs(ctx);
         true
     }
 
-    pub fn bake_flattened(&mut self) -> Option<Frame> {
-        if !self.has_image() {
-            return None;
-        }
+    pub fn snapshot(&mut self) -> Option<Snapshot> {
+        let bounds = self.image_bounds()?;
         self.editor.commit_text();
-        let bounds = Region {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        };
-        let mut bgra = self.base_bgra.clone();
-        edit::bake(&mut bgra, bounds, &self.editor.shapes);
-        Some(Frame { bounds, bgra })
+        self.editor.commit();
+        Some(Snapshot {
+            bounds,
+            source: Source::Image(self.base_bgra.clone()),
+            shapes: self.editor.shapes.clone(),
+        })
     }
 
     pub fn copy_selected_shape(&mut self) -> bool {
@@ -687,7 +733,7 @@ impl ImageStudio {
         self.crop_rect = None;
         self.crop_drag = None;
         if self.editor.paste_copied_in(self.image_bounds()) {
-            self.sync_blurs(ctx, true);
+            self.sync_blurs(ctx);
             true
         } else {
             false
@@ -695,16 +741,20 @@ impl ImageStudio {
     }
 
     pub fn copy_to_clipboard(&mut self, copy_png: bool, lang: Lang, ctx: &egui::Context) {
+        if self.pending_copies >= 2 {
+            self.error = Some(Strings::new(lang).queue_full().into());
+            return;
+        }
         self.clear_copied_shape();
-        let Some(frame) = self.bake_flattened() else {
+        let Some(frame) = self.snapshot() else {
             return;
         };
+        self.pending_copies += 1;
         #[cfg(test)]
         {
             let _ = (frame, copy_png, lang);
             let _ = self.tx.send(StudioMsg::Copied(Ok(())));
             ctx.request_repaint();
-            return;
         }
         #[cfg(not(test))]
         {
@@ -712,11 +762,18 @@ impl ImageStudio {
             let ctx = ctx.clone();
             let err_msg = Strings::new(lang).err_copy_failed().to_owned();
             std::thread::spawn(move || {
-                let res = native::copy_to_clipboard(&frame, copy_png).map_err(|_| err_msg);
+                let res = native::copy_to_clipboard(&frame.render(), copy_png).map_err(|_| err_msg);
                 let _ = tx.send(StudioMsg::Copied(res));
                 ctx.request_repaint();
             });
         }
+    }
+
+    pub fn jobs(&self) -> usize {
+        self.pending_copies
+            + self.saving as usize
+            + self.pending_save.is_some() as usize
+            + self.loading as usize
     }
 
     pub fn save_image(
@@ -726,26 +783,43 @@ impl ImageStudio {
         lang: Lang,
         ctx: &egui::Context,
     ) {
-        if self.origin_saving {
-            self.pending_save = Some((as_copy, save_folder, lang));
-            self.saving = true;
+        if self.saving && (!self.origin_saving || self.pending_save.is_some()) {
             return;
         }
-        if self.saving {
-            return;
-        }
-        let Some(frame) = self.bake_flattened() else {
+        let Some(image) = self.snapshot() else {
             return;
         };
+        let request = SaveRequest {
+            image,
+            signature: self.state_signature(),
+            as_copy,
+            save_folder,
+            lang,
+        };
+        if self.origin_saving {
+            self.pending_save = Some(request);
+        } else {
+            self.start_save(request, ctx);
+        }
+    }
+
+    fn start_save(&mut self, request: SaveRequest, ctx: &egui::Context) {
+        let SaveRequest {
+            image,
+            signature,
+            as_copy,
+            save_folder,
+            lang,
+        } = request;
         self.saving = true;
         self.error = None;
         let generation = self.generation;
-        let signature = self.state_signature();
         let overwrite_target = (!as_copy).then(|| self.source_path.clone()).flatten();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let s = Strings::new(lang);
+            let frame = image.render();
             let encoded =
                 native::encode_png_for_disk(frame.bounds.width, frame.bounds.height, &frame.bgra)
                     .map_err(|e| s.err_save_file(&e));
@@ -799,93 +873,10 @@ impl ImageStudio {
     }
 
     /// Recompute blur preview textures only when blur shapes actually exist and changed.
-    pub fn sync_blurs(&mut self, ctx: &egui::Context, force: bool) {
-        if !self.has_image() {
-            return;
-        }
-        let has_committed_blur = self
-            .editor
-            .shapes
-            .iter()
-            .any(|s| matches!(s, Shape::Blur { .. }));
-        let has_draft_blur = matches!(self.editor.draft, Some(Shape::Blur { .. }));
-
-        if !has_committed_blur && !has_draft_blur {
-            if !self.committed_bgra.is_empty() {
-                self.committed_bgra = Vec::new();
-            }
-            self.blur_patches.clear();
-            self.draft_blur = None;
-            self.shapes_hash = shapes_hash_value(&self.editor.shapes);
-            return;
-        }
-
-        let next_hash = shapes_hash_value(&self.editor.shapes);
-        if force
-            || self.shapes_hash != next_hash
-            || self.committed_bgra.len() != self.base_bgra.len()
-        {
-            if self.committed_bgra.len() != self.base_bgra.len() {
-                self.committed_bgra = self.base_bgra.clone();
-            } else {
-                self.committed_bgra.copy_from_slice(&self.base_bgra);
-            }
-            let patches = edit::apply_shapes_at_1x(
-                &mut self.committed_bgra,
-                self.width as i32,
-                self.height as i32,
-                (0, 0),
-                &self.editor.shapes,
-            );
-            self.blur_patches = patches
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    ctx.load_texture(
-                        format!("studio-blur-{i}-{next_hash:016x}"),
-                        bgra_to_color_image(&p.bgra, p.width, p.height),
-                        egui::TextureOptions::NEAREST,
-                    )
-                })
-                .collect();
-            self.shapes_hash = next_hash;
-        }
-
-        if let Some(Shape::Blur { a, b, kind }) = &self.editor.draft {
-            let mut dh = DefaultHasher::new();
-            next_hash.hash(&mut dh);
-            a.hash(&mut dh);
-            b.hash(&mut dh);
-            kind.hash(&mut dh);
-            let d_sig = dh.finish();
-            if self.draft_blur.as_ref().map(|(h, _)| *h) != Some(d_sig) {
-                if let Some(patch) = edit::blur_patch_at_1x(
-                    &self.committed_bgra,
-                    self.width as i32,
-                    self.height as i32,
-                    (0, 0),
-                    *a,
-                    *b,
-                    *kind,
-                ) {
-                    let img = bgra_to_color_image(&patch.bgra, patch.width, patch.height);
-                    if let Some((h, tex)) = &mut self.draft_blur {
-                        tex.set(img, egui::TextureOptions::NEAREST);
-                        *h = d_sig;
-                    } else {
-                        let tex = ctx.load_texture(
-                            "studio-blur-draft",
-                            img,
-                            egui::TextureOptions::NEAREST,
-                        );
-                        self.draft_blur = Some((d_sig, tex));
-                    }
-                } else {
-                    self.draft_blur = None;
-                }
-            }
-        } else {
-            self.draft_blur = None;
+    pub fn sync_blurs(&mut self, ctx: &egui::Context) {
+        if let Some(bounds) = self.image_bounds() {
+            self.blurs
+                .sync(ctx, bounds, &self.base_bgra, &self.editor, false);
         }
     }
 }
@@ -898,14 +889,6 @@ pub fn bgra_to_color_image(bgra: &[u8], width: u32, height: u32) -> egui::ColorI
         .map(|p| Color32::from_rgba_unmultiplied(p[2], p[1], p[0], p[3]))
         .collect();
     egui::ColorImage::new([width as usize, height as usize], pixels)
-}
-
-pub fn shapes_hash_value(shapes: &[Shape]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for s in shapes {
-        hash_shape(s, &mut hasher);
-    }
-    hasher.finish()
 }
 
 pub fn hash_shape(shape: &Shape, hasher: &mut impl Hasher) {
@@ -1659,7 +1642,12 @@ fn paint_dashed_segment_offset(
     }
 }
 
-/// Paint subtle checkerboard backdrop inside `rect` so image bounds and alpha stand out cleanly.
+// Exponential steps compose, so splitting one wheel delta into many touchpad
+// events preserves both zoom and the cursor anchor.
+pub fn wheel_zoom(zoom: f32, points: f32, min: f32, max: f32) -> f32 {
+    (zoom * 1.1_f32.powf(points / 120.0)).clamp(min, max)
+}
+
 pub fn paint_checkerboard(painter: &egui::Painter, rect: Rect, light: bool) {
     let (base, alt) = if light {
         (
@@ -1669,32 +1657,98 @@ pub fn paint_checkerboard(painter: &egui::Painter, rect: Rect, light: bool) {
     } else {
         (Color32::from_rgb(30, 31, 35), Color32::from_rgb(38, 40, 45))
     };
-    painter.rect_filled(rect, 0.0, base);
-    let clipped = painter.with_clip_rect(rect);
-    let cell = 12.0_f32;
-    let cols = ((rect.width() / cell).ceil() as i32).min(240);
-    let rows = ((rect.height() / cell).ceil() as i32).min(180);
-    // If zoomed out with huge cell counts, skip individual cells to keep GPU vertex count minimal.
-    if cols * rows > 12_000 {
-        return;
-    }
-    for ry in 0..rows {
-        for cx in 0..cols {
-            if (cx + ry) % 2 == 1 {
-                let min = Pos2::new(rect.min.x + cx as f32 * cell, rect.min.y + ry as f32 * cell);
-                let max = Pos2::new(
-                    (min.x + cell).min(rect.max.x),
-                    (min.y + cell).min(rect.max.y),
-                );
-                clipped.rect_filled(Rect::from_min_max(min, max), 0.0, alt);
-            }
-        }
-    }
+    let ctx = painter.ctx();
+    let id = egui::Id::new(("alpha-checker", light));
+    let tex = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let tex = ctx.load_texture(
+                "alpha-checker",
+                egui::ColorImage::new([2, 2], vec![base, alt, alt, base]),
+                egui::TextureOptions::NEAREST_REPEAT,
+            );
+            ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        });
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_size(Pos2::ZERO, rect.size() / 24.0),
+        Color32::WHITE,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_is_event_rate_independent_and_filter_changes_upload_one_pixel() {
+        for z in [0.05, 0.07, 0.1, 1.0, 2.1, 8.0] {
+            let small = (0..120).fold(z, |v, _| wheel_zoom(v, -1.0, 0.05, 8.0));
+            let large = wheel_zoom(z, -120.0, 0.05, 8.0);
+            assert!(large <= z && (small - large).abs() < 0.0001);
+        }
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        studio.load_raw_bgra(None, vec![255; 64 * 64 * 4], [64, 64], &ctx);
+        assert!(!studio.transparent);
+        let _ = ctx.tex_manager().write().take_delta();
+        for zoom in [2.1, 1.9, 2.0, 1.99] {
+            studio.zoom = zoom;
+            studio.sync_zoom_filter(&ctx);
+            let delta = ctx.tex_manager().write().take_delta();
+            assert_eq!(delta.set.len(), 1);
+            assert_eq!(delta.set[0].1.image.size(), [1, 1]);
+            assert_eq!(delta.set[0].1.pos, Some([0, 0]));
+            assert_eq!(
+                delta.set[0].1.options == egui::TextureOptions::NEAREST,
+                zoom >= 2.0
+            );
+        }
+    }
+
+    #[test]
+    fn saved_signature_survives_undo_and_read_only_hover() {
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        studio.load_raw_bgra(None, vec![255; 64 * 64 * 4], [64, 64], &ctx);
+        studio.editor.push(Shape::Pen {
+            points: (0..10000).map(|x| (x, 4)).collect(),
+            color: Rgba::rgb(1, 2, 3),
+            width: 2.0,
+        });
+        studio.saved_sig = studio.state_signature();
+        studio.needs_initial_save = false;
+        let old = studio.editor.shapes.clone();
+        for y in 15..64 {
+            assert!(!studio.is_modified());
+            assert!(
+                studio
+                    .editor
+                    .shapes
+                    .hit(
+                        (22, y),
+                        4.0,
+                        edit::TextLayout {
+                            ctx: &ctx,
+                            px_to_ui: 1.0
+                        }
+                    )
+                    .is_none()
+            );
+            assert!(std::ptr::eq(
+                old.analysis(),
+                studio.editor.shapes.analysis()
+            ));
+        }
+        studio.editor.place_number((30, 40));
+        assert!(studio.is_modified());
+        studio.editor.undo();
+        assert!(!studio.is_modified());
+        studio.editor.redo();
+        assert!(studio.is_modified());
+    }
 
     fn text_input_frame(
         ctx: &egui::Context,
@@ -2330,7 +2384,7 @@ mod tests {
         let ctx = egui::Context::default();
         let s = Strings::new(Lang::En);
         let mut studio = ImageStudio::default();
-        let raw = vec![128u8; 12 * 12 * 4];
+        let raw = [128u8, 128, 128, 255].repeat(12 * 12);
 
         studio.load_captured_bgra(
             raw,
@@ -2345,8 +2399,23 @@ mod tests {
             &ctx,
         );
         // Trigger Save copy immediately BEFORE polling OriginSaved!
+        studio.editor.push(Shape::Line {
+            a: (1, 1),
+            b: (10, 10),
+            width: 2.0,
+            color: Rgba::rgb(255, 0, 0),
+        });
+        let expected = studio.snapshot().unwrap().render().bgra;
         studio.save_image(true, Some(dir.clone()), Lang::En, &ctx);
+        studio.editor.undo();
         wait_until_idle(&mut studio, &ctx, &s);
+        assert!(studio.is_modified());
+        assert_eq!(
+            crate::album::decode_bgra(studio.source_path.as_ref().unwrap())
+                .unwrap()
+                .0,
+            expected
+        );
 
         let png_count = std::fs::read_dir(&dir)
             .unwrap()
@@ -2411,7 +2480,7 @@ mod tests {
         // Undo Crop 1 -> back to full original 20x20
         studio.undo(&ctx);
         assert_eq!((studio.width, studio.height), (20, 20));
-        assert_eq!(studio.base_bgra, bgra);
+        assert_eq!(*studio.base_bgra, bgra);
 
         // Redo Crop 1 & Crop 2
         studio.redo(&ctx);

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use windows::{
     Win32::{
@@ -267,24 +267,14 @@ impl Frame {
             if right <= i64::from(left) || bottom <= i64::from(top) {
                 continue;
             }
-            let inter = Region {
-                x: left,
-                y: top,
-                width: (right - i64::from(left)) as u32,
-                height: (bottom - i64::from(top)) as u32,
-            };
-            if let Ok(cropped) = frame.crop(inter) {
-                let dst_x = (inter.x - region.x) as usize;
-                let dst_y = (inter.y - region.y) as usize;
-                let inter_w = inter.width as usize;
-                let inter_h = inter.height as usize;
-                for row in 0..inter_h {
-                    let src_start = row * inter_w * 4;
-                    let src_end = src_start + inter_w * 4;
-                    let dst_start = ((dst_y + row) * width + dst_x) * 4;
-                    let dst_end = dst_start + inter_w * 4;
-                    bgra[dst_start..dst_end].copy_from_slice(&cropped.bgra[src_start..src_end]);
-                }
+            let bytes = (right - i64::from(left)) as usize * 4;
+            let offset = |r: Region| ((top - r.y) as usize * r.width as usize + (left - r.x) as usize) * 4;
+            let mut src = offset(frame.bounds);
+            let mut dst = offset(region);
+            for _ in i64::from(top)..bottom {
+                bgra[dst..dst + bytes].copy_from_slice(&frame.bgra[src..src + bytes]);
+                src += frame.bounds.width as usize * 4;
+                dst += width * 4;
             }
         }
         Self {
@@ -311,7 +301,95 @@ pub struct DesktopCapture;
 #[derive(Clone)]
 struct DxgiContext {
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    context: Arc<Mutex<ID3D11DeviceContext>>,
+}
+
+// A staging surface belongs to one worker, even when several outputs use
+// the same immediate context. Never hold the context lock during conversion.
+struct Readback<'a> {
+    owner: &'a Mutex<ID3D11DeviceContext>,
+    staging: ID3D11Texture2D,
+    mapped: D3D11_MAPPED_SUBRESOURCE,
+    desc: D3D11_TEXTURE2D_DESC,
+}
+
+impl Drop for Readback<'_> {
+    fn drop(&mut self) {
+        let immediate = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { immediate.Unmap(&self.staging, 0) };
+    }
+}
+
+impl DxgiContext {
+    fn readback(
+        &self,
+        texture: &ID3D11Texture2D,
+        immediate: &std::sync::MutexGuard<'_, ID3D11DeviceContext>,
+    ) -> Result<Readback<'_>> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if !matches!(
+                desc.Format,
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_B8G8R8A8_UNORM
+            ) {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_NOTIMPL,
+                    "Unsupported pixel format.",
+                ));
+            }
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut staging = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.unwrap();
+            immediate.CopyResource(&staging, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            immediate.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            Ok(Readback {
+                owner: &self.context,
+                staging,
+                mapped,
+                desc,
+            })
+        }
+    }
+}
+
+impl Readback<'_> {
+    fn bgra(&self) -> Vec<u8> {
+        let hdr = self.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let width = self.desc.Width as usize;
+        let stride = width * if hdr { 8 } else { 4 };
+        let mut bgra = vec![0; width * self.desc.Height as usize * 4];
+        for (row, target) in bgra.chunks_exact_mut(width * 4).enumerate() {
+            // The mapping remains valid until Drop, including any row padding.
+            let source = unsafe {
+                std::slice::from_raw_parts(
+                    (self.mapped.pData as *const u8).add(row * self.mapped.RowPitch as usize),
+                    stride,
+                )
+            };
+            if hdr {
+                for (source, target) in source
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(target.as_chunks_mut::<4>().0)
+                {
+                    let rgb = [0, 2, 4]
+                        .map(|i| half_to_float(u16::from_le_bytes([source[i], source[i + 1]])));
+                    target.copy_from_slice(&scrgb_to_bgra(rgb));
+                }
+            } else {
+                target.copy_from_slice(source);
+            }
+        }
+        bgra
+    }
 }
 
 static DXGI_CONTEXTS: OnceLock<Mutex<HashMap<u32, DxgiContext>>> = OnceLock::new();
@@ -337,7 +415,7 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<DxgiContext> {
         )?;
         Ok(DxgiContext {
             device: device.unwrap(),
-            context: context.unwrap(),
+            context: Arc::new(Mutex::new(context.unwrap())),
         })
     }
 }
@@ -533,16 +611,21 @@ fn dxgi_frame(monitor: &Monitor) -> Result<Frame> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let adapter = factory.EnumAdapters1(monitor.adapter)?;
+        let gpu = cached_context(monitor.adapter, &adapter)?;
+        // Clones for outputs on this adapter share one immediate context. Serialize
+        // duplication and GPU readback together, independently of the cache lock.
+        let immediate = gpu.context.lock().unwrap_or_else(|e| e.into_inner());
         let output = adapter.EnumOutputs(monitor.output)?;
         let rotation = output.GetDesc()?.Rotation;
-        let DxgiContext { device, context } = cached_context(monitor.adapter, &adapter)?;
         let duplication = match output.cast::<IDXGIOutput5>() {
             Ok(output) => output.DuplicateOutput1(
-                &device,
+                &gpu.device,
                 0,
                 &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM],
             )?,
-            Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?,
+            Err(_) => output
+                .cast::<IDXGIOutput1>()?
+                .DuplicateOutput(&gpu.device)?,
         };
         // İlk AcquireNextFrame çoğu sürücüde boş (AccumulatedFrames == 0).
         // O dokuyu kopyalamak simsiyah kare verir. Eski kod boş kareyi 500 ms
@@ -573,70 +656,33 @@ fn dxgi_frame(monitor: &Monitor) -> Result<Frame> {
         }
         let result = (|| {
             let texture: ID3D11Texture2D = resource.unwrap().cast()?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
-            let rotated =
-                rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270;
-            let size = if rotated {
-                (desc.Height, desc.Width)
-            } else {
-                (desc.Width, desc.Height)
-            };
-            if size != (monitor.bounds.width, monitor.bounds.height) {
-                return Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    "Display layout changed during capture.",
-                ));
-            }
-            let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-            if !hdr && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                return Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_NOTIMPL,
-                    "Unsupported pixel format.",
-                ));
-            }
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging = None;
-            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-            let staging = staging.unwrap();
-            context.CopyResource(&staging, &texture);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let stride = desc.Width as usize * if hdr { 8 } else { 4 };
-            let mut bgra = vec![0; desc.Width as usize * desc.Height as usize * 4];
-            for (row, target) in bgra.chunks_exact_mut(desc.Width as usize * 4).enumerate() {
-                let source = std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
-                    stride,
-                );
-                if hdr {
-                    for (source, target) in source
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .zip(target.as_chunks_mut::<4>().0)
-                    {
-                        let rgb = [0, 2, 4]
-                            .map(|i| half_to_float(u16::from_le_bytes([source[i], source[i + 1]])));
-                        target.copy_from_slice(&scrgb_to_bgra(rgb));
-                    }
-                } else {
-                    target.copy_from_slice(source);
-                }
-            }
-            context.Unmap(&staging, 0);
-            Ok(Frame {
-                bounds: monitor.bounds,
-                bgra: rotate_bgra(bgra, desc.Width as usize, desc.Height as usize, rotation),
-            })
+            gpu.readback(&texture, &immediate)
         })();
         let release = duplication.ReleaseFrame();
-        let frame = result?;
+        drop(duplication);
+        drop(immediate);
+        let pixels = result?;
         release?;
-        Ok(frame)
+        let desc = pixels.desc;
+        let size = if rotation == DXGI_MODE_ROTATION_ROTATE90
+            || rotation == DXGI_MODE_ROTATION_ROTATE270
+        {
+            (desc.Height, desc.Width)
+        } else {
+            (desc.Width, desc.Height)
+        };
+        if size != (monitor.bounds.width, monitor.bounds.height) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Display layout changed during capture.",
+            ));
+        }
+        let bgra = pixels.bgra();
+        drop(pixels);
+        Ok(Frame {
+            bounds: monitor.bounds,
+            bgra: rotate_bgra(bgra, desc.Width as usize, desc.Height as usize, rotation),
+        })
     }
 }
 
@@ -710,6 +756,64 @@ fn gdi_frame(monitor: &Monitor) -> Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_hdr_readbacks_keep_independent_pixels_across_cancellation() {
+        // WARP provides real D3D11 mappings without requiring HDR monitors on CI.
+        let gpu = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
+            create_device(&adapter).unwrap()
+        };
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (rgba, expected) in [
+                ([0x3c00_u16, 0, 0, 0x3c00], [0, 0, 255, 255]),
+                ([0, 0x3800, 0, 0x3c00], [0, 188, 0, 255]),
+            ] {
+                let gpu = gpu.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: 37,
+                        Height: 13,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        ..Default::default()
+                    };
+                    let data = [rgba; 37 * 13];
+                    let init = D3D11_SUBRESOURCE_DATA {
+                        pSysMem: data.as_ptr().cast(),
+                        SysMemPitch: 37 * 8,
+                        SysMemSlicePitch: 0,
+                    };
+                    let mut texture = None;
+                    unsafe {
+                        gpu.device
+                            .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
+                            .unwrap();
+                    }
+                    let texture = texture.unwrap();
+                    barrier.wait();
+                    for i in 0..32 {
+                        let pixels = gpu
+                            .readback(&texture, &gpu.context.lock().unwrap())
+                            .unwrap();
+                        if i % 3 == 0 {
+                            continue; // Cancel after Map, then immediately restart.
+                        }
+                        assert_eq!(pixels.bgra(), expected.repeat(37 * 13));
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn rotation_keeps_physical_pixels_in_display_order() {

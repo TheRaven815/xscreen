@@ -22,12 +22,35 @@ pub struct Entry {
 
 enum Message {
     Scan(u64, Result<Vec<Entry>, String>),
-    Thumb(u64, PathBuf, Result<(egui::ColorImage, [usize; 2]), String>),
-    Preview(u64, PathBuf, Result<(egui::ColorImage, [usize; 2]), String>),
+    Thumb(
+        u64,
+        PathBuf,
+        Result<(egui::ColorImage, [usize; 2], bool), String>,
+    ),
+    Preview(
+        u64,
+        PathBuf,
+        Result<(egui::ColorImage, [usize; 2], bool), String>,
+    ),
     Copied(Result<(), String>),
+    Deleted(Result<(), DeleteError>),
+}
+
+enum DeleteError {
+    Changed,
+    Recycle,
+    Permanent(std::io::Error),
+}
+
+pub enum DeleteState {
+    Confirm(Entry),
+    ConfirmPermanent(Entry),
+    Running(Entry),
+    Failed(String),
 }
 
 pub struct AlbumPreview {
+    pub transparent: bool,
     pub path: PathBuf,
     pub texture: Option<egui::TextureHandle>,
     pub size: Option<[usize; 2]>,
@@ -39,6 +62,7 @@ pub struct AlbumPreview {
 }
 
 pub struct Picture {
+    pub transparent: bool,
     pub texture: egui::TextureHandle,
     pub size: [usize; 2],
 }
@@ -46,13 +70,19 @@ pub struct Picture {
 pub struct Album {
     pub entries: Vec<Entry>,
     pub query: String,
+    index: HashMap<PathBuf, usize>,
+    filter: Option<(String, Vec<usize>)>,
+    visible: HashSet<PathBuf>,
+    rescan: bool,
     pub thumbnails: HashMap<PathBuf, Result<Picture, String>>,
     thumb_order: VecDeque<PathBuf>,
     in_flight: HashSet<PathBuf>,
     pub preview: Option<AlbumPreview>,
     preview_gen: u64,
+    decoding_preview: Option<u64>,
     pub loading: bool,
     pub copying: bool,
+    pub deletion: Option<DeleteState>,
     pub error: Option<String>,
     pub notice: Option<(String, std::time::Instant)>,
     folder: Option<PathBuf>,
@@ -68,13 +98,19 @@ impl Default for Album {
         Self {
             entries: Vec::new(),
             query: String::new(),
+            index: HashMap::new(),
+            filter: None,
+            visible: HashSet::new(),
+            rescan: false,
             thumbnails: HashMap::new(),
             thumb_order: VecDeque::new(),
             in_flight: HashSet::new(),
             preview: None,
             preview_gen: 0,
+            decoding_preview: None,
             loading: false,
             copying: false,
+            deletion: None,
             error: None,
             notice: None,
             folder: None,
@@ -90,14 +126,192 @@ impl Default for Album {
 }
 
 impl Album {
+    fn reindex(&mut self) {
+        self.filter = None;
+        self.index = Self::make_index(&self.entries);
+    }
+
+    fn make_index(entries: &[Entry]) -> HashMap<PathBuf, usize> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.clone(), i))
+            .collect()
+    }
+
+    pub fn update_filter(&mut self) -> usize {
+        if self.index.len() != self.entries.len() {
+            self.reindex();
+        }
+        let q = self.query.trim();
+        if q.is_empty() {
+            self.filter = None;
+            return self.entries.len();
+        }
+        if let Some((cached, indices)) = &self.filter
+            && cached == q
+        {
+            return indices.len();
+        }
+        let lower = q.to_lowercase();
+        let indices: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.name_lower.contains(&lower).then_some(i))
+            .collect();
+        let count = indices.len();
+        self.filter = Some((q.to_owned(), indices));
+        count
+    }
+
+    pub fn filtered_index(&self, pos: usize) -> usize {
+        self.filter.as_ref().map_or(pos, |(_, v)| v[pos])
+    }
+
+    pub fn position(&self, path: &Path) -> Option<usize> {
+        let i = *self.index.get(path)?;
+        match &self.filter {
+            Some((_, v)) => v.binary_search(&i).ok(),
+            None => Some(i),
+        }
+    }
+
+    pub fn visible_range(&mut self, range: std::ops::Range<usize>) {
+        self.visible.clear();
+        for pos in range {
+            let i = self.filtered_index(pos);
+            self.visible.insert(self.entries[i].path.clone());
+        }
+        self.trim_thumbs();
+    }
+
+    fn trim_thumbs(&mut self) {
+        while self.thumbnails.len() > THUMB_CACHE_LIMIT.max(self.visible.len()) {
+            let Some(i) = self
+                .thumb_order
+                .iter()
+                .position(|p| !self.visible.contains(p))
+            else {
+                break;
+            };
+            self.thumbnails.remove(&self.thumb_order.remove(i).unwrap());
+        }
+    }
+
+    pub fn jobs(&self) -> usize {
+        self.in_flight.len()
+            + self.decoding_preview.is_some() as usize
+            + (self.preview.as_ref().is_some_and(|p| p.loading)
+                && self.decoding_preview != Some(self.preview_gen)) as usize
+            + self.loading as usize
+            + (self.loading && self.rescan) as usize
+            + self.copying as usize
+            + self.deleting() as usize
+    }
+
+    pub fn deleting(&self) -> bool {
+        matches!(self.deletion, Some(DeleteState::Running(_)))
+    }
+
+    pub fn request_delete(&mut self, path: &Path) {
+        if self.deletion.is_none()
+            && let Some(entry) = self.entries.iter().find(|e| e.path == path)
+        {
+            self.deletion = Some(DeleteState::Confirm(entry.clone()));
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        if !self.deleting() {
+            self.deletion = None;
+        }
+    }
+
+    pub fn confirm_delete(&mut self, ctx: &egui::Context) {
+        let (entry, permanent) = match &self.deletion {
+            Some(DeleteState::Confirm(entry)) => (entry.clone(), false),
+            Some(DeleteState::ConfirmPermanent(entry)) => (entry.clone(), true),
+            _ => return,
+        };
+        self.deletion = Some(DeleteState::Running(entry.clone()));
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // A refresh or an external save may have replaced the confirmed file.
+            let unchanged = std::fs::symlink_metadata(&entry.path).is_ok_and(|m| {
+                m.is_file() && m.len() == entry.bytes && m.modified().ok() == Some(entry.modified)
+            });
+            let result = if !unchanged {
+                Err(DeleteError::Changed)
+            } else if permanent {
+                std::fs::remove_file(&entry.path).map_err(DeleteError::Permanent)
+            } else {
+                crate::native::recycle_file(&entry.path).map_err(|_| DeleteError::Recycle)
+            };
+            let _ = sender.send(Message::Deleted(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_delete(
+        &mut self,
+        result: Result<(), DeleteError>,
+        ctx: &egui::Context,
+        s: &crate::i18n::Strings,
+    ) {
+        let Some(DeleteState::Running(entry)) = self.deletion.take() else {
+            return;
+        };
+        if entry.path.parent() != self.folder.as_deref() {
+            return; // The user switched albums while the worker was running.
+        }
+        match result {
+            Ok(()) => {
+                let path = entry.path;
+                if self.preview.as_ref().is_some_and(|pv| pv.path == path) {
+                    let query = self.query.trim().to_lowercase();
+                    let visible = |e: &&Entry| e.name_lower.contains(&query);
+                    let next = self
+                        .entries
+                        .iter()
+                        .position(|e| e.path == path)
+                        .and_then(|i| {
+                            self.entries[i + 1..]
+                                .iter()
+                                .find(visible)
+                                .or_else(|| self.entries[..i].iter().rev().find(visible))
+                        });
+                    if let Some(next) = next {
+                        self.open_preview(next.path.clone(), ctx);
+                    } else {
+                        self.close_preview();
+                    }
+                }
+                self.entries.retain(|e| e.path != path);
+                self.reindex();
+                self.invalidate_path(&path);
+                self.set_notice(s.deleted_notice());
+                self.refresh_after_write(self.folder.clone(), ctx);
+            }
+            Err(DeleteError::Recycle) => self.deletion = Some(DeleteState::ConfirmPermanent(entry)),
+            Err(DeleteError::Changed) => {
+                self.deletion = Some(DeleteState::Failed(s.file_changed().into()))
+            }
+            Err(DeleteError::Permanent(e)) => {
+                self.deletion = Some(DeleteState::Failed(s.err_delete_file(&e)))
+            }
+        }
+    }
+
     pub fn open_preview(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
-        let pgen = self.preview_gen;
         let cached_size = self
             .thumbnails
             .get(&path)
             .and_then(|res| res.as_ref().ok().map(|p| p.size));
         self.preview = Some(AlbumPreview {
+            transparent: matches!(self.thumbnails.get(&path), Some(Ok(p)) if p.transparent),
             path: path.clone(),
             texture: None,
             size: cached_size,
@@ -107,6 +321,18 @@ impl Album {
             fit_mode: true,
             pan: egui::Vec2::ZERO,
         });
+        self.start_preview(ctx);
+    }
+
+    // The current preview itself is the single replaceable pending slot.
+    fn start_preview(&mut self, ctx: &egui::Context) {
+        let Some(pv) = &self.preview else { return };
+        if self.decoding_preview.is_some() || !pv.loading {
+            return;
+        }
+        self.decoding_preview = Some(self.preview_gen);
+        let pgen = self.preview_gen;
+        let path = pv.path.clone();
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -117,7 +343,7 @@ impl Album {
                     .iter()
                     .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
                     .collect();
-                (egui::ColorImage::new(size, pixels), size)
+                (egui::ColorImage::new(size, pixels), size, has_alpha(&rgba))
             });
             let _ = sender.send(Message::Preview(pgen, path, image));
             ctx.request_repaint();
@@ -132,12 +358,12 @@ impl Album {
     /// Release GPU thumbnail & preview textures while the Studio window is closed.
     /// Keeps `entries` and `query` so reopening Album renders the grid immediately.
     pub fn release_idle_memory(&mut self) {
+        self.cancel_delete();
         self.thumbnails.clear();
         self.thumbnails.shrink_to_fit();
         self.thumb_order.clear();
         self.thumb_order.shrink_to_fit();
-        self.in_flight.clear();
-        self.in_flight.shrink_to_fit();
+        self.visible.clear();
         self.preview = None;
         self.generation = self.generation.wrapping_add(1);
         self.preview_gen = self.preview_gen.wrapping_add(1);
@@ -155,31 +381,37 @@ impl Album {
 
     pub fn invalidate_path(&mut self, path: &Path) {
         self.thumbnails.remove(path);
-        self.in_flight.remove(path);
+        self.thumb_order.retain(|p| p != path);
+    }
+
+    pub fn refresh_after_write(&mut self, folder: Option<PathBuf>, ctx: &egui::Context) {
+        if self.loading && self.folder == folder {
+            self.rescan = true;
+        } else {
+            self.refresh(folder, ctx, true);
+        }
     }
 
     pub fn refresh(&mut self, folder: Option<PathBuf>, ctx: &egui::Context, force: bool) {
-        self.poll(ctx, &crate::i18n::Strings::new(crate::i18n::Lang::En));
         let changed = folder != self.folder;
-        if !force && !changed && (self.loading || self.last_scan.elapsed().as_secs() < 6) {
+        if !changed && (self.loading || (!force && self.last_scan.elapsed().as_secs() < 6)) {
             return;
         }
         self.folder = folder.clone();
         self.loading = true;
+        self.rescan = false;
         self.error = None;
         self.last_scan = std::time::Instant::now();
         if changed {
+            self.cancel_delete();
             self.entries.clear();
+            self.reindex();
+            self.visible.clear();
+            self.close_preview();
             self.thumbnails.clear();
             self.thumb_order.clear();
-            self.in_flight.clear();
         }
         self.generation = self.generation.wrapping_add(1);
-        if changed {
-            // Keep generation bump clean across folder switch.
-        } else {
-            self.in_flight.clear();
-        }
         let generation = self.generation;
         let sender = self.sender.clone();
         let ctx = ctx.clone();
@@ -192,32 +424,45 @@ impl Album {
         });
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, s: &crate::i18n::Strings) {
+    pub fn poll(&mut self, ctx: &egui::Context, s: &crate::i18n::Strings) -> bool {
+        let mut action_failed = false;
         while let Ok(message) = self.receiver.try_recv() {
             match message {
+                Message::Deleted(result) => {
+                    action_failed |= result.is_err();
+                    self.finish_delete(result, ctx, s);
+                }
                 Message::Scan(generation, result) if generation == self.generation => {
                     self.loading = false;
+                    if self.rescan {
+                        self.refresh(self.folder.clone(), ctx, true);
+                        continue;
+                    }
+                    if self.deleting() {
+                        // A scan can see the file disappear before the worker reports success.
+                        continue;
+                    }
                     match result {
                         Ok(entries) => {
+                            let index = Self::make_index(&entries);
                             self.thumbnails.retain(|path, _| {
-                                entries.iter().any(|entry| {
-                                    &entry.path == path
-                                        && self.entries.iter().any(|old| {
-                                            old.path == entry.path
-                                                && old.modified == entry.modified
-                                                && old.bytes == entry.bytes
-                                        })
+                                self.index.get(path).zip(index.get(path)).is_some_and(|(&i, &j)| {
+                                    self.entries[i].modified == entries[j].modified && self.entries[i].bytes == entries[j].bytes
                                 })
                             });
+                            self.index = index;
+                            self.filter = None;
                             self.thumb_order.retain(|p| self.thumbnails.contains_key(p));
                             self.entries = entries;
                         }
                         Err(_) => self.error = Some(s.err_read_folder().to_owned()),
                     }
                 }
-                Message::Thumb(generation, path, result) if generation == self.generation => {
+                Message::Thumb(generation, path, result) => {
                     self.in_flight.remove(&path);
-                    let picture = result.map(|(image, size)| Picture {
+                    if generation != self.generation { continue; }
+                    let picture = result.map(|(image, size, transparent)| Picture {
+                        transparent,
                         texture: ctx.load_texture(
                             path.to_string_lossy(),
                             image,
@@ -225,25 +470,26 @@ impl Album {
                         ),
                         size,
                     });
-                    while self.thumbnails.len() >= THUMB_CACHE_LIMIT {
-                        if let Some(oldest) = self.thumb_order.pop_front() {
-                            self.thumbnails.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
                     if !self.thumbnails.contains_key(&path) {
                         self.thumb_order.push_back(path.clone());
                     }
                     self.thumbnails.insert(path, picture);
+                    self.trim_thumbs();
                 }
-                Message::Preview(pgen, path, result) if pgen == self.preview_gen => {
+                Message::Preview(pgen, path, result) => {
+                    self.decoding_preview = None;
+                    if pgen != self.preview_gen {
+                        drop(result);
+                        self.start_preview(ctx);
+                        continue;
+                    }
                     if let Some(prev) = &mut self.preview
                         && prev.path == path
                     {
                         prev.loading = false;
                         match result {
-                            Ok((image, size)) => {
+                            Ok((image, size, transparent)) => {
+                                prev.transparent = transparent;
                                 prev.texture = Some(ctx.load_texture(
                                     format!("album-preview-{pgen}"),
                                     image,
@@ -257,6 +503,7 @@ impl Album {
                     }
                 }
                 Message::Copied(result) => {
+                    action_failed |= result.is_err();
                     self.copying = false;
                     match result {
                         Ok(()) => self.set_notice(s.copied_notice()),
@@ -266,6 +513,7 @@ impl Album {
                 _ => {}
             }
         }
+        action_failed
     }
 
     pub fn request_thumb(&mut self, path: &Path, ctx: &egui::Context) {
@@ -283,7 +531,7 @@ impl Album {
         let generation = self.generation;
         std::thread::spawn(move || {
             let image = decode_rgba(&owned)
-                .map(|(rgba, size)| (scaled_image(&rgba, size, THUMB_MAX_EDGE), size));
+                .map(|(rgba, size)| (scaled_image(&rgba, size, THUMB_MAX_EDGE), size, has_alpha(&rgba)));
             let _ = sender.send(Message::Thumb(generation, owned, image));
             ctx.request_repaint();
         });
@@ -321,6 +569,10 @@ impl Album {
             ctx.request_repaint();
         });
     }
+}
+
+pub fn has_alpha(pixels: &[u8]) -> bool {
+    pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
 }
 
 fn scan(folder: &Path) -> Result<Vec<Entry>, String> {
@@ -484,6 +736,155 @@ fn scaled_image(rgba: &[u8], size: [usize; 2], edge: usize) -> egui::ColorImage 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_gallery_caches_search_and_protects_visible_thumbnails() {
+        let mut album = Album::default();
+        for i in 0..10_000 {
+            let name = format!("item-{i:04}.png");
+            album.entries.push(Entry {
+                path: name.clone().into(),
+                name_lower: name.clone(),
+                name,
+                bytes: 1,
+                modified: SystemTime::UNIX_EPOCH,
+            });
+        }
+        assert_eq!(album.update_filter(), 10_000);
+        assert!(album.filter.is_none());
+        album.query = "ITEM-9".into();
+        assert_eq!(album.update_filter(), 1000);
+        let cached = album.filter.as_ref().unwrap().1.as_ptr();
+        for i in 0..100 {
+            assert_eq!(album.update_filter(), 1000);
+            album.visible_range(i..i + 110);
+            assert_eq!(album.position(&album.entries[9000 + i].path), Some(i));
+        }
+        assert_eq!(cached, album.filter.as_ref().unwrap().1.as_ptr());
+        for e in &album.entries[9000..9250] {
+            album.thumbnails.insert(e.path.clone(), Err(String::new()));
+            album.thumb_order.push_back(e.path.clone());
+        }
+        album.trim_thumbs();
+        assert_eq!(album.thumbnails.len(), 110);
+        assert!(
+            album
+                .visible
+                .iter()
+                .all(|p| album.thumbnails.contains_key(p))
+        );
+    }
+
+    #[test]
+    fn coalesces_refresh_and_loads_only_the_last_waiting_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let s = crate::i18n::Strings::new(crate::i18n::Lang::En);
+        let mut album = Album::default();
+        let last = dir.path().join("49.png");
+        std::fs::write(&last, crate::native::encode_png(2, 2, &[255; 16]).unwrap()).unwrap();
+        for _ in 0..3 {
+            album.refresh(Some(dir.path().to_owned()), &ctx, true);
+        }
+        assert_eq!(album.generation, 1);
+        for i in 0..50 {
+            album.open_preview(dir.path().join(format!("{i}.png")), &ctx);
+        }
+        assert_eq!(
+            album.jobs(),
+            3,
+            "one scan, one decode and one pending preview"
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while album.jobs() != 0 {
+            assert!(std::time::Instant::now() < end);
+            album.poll(&ctx, &s);
+            std::thread::yield_now();
+        }
+        let pv = album.preview.unwrap();
+        assert_eq!(pv.path, last);
+        assert!(pv.texture.is_some() && !pv.transparent && !pv.loading);
+    }
+
+    #[test]
+    #[ignore = "moves one temporary test PNG to the Windows Recycle Bin"]
+    fn confirmed_delete_recycles_a_local_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xscreen-test-geri-dönüşüm.png");
+        let png = crate::native::encode_png(2, 2, &[255; 16]).unwrap();
+        std::fs::write(&path, png).unwrap();
+        let mut album = Album {
+            folder: Some(dir.path().to_owned()),
+            entries: scan(dir.path()).unwrap(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let s = crate::i18n::Strings::new(crate::i18n::Lang::Tr);
+        album.request_delete(&path);
+        album.confirm_delete(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while album.deleting() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(
+                !album.poll(&ctx, &s),
+                "Windows failed to recycle the test file"
+            );
+        }
+        assert!(album.entries.is_empty() && !path.exists());
+    }
+
+    #[test]
+    fn recycling_failure_requires_fresh_consent_and_checks_for_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, b"original").unwrap();
+        let mut album = Album {
+            folder: Some(dir.path().to_owned()),
+            entries: scan(dir.path()).unwrap(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let s = crate::i18n::Strings::new(crate::i18n::Lang::Tr);
+        let fail_recycle = |album: &mut Album| {
+            album.request_delete(&path);
+            let Some(DeleteState::Confirm(entry)) = album.deletion.take() else {
+                panic!()
+            };
+            album.deletion = Some(DeleteState::Running(entry));
+            album.finish_delete(Err(DeleteError::Recycle), &ctx, &s);
+            assert!(matches!(
+                album.deletion,
+                Some(DeleteState::ConfirmPermanent(_))
+            ));
+            assert_eq!(album.entries.len(), 1);
+        };
+        let wait = |album: &mut Album| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while album.deleting() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                album.poll(&ctx, &s);
+            }
+        };
+        fail_recycle(&mut album);
+        album.cancel_delete();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        fail_recycle(&mut album);
+        std::fs::write(&path, b"replacement").unwrap();
+        album.confirm_delete(&ctx);
+        wait(&mut album);
+        assert!(matches!(album.deletion, Some(DeleteState::Failed(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        album.cancel_delete();
+        album.entries = scan(dir.path()).unwrap();
+        fail_recycle(&mut album);
+        album.confirm_delete(&ctx);
+        assert!(album.deleting() && !album.entries.is_empty());
+        wait(&mut album);
+        assert!(album.entries.is_empty() && !path.exists());
+    }
+
     #[test]
     fn scales_without_upscaling_or_losing_aspect() {
         let rgba = vec![255; 800 * 400 * 4];

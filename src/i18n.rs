@@ -129,8 +129,26 @@ impl Strings {
     pub fn delete(&self) -> &'static str {
         self.pick("Delete", "Sil")
     }
-    pub fn confirm_delete(&self) -> &'static str {
-        self.pick("Confirm delete", "Silmeyi onayla")
+    pub fn recycle(&self) -> &'static str {
+        self.pick("Move to Recycle Bin", "Geri Dönüşüm Kutusu’na taşı")
+    }
+    pub fn delete_permanently(&self) -> &'static str {
+        self.pick("Delete permanently", "Kalıcı olarak sil")
+    }
+    pub fn recycle_failed(&self) -> &'static str {
+        self.pick(
+            "Windows couldn’t move this file to the Recycle Bin. Permanent deletion can’t be undone.",
+            "Windows bu dosyayı Geri Dönüşüm Kutusu’na taşıyamadı. Kalıcı silme işlemi geri alınamaz.",
+        )
+    }
+    pub fn file_changed(&self) -> &'static str {
+        self.pick(
+            "The file changed or is unavailable. Refresh the Album and try again.",
+            "Dosya değişti veya dosyaya erişilemiyor. Albümü yenileyip tekrar deneyin.",
+        )
+    }
+    pub fn deleting(&self) -> &'static str {
+        self.pick("Deleting…", "Siliniyor…")
     }
     pub fn cancel(&self) -> &'static str {
         self.pick("Cancel", "İptal")
@@ -282,6 +300,30 @@ impl Strings {
         self.pick(
             "Save your changes before returning to the Album?",
             "Albüm’e dönmeden önce değişiklikleri kaydetmek istiyor musunuz?",
+        )
+    }
+    pub fn save_before_exit(&self) -> &'static str {
+        self.pick(
+            "Save your changes before exiting xscreen?",
+            "xscreen’den çıkmadan önce değişiklikleri kaydetmek istiyor musunuz?",
+        )
+    }
+    pub fn save_capture_before_exit(&self) -> &'static str {
+        self.pick(
+            "Save the current capture with its annotations before exiting?",
+            "Çıkmadan önce ekran görüntüsünü çizimlerle birlikte kaydetmek istiyor musunuz?",
+        )
+    }
+    pub fn finishing_exports(&self) -> &'static str {
+        self.pick(
+            "Waiting for pending operations before exiting…",
+            "Çıkmadan önce devam eden işlemlerin tamamlanması bekleniyor…",
+        )
+    }
+    pub fn exit_cancelled(&self) -> &'static str {
+        self.pick(
+            "An operation didn’t finish. Exit cancelled.",
+            "Bir işlem tamamlanamadı. Çıkış iptal edildi.",
         )
     }
     pub fn discard_to_replace(&self) -> &'static str {
@@ -815,6 +857,12 @@ impl Strings {
     }
     pub fn pin_always_on_top(&self) -> &'static str {
         self.pick("Always on top", "Her zaman üstte")
+    }
+    pub fn queue_full(&self) -> &'static str {
+        self.pick(
+            "Image jobs are busy. Try again shortly.",
+            "Görüntü işlemleri sürüyor. Biraz sonra tekrar deneyin.",
+        )
     }
     pub fn pin_zoom_reset(&self) -> &'static str {
         self.pick("Reset zoom (100%)", "Boyutu sıfırla (%100)")
