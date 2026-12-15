@@ -7,12 +7,19 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RRF_RT_REG_SZ, RegCloseKey,
+    RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::i18n::{Lang, Strings};
 
-use super::{EXE, MAX_EXE, PAYLOAD, STAGE_PREFIX, STAGE_SUFFIX_LEN, Staged};
+use super::{
+    EXE, MAX_EXE, PAYLOAD, SETUP_EXE, SETUP_PAYLOAD, STAGE_PREFIX, STAGE_SUFFIX_LEN, Staged,
+    StagedKind,
+};
 use super::{is_sha256, is_windows_x64_exe};
 
 const APPLY: &str = "--xscreen-apply-update";
@@ -20,7 +27,22 @@ const CLEANUP: &str = "--xscreen-cleanup-update";
 const ROLLBACK: &str = "--xscreen-update-failed";
 const HELPER: &str = "xscreen-update-helper.exe";
 const BACKUP: &str = "previous.exe";
+const UNINSTALLER: &str = "unins000.exe";
+const INSTALLER_UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C6E9F2B-3D4A-4A5E-9B81-4F2C8E1D6A03}_is1";
 const REPARSE_POINT: u32 = 0x400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallScope {
+    CurrentUser,
+    AllUsers,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InstallKind {
+    Portable,
+    Setup { scope: InstallScope, dir: PathBuf },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -28,6 +50,154 @@ pub enum LaunchMode {
     Autostart,
     Updated,
     UpdateRollback,
+}
+
+pub(crate) fn detect_current_install() -> InstallKind {
+    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+        return InstallKind::Portable;
+    };
+    detect_install_kind(&exe, query_install_location)
+}
+
+fn detect_install_kind(
+    exe: &Path,
+    lookup: impl Fn(InstallScope) -> Option<String>,
+) -> InstallKind {
+    let Some(folder) = exe.parent() else {
+        return InstallKind::Portable;
+    };
+    if !regular_file(&folder.join(UNINSTALLER)).unwrap_or(false) {
+        return InstallKind::Portable;
+    }
+    let normalized_folder = canonical_normalized_dir(folder);
+    for scope in [InstallScope::CurrentUser, InstallScope::AllUsers] {
+        if let Some(location) = lookup(scope)
+            && !location.trim().is_empty()
+            && canonical_normalized_dir(Path::new(&location)) == normalized_folder
+        {
+            return InstallKind::Setup {
+                scope,
+                dir: strip_verbatim_prefix(folder),
+            };
+        }
+    }
+    InstallKind::Portable
+}
+
+fn query_install_location(scope: InstallScope) -> Option<String> {
+    let root = match scope {
+        InstallScope::CurrentUser => HKEY_CURRENT_USER,
+        InstallScope::AllUsers => HKEY_LOCAL_MACHINE,
+    };
+    let subkey: Vec<u16> = INSTALLER_UNINSTALL_KEY
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let value_name: Vec<u16> = "InstallLocation".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut key = Default::default();
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut kind = Default::default();
+        let mut bytes = 0u32;
+        let query_len = RegGetValueW(
+            key,
+            None,
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            Some(&mut kind),
+            None,
+            Some(&mut bytes),
+        );
+        let value = if query_len.is_ok() && bytes >= 2 {
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if RegGetValueW(
+                key,
+                None,
+                PCWSTR(value_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                Some(String::from_utf16_lossy(&buf[..len]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(key);
+        value
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn canonical_normalized_dir(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_dir(&resolved)
+}
+
+fn normalize_dir(path: &Path) -> String {
+    let stripped = strip_verbatim_prefix(path);
+    let mut s = stripped.to_string_lossy().replace('/', "\\");
+    while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes()[1] == b':') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+fn setup_update_args(
+    scope: InstallScope,
+    install_dir: &Path,
+    lang: Lang,
+    stage: &OsStr,
+) -> Vec<OsString> {
+    let scope_arg = match scope {
+        InstallScope::CurrentUser => "/CURRENTUSER",
+        InstallScope::AllUsers => "/ALLUSERS",
+    };
+    let lang_arg = match lang {
+        Lang::En => "/LANG=english",
+        Lang::Tr => "/LANG=turkish",
+    };
+    let mut dir_arg = OsString::from("/DIR=");
+    dir_arg.push(strip_verbatim_prefix(install_dir));
+    let mut stage_arg = OsString::from("/XSCREEN_STAGE=");
+    stage_arg.push(stage);
+    vec![
+        OsString::from("/SP-"),
+        OsString::from("/SILENT"),
+        OsString::from("/SUPPRESSMSGBOXES"),
+        OsString::from("/NORESTART"),
+        OsString::from("/CLOSEAPPLICATIONS"),
+        OsString::from(scope_arg),
+        OsString::from(lang_arg),
+        dir_arg,
+        stage_arg,
+    ]
 }
 
 pub fn detect_launch_mode() -> LaunchMode {
@@ -61,30 +231,67 @@ where
 }
 
 pub fn install_after_exit(staged: Staged, lang: Lang) {
-    let helper = staged.dir.path().join(HELPER);
-    let result = (|| {
-        let target = staged.target.file_name().ok_or_else(invalid_stage)?;
-        let mut copy = File::create_new(&helper)?;
-        io::copy(&mut File::open(&staged.target)?, &mut copy)?;
-        copy.sync_all()?;
-        drop(copy);
-        Command::new(&helper)
-            .arg(APPLY)
-            .arg(target)
-            .arg(&staged.sha256)
-            .arg(lang.code())
-            .spawn()?;
-        Ok::<_, io::Error>(())
-    })();
-    match result {
-        Ok(()) => {
-            // The restarted app owns cleanup from here.
-            let _ = staged.dir.keep();
+    match staged.kind {
+        StagedKind::Portable { target, sha256 } => {
+            let helper = staged.dir.path().join(HELPER);
+            let result = (|| {
+                let target_name = target.file_name().ok_or_else(invalid_stage)?;
+                let mut copy = File::create_new(&helper)?;
+                io::copy(&mut File::open(&target)?, &mut copy)?;
+                copy.sync_all()?;
+                drop(copy);
+                Command::new(&helper)
+                    .arg(APPLY)
+                    .arg(target_name)
+                    .arg(&sha256)
+                    .arg(lang.code())
+                    .spawn()?;
+                Ok::<_, io::Error>(())
+            })();
+            match result {
+                Ok(()) => {
+                    // The restarted app owns cleanup from here.
+                    let _ = staged.dir.keep();
+                }
+                Err(error) => {
+                    tracing::error!(%error, "update helper could not start");
+                    show_failure(lang, None, None);
+                    let _ = Command::new(&target).arg(ROLLBACK).spawn();
+                }
+            }
         }
-        Err(error) => {
-            tracing::error!(%error, "update helper could not start");
-            show_failure(lang, None, None);
-            let _ = Command::new(&staged.target).arg(ROLLBACK).spawn();
+        StagedKind::Setup {
+            target,
+            scope,
+            install_dir,
+        } => {
+            let setup = staged.dir.path().join(SETUP_PAYLOAD);
+            let result = (|| {
+                let stage = staged
+                    .dir
+                    .path()
+                    .file_name()
+                    .filter(|name| stage_name(name))
+                    .ok_or_else(invalid_stage)?;
+                if !regular_file(&setup)? {
+                    return Err(invalid_stage());
+                }
+                Command::new(&setup)
+                    .args(setup_update_args(scope, &install_dir, lang, stage))
+                    .spawn()?;
+                Ok::<_, io::Error>(())
+            })();
+            match result {
+                Ok(()) => {
+                    // Inno Setup relaunches xscreen with --xscreen-cleanup-update to remove the temp stage.
+                    let _ = staged.dir.keep();
+                }
+                Err(error) => {
+                    tracing::error!(%error, "update installer could not start");
+                    show_setup_failure(lang, Some(&error));
+                    let _ = Command::new(&target).arg(ROLLBACK).spawn();
+                }
+            }
         }
     }
 }
@@ -226,47 +433,34 @@ fn restart_after_failure(stage: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn cleanup_after_start() {
-    let mut args = std::env::args_os().skip(1);
-    let active_stage = if args.next().as_deref() == Some(OsStr::new(CLEANUP)) {
-        args.next().filter(|name| stage_name(name))
-    } else {
-        None
-    };
-    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
-        return;
-    };
-    let Some(folder) = exe.parent() else { return };
-    if let Some(name) = active_stage.as_ref() {
-        let stage = folder.join(name);
-        if is_stage_dir(&stage) {
-            let _ = std::thread::Builder::new()
-                .name("xscreen-update-cleanup".into())
-                .spawn(move || {
-                    for _ in 0..50 {
-                        let result = fs::remove_file(stage.join(HELPER));
-                        if result.is_ok()
-                            || result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                        {
-                            // Never recursively delete a directory passed via the command line.
-                            let _ = fs::remove_file(stage.join(BACKUP));
-                            let _ = fs::remove_file(stage.join(PAYLOAD));
-                            let _ = fs::remove_dir(stage);
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                });
-        }
-    }
-    // Sweep orphaned staging directories left behind by interrupted/crashed updates (>1 hour old).
+fn cleanup_stage_dir(stage: PathBuf, wait_file: &'static str, max_attempts: usize) {
+    let _ = std::thread::Builder::new()
+        .name("xscreen-update-cleanup".into())
+        .spawn(move || {
+            for _ in 0..max_attempts {
+                let result = fs::remove_file(stage.join(wait_file));
+                if result.is_ok() || result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    // Never recursively delete a directory passed via the command line.
+                    let _ = fs::remove_file(stage.join(HELPER));
+                    let _ = fs::remove_file(stage.join(BACKUP));
+                    let _ = fs::remove_file(stage.join(PAYLOAD));
+                    let _ = fs::remove_file(stage.join(SETUP_PAYLOAD));
+                    let _ = fs::remove_dir(stage);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+}
+
+fn sweep_stale_stages(folder: &Path, active_stage: Option<&OsStr>) {
     if let Ok(entries) = fs::read_dir(folder) {
         let cutoff = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
             .unwrap_or(std::time::UNIX_EPOCH);
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if active_stage.as_deref() == Some(name.as_os_str()) || !stage_name(&name) {
+            if active_stage == Some(name.as_os_str()) || !stage_name(&name) {
                 continue;
             }
             let path = entry.path();
@@ -281,9 +475,47 @@ pub fn cleanup_after_start() {
                 let _ = fs::remove_file(path.join(HELPER));
                 let _ = fs::remove_file(path.join(BACKUP));
                 let _ = fs::remove_file(path.join(PAYLOAD));
+                let _ = fs::remove_file(path.join(SETUP_PAYLOAD));
                 let _ = fs::remove_dir(path);
             }
         }
+    }
+}
+
+pub fn cleanup_after_start() {
+    let mut args = std::env::args_os().skip(1);
+    let active_stage = if args.next().as_deref() == Some(OsStr::new(CLEANUP)) {
+        args.next().filter(|name| stage_name(name))
+    } else {
+        None
+    };
+    let exe_folder = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let temp_folder = std::env::temp_dir();
+
+    if let Some(name) = active_stage.as_ref() {
+        if let Some(folder) = exe_folder.as_deref() {
+            let stage = folder.join(name);
+            if is_stage_dir(&stage) {
+                cleanup_stage_dir(stage, HELPER, 50);
+            }
+        }
+        let temp_stage = temp_folder.join(name);
+        if is_stage_dir(&temp_stage) {
+            cleanup_stage_dir(temp_stage, SETUP_PAYLOAD, 150);
+        }
+    }
+
+    // Sweep orphaned staging directories left behind by interrupted/crashed updates (>1 hour old).
+    if let Some(folder) = exe_folder.as_deref() {
+        sweep_stale_stages(folder, active_stage.as_deref());
+        if canonical_normalized_dir(folder) != canonical_normalized_dir(&temp_folder) {
+            sweep_stale_stages(&temp_folder, active_stage.as_deref());
+        }
+    } else {
+        sweep_stale_stages(&temp_folder, active_stage.as_deref());
     }
 }
 
@@ -327,6 +559,22 @@ fn show_failure(lang: Lang, error: Option<&io::Error>, backup: Option<&Path>) {
     if let Some(backup) = backup {
         message.push_str(&s.update_backup_path(&backup.display().to_string()));
     }
+    if let Some(code) = error.and_then(io::Error::raw_os_error) {
+        message.push_str(&format!("\n\nWindows: {code}"));
+    }
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("xscreen"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn show_setup_failure(lang: Lang, error: Option<&io::Error>) {
+    let s = Strings::new(lang);
+    let mut message = s.update_setup_failed(SETUP_EXE);
     if let Some(code) = error.and_then(io::Error::raw_os_error) {
         message.push_str(&format!("\n\nWindows: {code}"));
     }
@@ -416,5 +664,88 @@ mod tests {
             launch_mode_from_args([CLEANUP, "not-a-valid-stage"]),
             LaunchMode::Manual
         );
+    }
+
+    #[test]
+    fn detect_install_kind_distinguishes_portable_user_and_all_users_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("xscreen.exe");
+        fs::write(&exe, b"bin").unwrap();
+
+        let dir_with_slash = format!("{}\\", dir.path().display());
+
+        // Without unins000.exe, always portable even if registry points here.
+        assert_eq!(
+            detect_install_kind(&exe, |_| Some(dir_with_slash.clone())),
+            InstallKind::Portable
+        );
+
+        fs::write(dir.path().join(UNINSTALLER), b"unins").unwrap();
+        let canonical_exe = fs::canonicalize(&exe).unwrap();
+
+        // Matches HKCU install location (even with \\?\ verbatim prefix and trailing backslash).
+        assert_eq!(
+            detect_install_kind(&canonical_exe, |scope| match scope {
+                InstallScope::CurrentUser => Some(dir_with_slash.clone()),
+                InstallScope::AllUsers => None,
+            }),
+            InstallKind::Setup {
+                scope: InstallScope::CurrentUser,
+                dir: strip_verbatim_prefix(canonical_exe.parent().unwrap()),
+            }
+        );
+
+        // Matches HKLM install location.
+        assert_eq!(
+            detect_install_kind(&canonical_exe, |scope| match scope {
+                InstallScope::CurrentUser => None,
+                InstallScope::AllUsers => Some(dir_with_slash.to_uppercase()),
+            }),
+            InstallKind::Setup {
+                scope: InstallScope::AllUsers,
+                dir: strip_verbatim_prefix(canonical_exe.parent().unwrap()),
+            }
+        );
+
+        // Unrelated registry path -> portable.
+        assert_eq!(
+            detect_install_kind(&canonical_exe, |_| Some(r"C:\Other\xscreen\".into())),
+            InstallKind::Portable
+        );
+    }
+
+    #[test]
+    fn setup_update_args_preserve_scope_dir_language_and_stage() {
+        let stage = OsStr::new(".xscreen-update-AbCdEf012345");
+        let args = setup_update_args(
+            InstallScope::AllUsers,
+            Path::new(r"\\?\C:\Program Files\xscreen"),
+            Lang::Tr,
+            stage,
+        );
+        let strings: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(strings.contains(&"/SP-".to_owned()));
+        assert!(strings.contains(&"/SILENT".to_owned()));
+        assert!(strings.contains(&"/CLOSEAPPLICATIONS".to_owned()));
+        assert!(strings.contains(&"/ALLUSERS".to_owned()));
+        assert!(strings.contains(&"/LANG=turkish".to_owned()));
+        assert!(strings.contains(&r"/DIR=C:\Program Files\xscreen".to_owned()));
+        assert!(strings.contains(&"/XSCREEN_STAGE=.xscreen-update-AbCdEf012345".to_owned()));
+
+        let user_args = setup_update_args(
+            InstallScope::CurrentUser,
+            Path::new(r"C:\Users\ENES\AppData\Local\Programs\xscreen"),
+            Lang::En,
+            stage,
+        );
+        let user_strings: Vec<String> = user_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(user_strings.contains(&"/CURRENTUSER".to_owned()));
+        assert!(user_strings.contains(&"/LANG=english".to_owned()));
     }
 }

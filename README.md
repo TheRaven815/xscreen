@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Portable screenshot studio for Windows 10 &amp; 11 · Native Rust · Single x64 EXE · No installer
+  Native screenshot studio for Windows 10 &amp; 11 · Rust · Setup Installer &amp; Portable x64 EXE
 </p>
 
 <p align="center">
@@ -48,7 +48,7 @@
 - **11 Non-Destructive Tools + Crop** — Select (`V`), Arrow (`A`), Line (`L`), Rectangle (`R`), Ellipse (`E`), Triangle, Pen (`P`), Highlighter (`H`, independent color), Text (`T`, in-place re-editing), Step Numbers (`N`, custom start `1–999`), and Blur (`B`: Soft, Mosaic, Heavy, Redact). Includes Word-style **shape rotation** with live degree badges, **`Shift` snapping** (`15°` rotation, `0°/45°/90°` lines/arrows/strokes, `1:1` squares/circles), and rule-of-thirds **Crop (`C`)** that preserves editable annotations.
 - **Album & Zoomable Lightbox** — Browse saved captures in a virtualized adaptive grid with live filename search, hover quick actions (`Edit`, `Copy`, `Open`, `Delete`), and a full-resolution zoomable **Lightbox** (`←` / `→` navigation and instant `Ctrl+C` copy).
 - **Live Shortcut Recorder, Themes & Bilingual UI** — Bind any global capture shortcut (`Win`/`Ctrl`/`Alt`/`Shift` + key) directly in Settings, switch seamlessly between **Dark** and **Light** themes, and toggle **English / Türkçe** across the Studio, capture overlay, and system tray menu.
-- **Portable, Lightweight & Private** — Runs as a single statically linked `x64` executable with no installer, single-instance window activation, Windows EcoQoS and automatic idle memory trimming in the tray, zero telemetry, and SHA-256 verified in-app updates.
+- **Installer or Portable, Lightweight & Private** — Available as a Windows Setup installer (per-user by default with Start Menu & Installed Apps integration, or optional all-users install) and as a single statically linked portable `x64` executable, with single-instance window activation, Windows EcoQoS and automatic idle memory trimming in the tray, zero telemetry, and SHA-256 verified in-app updates.
 
 ## Screenshots
 
@@ -85,16 +85,20 @@
 
 ## Download
 
-1. Open [Releases](https://github.com/TheRaven815/xscreen/releases/latest) and download **`xscreen-windows-x64.exe`** under **Assets**.
-2. Run the executable directly — no installation required.
-3. xscreen starts quietly in the Windows system tray:
-   - **Left-click** the tray icon to start a capture immediately.
-   - **Right-click** the tray icon to take a screenshot, open **xscreen**, open the capture folder, jump to **Settings**, or **Exit**.
-   - Closing the Studio window keeps xscreen running in the tray with minimal memory usage.
+Open [Releases](https://github.com/TheRaven815/xscreen/releases/latest) and choose either package under **Assets**:
+
+- **Windows Setup (recommended)** — Download **`xscreen-windows-x64-setup.exe`** and run it. Installs for the current user by default (`%LOCALAPPDATA%\Programs\xscreen`, no admin rights needed) with Start Menu, optional Desktop shortcut, optional autostart, and clean uninstallation via Windows Installed Apps. You can also choose **Install for all users** (`Program Files`) during setup.
+- **Portable EXE** — Download **`xscreen-windows-x64.exe`** and run it directly from any writable folder without installation.
+
+Once started, xscreen runs quietly in the Windows system tray:
+- **Left-click** the tray icon to start a capture immediately.
+- **Right-click** the tray icon to take a screenshot, open **xscreen**, open the capture folder, jump to **Settings**, or **Exit**.
+- Closing the Studio window keeps xscreen running in the tray with minimal memory usage.
 
 ### Verify download integrity
 
 ```powershell
+Get-FileHash .\xscreen-windows-x64-setup.exe -Algorithm SHA256
 Get-FileHash .\xscreen-windows-x64.exe -Algorithm SHA256
 ```
 
@@ -102,9 +106,10 @@ Compare the output against `SHA256SUMS.txt` attached to the same GitHub Release.
 
 ### In-app updates
 
-Open **Settings → Updates** and click **Check for updates**. When a newer stable release is available, you can inspect its release notes, download it with automatic SHA-256 verification, and select **Install and restart** to replace your portable EXE in place while preserving all settings and captures.
+Open **Settings → Updates** and click **Check for updates**. When a newer stable release is available, you can inspect its release notes, download it with automatic SHA-256 verification, and select **Install and restart** while preserving all settings and captures:
 
-> If the executable lives in a read-only folder, download the new EXE from [Releases](https://github.com/TheRaven815/xscreen/releases), choose **Exit** from the tray menu, and replace the file manually.
+- **Installed via Setup** — Stages the verified Setup installer in `%TEMP%`, upgrades xscreen in place (without a UAC prompt for per-user installs, or with a single UAC prompt for all-users `Program Files` installs), updates Windows Installed Apps metadata, and restarts xscreen automatically.
+- **Portable EXE** — Atomically replaces the portable EXE in place. If you manually placed the portable EXE in a read-only folder such as `Program Files`, move it to a writable folder or switch to the Setup installer.
 
 ## Quick Start
 
@@ -202,7 +207,7 @@ For manual diagnostics, start xscreen with `XSCREEN_PERF=1`. Closing a capture o
 - `interaction` reports intervals between active drag/scroll frames, excluding input gaps of 250 ms or more. Compare p95 with 16.7/8.3/6.9 ms at 60/120/144 Hz, plus p99 and `over_33ms`. `peak_jobs` includes active and pending image work. CPU, busiest process GPU engine and working set are sampled every 500 ms; unavailable counters are `null`.
 
 <details>
-<summary><strong>Build a portable release EXE &amp; publish a GitHub Release</strong></summary>
+<summary><strong>Build release artifacts (portable EXE &amp; Setup installer) &amp; publish a GitHub Release</strong></summary>
 
 ### Portable x64 release build (static CRT)
 
@@ -219,6 +224,18 @@ Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 
 Output binary: `target\x86_64-pc-windows-msvc\release\xscreen.exe`. Build on a clean CI runner or remap any additional local Cargo and Rust paths before sharing. Do not publish `.pdb` files or the build directory.
 
+### Windows Setup installer (Inno Setup 6)
+
+With [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`) installed:
+
+```powershell
+./.github/scripts/build-installer.ps1 `
+    -Version 0.3.0 `
+    -SourceExe target/x86_64-pc-windows-msvc/release/xscreen.exe
+```
+
+Output installer: `dist\release\xscreen-windows-x64-setup.exe`.
+
 Optional [Windows smoke tests](tests/) interact with the desktop and clipboard; review generated screenshots before sharing them.
 
 ### Publish a release
@@ -226,10 +243,10 @@ Optional [Windows smoke tests](tests/) interact with the desktop and clipboard; 
 Push a stable version tag (`vMAJOR.MINOR.PATCH`) on a commit containing the [release workflow](.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.2.4 -m "xscreen v0.2.4"
-git push origin v0.2.4
+git tag -a v0.3.1 -m "xscreen v0.3.1"
+git push origin v0.3.1
 ```
 
-GitHub Actions stamps the tag version into the binary, runs tests, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, and `SHA256SUMS.txt`. Track runs in the [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).
+GitHub Actions stamps the tag version into the binary, runs tests, builds the Inno Setup installer, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, `xscreen-windows-x64-setup.exe`, and `SHA256SUMS.txt`. Track runs in the [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).
 
 </details>

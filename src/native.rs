@@ -2732,6 +2732,12 @@ unsafe extern "system" fn window_proc(
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, state),
                 _ => {}
             },
+            WM_QUERYENDSESSION => return LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    state.send(Event::Quit);
+                }
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
             }

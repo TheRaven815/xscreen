@@ -16,6 +16,7 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 mod install;
+use install::{InstallKind, InstallScope, detect_current_install};
 pub use install::{
     LaunchMode, cleanup_after_start, detect_launch_mode, helper_mode, install_after_exit,
 };
@@ -24,12 +25,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/TheRaven815/xscreen/releases/latest";
 pub const RELEASES: &str = "https://github.com/TheRaven815/xscreen/releases";
 const EXE: &str = "xscreen-windows-x64.exe";
+const SETUP_EXE: &str = "xscreen-windows-x64-setup.exe";
 const CHECKSUM: &str = "SHA256SUMS.txt";
 const MAX_EXE: u64 = 64 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 4096;
 const STAGE_PREFIX: &str = ".xscreen-update-";
 const STAGE_SUFFIX_LEN: usize = 12;
 const PAYLOAD: &str = "download.exe";
+const SETUP_PAYLOAD: &str = "setup.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u16, u16, u16);
@@ -60,6 +63,7 @@ impl Version {
 pub struct Release {
     tag: String,
     bytes: u64,
+    setup_bytes: Option<u64>,
 }
 
 impl Release {
@@ -85,6 +89,7 @@ impl Release {
         Self {
             tag: tag.into(),
             bytes,
+            setup_bytes: None,
         }
     }
 }
@@ -147,6 +152,7 @@ pub enum Failure {
     Release,
     Integrity,
     Storage,
+    PermissionDenied,
     Worker,
 }
 
@@ -156,11 +162,22 @@ pub(crate) enum Checked {
     Available(Release),
 }
 
+pub(crate) enum StagedKind {
+    Portable {
+        target: PathBuf,
+        sha256: String,
+    },
+    Setup {
+        target: PathBuf,
+        scope: InstallScope,
+        install_dir: PathBuf,
+    },
+}
+
 pub struct Staged {
     dir: TempDir,
-    target: PathBuf,
+    kind: StagedKind,
     release: Release,
-    sha256: String,
 }
 
 impl Staged {
@@ -203,10 +220,17 @@ impl Updater {
             return;
         };
         let candidate = release.clone();
-        let progress = DownloadProgress::new(release.bytes);
+        let install_kind = detect_current_install();
+        let total = match (&install_kind, release.setup_bytes) {
+            (InstallKind::Setup { .. }, Some(setup_bytes)) => setup_bytes,
+            _ => release.bytes,
+        };
+        let progress = DownloadProgress::new(total);
         let counter = Arc::clone(&progress.downloaded);
         let repaint_ctx = ctx.clone();
-        match background(ctx, move || download(candidate, counter, repaint_ctx)) {
+        match background(ctx, move || {
+            download(candidate, install_kind, counter, repaint_ctx)
+        }) {
             Ok(job) => *self = Self::Downloading(release.clone(), progress, job),
             Err(failure) => *self = Self::Available(release.clone(), Some(failure)),
         }
@@ -366,11 +390,24 @@ fn parse_release(bytes: &[u8], current: Version) -> Result<Checked, Failure> {
         }
         Ok(asset.size)
     };
+    let optional_size = |name, max| {
+        let mut assets = feed.assets.iter().filter(|a| a.name == name);
+        let Some(asset) = assets.next() else {
+            return Ok(None);
+        };
+        if assets.next().is_some() || asset.state != "uploaded" || !(1..=max).contains(&asset.size)
+        {
+            return Err(Failure::Release);
+        }
+        Ok(Some(asset.size))
+    };
     let bytes = size(EXE, MAX_EXE)?;
     size(CHECKSUM, MAX_CHECKSUM)?;
+    let setup_bytes = optional_size(SETUP_EXE, MAX_EXE)?;
     Ok(Checked::Available(Release {
         tag: feed.tag_name,
         bytes,
+        setup_bytes,
     }))
 }
 
@@ -382,12 +419,12 @@ fn asset(agent: &Agent, release: &Release, name: &str) -> Result<impl Read + use
     }
 }
 
-fn parse_checksum(bytes: &[u8]) -> Result<String, Failure> {
+fn parse_checksum(bytes: &[u8], asset_name: &str) -> Result<String, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| Failure::Integrity)?;
     let mut sums = text.lines().filter_map(|line| {
         let (hash, name) = line.split_once(char::is_whitespace)?;
         let name = name.trim_start();
-        (name == EXE || name.strip_prefix('*') == Some(EXE)).then_some(hash)
+        (name == asset_name || name.strip_prefix('*') == Some(asset_name)).then_some(hash)
     });
     let hash = sums.next().ok_or(Failure::Integrity)?;
     if sums.next().is_some() || !is_sha256(hash) {
@@ -402,48 +439,107 @@ fn is_sha256(hash: &str) -> bool {
 
 fn storage(error: io::Error) -> Failure {
     tracing::error!(%error, "update staging failed");
-    Failure::Storage
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        Failure::PermissionDenied
+    } else {
+        Failure::Storage
+    }
 }
 
 fn download(
     release: Release,
+    install_kind: InstallKind,
     progress: Arc<AtomicU64>,
     ctx: egui::Context,
 ) -> Result<Staged, Failure> {
     let target = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(storage)?;
-    let folder = target.parent().ok_or(Failure::Storage)?;
-    // Same volume as the running binary, so install can replace it with one rename.
-    let dir = tempfile::Builder::new()
-        .prefix(STAGE_PREFIX)
-        .rand_bytes(STAGE_SUFFIX_LEN)
-        .tempdir_in(folder)
-        .map_err(storage)?;
+
+    let (dir, asset_name, payload_name, expected_bytes, arch, setup_target) =
+        match (install_kind, release.setup_bytes) {
+            (
+                InstallKind::Setup {
+                    scope,
+                    dir: install_dir,
+                },
+                Some(setup_bytes),
+            ) => {
+                // Stage the installer in user TEMP so updates work even for Program Files installs.
+                let stage_dir = tempfile::Builder::new()
+                    .prefix(STAGE_PREFIX)
+                    .rand_bytes(STAGE_SUFFIX_LEN)
+                    .tempdir_in(std::env::temp_dir())
+                    .map_err(storage)?;
+                (
+                    stage_dir,
+                    SETUP_EXE,
+                    SETUP_PAYLOAD,
+                    setup_bytes,
+                    PeArch::AnyWindowsExecutable,
+                    Some((scope, install_dir)),
+                )
+            }
+            _ => {
+                let folder = target.parent().ok_or(Failure::Storage)?;
+                // Same volume as the running binary, so install can replace it with one rename.
+                let stage_dir = tempfile::Builder::new()
+                    .prefix(STAGE_PREFIX)
+                    .rand_bytes(STAGE_SUFFIX_LEN)
+                    .tempdir_in(folder)
+                    .map_err(storage)?;
+                (
+                    stage_dir,
+                    EXE,
+                    PAYLOAD,
+                    release.bytes,
+                    PeArch::X64Only,
+                    None,
+                )
+            }
+        };
+
     let agent = agent(90, 4);
     let checksum = asset(&agent, &release, CHECKSUM)?;
-    let sha256 = parse_checksum(&bounded_body(checksum, MAX_CHECKSUM)?)?;
-    let mut source = asset(&agent, &release, EXE)?;
+    let sha256 = parse_checksum(&bounded_body(checksum, MAX_CHECKSUM)?, asset_name)?;
+    let mut source = asset(&agent, &release, asset_name)?;
     let mut dest = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(dir.path().join(PAYLOAD))
+        .open(dir.path().join(payload_name))
         .map_err(storage)?;
     let mut last_repaint = Instant::now() - Duration::from_millis(100);
-    write_verified(&mut source, &mut dest, release.bytes, &sha256, |bytes| {
-        progress.store(bytes, Ordering::Relaxed);
-        if bytes >= release.bytes || last_repaint.elapsed() >= Duration::from_millis(40) {
-            last_repaint = Instant::now();
-            ctx.request_repaint();
-        }
-    })?;
-    Ok(Staged {
-        dir,
-        target,
-        release,
-        sha256,
-    })
+    write_verified(
+        &mut source,
+        &mut dest,
+        expected_bytes,
+        &sha256,
+        arch,
+        |bytes| {
+            progress.store(bytes, Ordering::Relaxed);
+            if bytes >= expected_bytes || last_repaint.elapsed() >= Duration::from_millis(40) {
+                last_repaint = Instant::now();
+                ctx.request_repaint();
+            }
+        },
+    )?;
+
+    let kind = match setup_target {
+        Some((scope, install_dir)) => StagedKind::Setup {
+            target,
+            scope,
+            install_dir,
+        },
+        None => StagedKind::Portable { target, sha256 },
+    };
+    Ok(Staged { dir, kind, release })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeArch {
+    X64Only,
+    AnyWindowsExecutable,
 }
 
 fn write_verified(
@@ -451,6 +547,7 @@ fn write_verified(
     dest: &mut File,
     size: u64,
     expected: &str,
+    arch: PeArch,
     mut on_progress: impl FnMut(u64),
 ) -> Result<(), Failure> {
     let mut hash = Sha256::new();
@@ -472,13 +569,17 @@ fn write_verified(
     if bytes != size || format!("{:x}", hash.finalize()) != expected {
         return Err(Failure::Integrity);
     }
-    if !is_windows_x64_exe(dest, bytes).map_err(storage)? {
+    if !is_windows_pe_exe(dest, bytes, arch).map_err(storage)? {
         return Err(Failure::Integrity);
     }
     dest.sync_all().map_err(storage)
 }
 
 fn is_windows_x64_exe(file: &mut (impl Read + Seek), len: u64) -> io::Result<bool> {
+    is_windows_pe_exe(file, len, PeArch::X64Only)
+}
+
+fn is_windows_pe_exe(file: &mut (impl Read + Seek), len: u64, arch: PeArch) -> io::Result<bool> {
     let mut dos = [0; 64];
     if len < dos.len() as u64 {
         return Ok(false);
@@ -493,11 +594,13 @@ fn is_windows_x64_exe(file: &mut (impl Read + Seek), len: u64) -> io::Result<boo
     file.seek(SeekFrom::Start(pe))?;
     file.read_exact(&mut header)?;
     let flags = u16::from_le_bytes([header[22], header[23]]);
-    Ok(
-        &header[..6] == b"PE\0\0\x64\x86" // IMAGE_FILE_MACHINE_AMD64
-        && header[24..26] == [0x0b, 0x02] // PE32+
-        && flags & 0x2002 == 0x0002,
-    ) // executable, not a DLL
+    let is_exe = &header[..4] == b"PE\0\0" && flags & 0x2002 == 0x0002;
+    let is_x64 = header[4..6] == [0x64, 0x86] && header[24..26] == [0x0b, 0x02];
+    let is_x86 = header[4..6] == [0x4c, 0x01] && header[24..26] == [0x0b, 0x01];
+    Ok(match arch {
+        PeArch::X64Only => is_exe && is_x64,
+        PeArch::AnyWindowsExecutable => is_exe && (is_x64 || is_x86),
+    })
 }
 
 #[cfg(test)]
@@ -540,6 +643,7 @@ mod tests {
         };
         assert_eq!(release.tag(), "v0.10.0");
         assert_eq!(release.bytes, 1024);
+        assert_eq!(release.setup_bytes, None);
         assert_eq!(
             release.asset_url(EXE),
             format!("{RELEASES}/download/v0.10.0/{EXE}")
@@ -578,16 +682,49 @@ mod tests {
     }
 
     #[test]
-    fn checksum_must_identify_exactly_one_x64_asset() {
+    fn parses_optional_setup_asset_and_rejects_invalid_setup_entries() {
+        let mut f = feed("v0.4.0");
+        f["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": SETUP_EXE, "size": 4096, "state": "uploaded"}));
+        let Ok(Checked::Available(release)) = classify(f.clone()) else {
+            panic!("expected newer release with setup");
+        };
+        assert_eq!(release.bytes, 1024);
+        assert_eq!(release.setup_bytes, Some(4096));
+
+        f["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": SETUP_EXE, "size": 4096, "state": "uploaded"}));
+        assert!(matches!(classify(f), Err(Failure::Release)));
+    }
+
+    #[test]
+    fn checksum_must_identify_exactly_one_matching_asset() {
         let hash = "AF".repeat(32);
+        let setup_hash = "BC".repeat(32);
         let line = format!("{hash}  {EXE}\r\n");
-        assert_eq!(parse_checksum(line.as_bytes()), Ok(hash.to_lowercase()));
+        let combined = format!("{hash}  {EXE}\n{setup_hash}  {SETUP_EXE}\n");
+        assert_eq!(
+            parse_checksum(line.as_bytes(), EXE),
+            Ok(hash.to_lowercase())
+        );
+        assert_eq!(
+            parse_checksum(combined.as_bytes(), EXE),
+            Ok(hash.to_lowercase())
+        );
+        assert_eq!(
+            parse_checksum(combined.as_bytes(), SETUP_EXE),
+            Ok(setup_hash.to_lowercase())
+        );
         for bad in [
             format!("{line}{line}"),
             format!("{hash}  renamed.exe\n"),
             format!("{}  {EXE}\n", "Z".repeat(64)),
         ] {
-            assert_eq!(parse_checksum(bad.as_bytes()), Err(Failure::Integrity));
+            assert_eq!(parse_checksum(bad.as_bytes(), EXE), Err(Failure::Integrity));
         }
     }
 
@@ -599,24 +736,66 @@ mod tests {
         exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
         exe[86] = 2;
         exe[88..90].copy_from_slice(&[0x0b, 0x02]);
-        let verify = |data: &[u8], len, hash: &str| {
+        let verify = |data: &[u8], len, hash: &str, arch: PeArch| {
             let mut reported = Vec::new();
-            let res = write_verified(data, &mut tempfile::tempfile().unwrap(), len, hash, |n| {
-                reported.push(n);
-            });
+            let res = write_verified(
+                data,
+                &mut tempfile::tempfile().unwrap(),
+                len,
+                hash,
+                arch,
+                |n| {
+                    reported.push(n);
+                },
+            );
             (res, reported)
         };
         let hash = format!("{:x}", Sha256::digest(exe));
-        let (res, reported) = verify(&exe, 128, &hash);
+        let (res, reported) = verify(&exe, 128, &hash, PeArch::X64Only);
         assert_eq!(res, Ok(()));
         assert_eq!(reported.last().copied(), Some(128));
-        assert_eq!(verify(&exe, 127, &hash).0, Err(Failure::Integrity));
-        assert_eq!(verify(&exe, 129, &hash).0, Err(Failure::Integrity));
-        assert_eq!(verify(&exe, 128, &"0".repeat(64)).0, Err(Failure::Integrity));
-        exe[68..70].copy_from_slice(&[0x4c, 0x01]); // x86
         assert_eq!(
-            verify(&exe, 128, &format!("{:x}", Sha256::digest(exe))).0,
+            verify(&exe, 127, &hash, PeArch::X64Only).0,
             Err(Failure::Integrity)
+        );
+        assert_eq!(
+            verify(&exe, 129, &hash, PeArch::X64Only).0,
+            Err(Failure::Integrity)
+        );
+        assert_eq!(
+            verify(&exe, 128, &"0".repeat(64), PeArch::X64Only).0,
+            Err(Failure::Integrity)
+        );
+        // x86 PE32 (such as Inno Setup bootstrapper): rejected for portable x64, accepted for setup.
+        exe[68..70].copy_from_slice(&[0x4c, 0x01]);
+        exe[88..90].copy_from_slice(&[0x0b, 0x01]);
+        let x86_hash = format!("{:x}", Sha256::digest(exe));
+        assert_eq!(
+            verify(&exe, 128, &x86_hash, PeArch::X64Only).0,
+            Err(Failure::Integrity)
+        );
+        assert_eq!(
+            verify(&exe, 128, &x86_hash, PeArch::AnyWindowsExecutable).0,
+            Ok(())
+        );
+        // DLL flag must still be rejected for setup payloads.
+        exe[86..88].copy_from_slice(&0x2002u16.to_le_bytes());
+        let dll_hash = format!("{:x}", Sha256::digest(exe));
+        assert_eq!(
+            verify(&exe, 128, &dll_hash, PeArch::AnyWindowsExecutable).0,
+            Err(Failure::Integrity)
+        );
+    }
+
+    #[test]
+    fn storage_distinguishes_permission_denied_from_other_io_errors() {
+        assert_eq!(
+            storage(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            Failure::PermissionDenied
+        );
+        assert_eq!(
+            storage(io::Error::other("disk full")),
+            Failure::Storage
         );
     }
 

@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test portable EXE
+      - name: Build and test portable EXE and installer
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
@@ -49,11 +49,23 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path dist/release -Force | Out-Null
-          $asset = 'xscreen-windows-x64.exe'
-          Copy-Item -LiteralPath $exe.FullName -Destination "dist/release/$asset"
-          $hash = (Get-FileHash -LiteralPath "dist/release/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableAsset = 'xscreen-windows-x64.exe'
+          Copy-Item -LiteralPath $exe.FullName -Destination "dist/release/$portableAsset"
+
+          $setupBase = 'xscreen-windows-x64-setup'
+          $setupAsset = "$setupBase.exe"
+          & ./.github/scripts/build-installer.ps1 `
+            -Version $version `
+            -SourceExe $exe.FullName `
+            -OutputDir 'dist/release' `
+            -OutputBase $setupBase | Out-Null
+
+          $checksumLines = foreach ($asset in @($portableAsset, $setupAsset)) {
+            $hash = (Get-FileHash -LiteralPath "dist/release/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $asset"
+          }
           $checksumFile = Join-Path $PWD.Path 'dist/release/SHA256SUMS.txt'
-          [IO.File]::WriteAllText($checksumFile, "$hash  $asset`n", [Text.Encoding]::ASCII)
+          [IO.File]::WriteAllText($checksumFile, ($checksumLines -join "`n") + "`n", [Text.Encoding]::ASCII)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -83,4 +95,4 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            xscreen-windows-x64.exe SHA256SUMS.txt
+            xscreen-windows-x64.exe xscreen-windows-x64-setup.exe SHA256SUMS.txt

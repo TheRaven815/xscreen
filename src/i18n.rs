@@ -652,6 +652,10 @@ impl Strings {
                 "Could not stage the update. Check free space and write access to the xscreen folder.",
                 "Güncelleme hazırlanamadı. Boş alanı ve xscreen klasörünün yazma iznini kontrol et.",
             ),
+            Failure::PermissionDenied => self.pick(
+                "Cannot write to the xscreen folder (administrator permission required). Move the portable EXE to a writable folder, or install xscreen with the Setup installer.",
+                "xscreen klasörüne yazma izni yok (yönetici izni gerekiyor). Taşınabilir EXE’yi yazılabilir bir klasöre taşıyın veya Kurulum (Setup) sürümünü kullanın.",
+            ),
             Failure::Worker => self.pick(
                 "The update task stopped. Try again.",
                 "Güncelleme işlemi durdu. Tekrar dene.",
@@ -665,6 +669,16 @@ impl Strings {
             ),
             Lang::Tr => format!(
                 "Güncelleme tamamlanamadı. GitHub sürümlerinden {asset} dosyasını indirip xscreen kapalıyken eski dosyanın yerine koyabilirsin."
+            ),
+        }
+    }
+    pub fn update_setup_failed(&self, asset: &str) -> String {
+        match self.lang {
+            Lang::En => format!(
+                "Could not start the update installer. You can download {asset} from GitHub Releases and run it manually."
+            ),
+            Lang::Tr => format!(
+                "Güncelleme kurulumu başlatılamadı. GitHub sürümlerinden {asset} dosyasını indirip elle çalıştırabilirsin."
             ),
         }
     }
