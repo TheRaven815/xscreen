@@ -1,5 +1,43 @@
-use crate::{i18n::Lang, native::Hotkey};
+use crate::{capture::Region, i18n::Lang, native::Hotkey};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Last committed capture selection along with the monitor layout it belonged to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCaptureRegion {
+    pub region: Region,
+    pub monitors: Vec<Region>,
+}
+
+impl LastCaptureRegion {
+    pub fn new(region: Region, mut monitors: Vec<Region>) -> Self {
+        monitors.sort_unstable();
+        Self { region, monitors }
+    }
+
+    /// Returns true only when the current monitor layout matches the saved layout
+    /// identically (positions and sizes) and the region still intersects it.
+    pub fn matches_layout(&self, current_monitors: &[Region]) -> bool {
+        if self.region.width < 8 || self.region.height < 8 || self.monitors.is_empty() {
+            return false;
+        }
+        let mut cur = current_monitors.to_vec();
+        cur.sort_unstable();
+        let mut saved = self.monitors.clone();
+        saved.sort_unstable();
+        if cur != saved {
+            return false;
+        }
+        let r = self.region;
+        let rx2 = r.x.saturating_add(r.width as i32);
+        let ry2 = r.y.saturating_add(r.height as i32);
+        cur.iter().any(|m| {
+            let mx2 = m.x.saturating_add(m.width as i32);
+            let my2 = m.y.saturating_add(m.height as i32);
+            r.x < mx2 && rx2 > m.x && r.y < my2 && ry2 > m.y
+        })
+    }
+}
 
 /// Capture overlay toolbar anchor corner relative to the selection rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -315,9 +353,15 @@ fn decode_items(raw: &str) -> Vec<CaptureToolItem> {
 }
 
 /// Kalıcı ayar. `%APPDATA%/xscreen/config.json`. Bozuksa varsayılan, eski dosya `.bak`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
+    #[serde(skip)]
     pub hotkey: Hotkey,
+    #[serde(skip)]
+    pub repeat_hotkey: Option<Hotkey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_capture: Option<LastCaptureRegion>,
     /// Empty: `Pictures/xscreen`.
     pub save_dir: String,
     pub copy_png: bool,
@@ -326,10 +370,15 @@ pub struct Config {
     pub run_at_startup: bool,
     pub copy_and_save: bool,
     pub save_original: bool,
+    pub privacy_mode: bool,
+    pub auto_recovery: bool,
+    pub auto_check_updates: bool,
     /// İlk tray bildirimi gösterildi. Bir kez.
     pub greeted: bool,
     pub light_theme: bool,
+    #[serde(skip)]
     pub lang: Lang,
+    #[serde(skip)]
     pub capture_toolbar: CaptureToolbarConfig,
 }
 
@@ -337,6 +386,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: Hotkey::default(),
+            repeat_hotkey: Some(Hotkey::default_repeat()),
+            last_capture: None,
             save_dir: String::new(),
             copy_png: true,
             include_cursor: false,
@@ -344,6 +395,9 @@ impl Default for Config {
             run_at_startup: false,
             copy_and_save: false,
             save_original: false,
+            privacy_mode: false,
+            auto_recovery: false,
+            auto_check_updates: false,
             greeted: false,
             light_theme: false,
             lang: Lang::En,
@@ -357,13 +411,17 @@ impl Config {
         let Some(path) = config_path() else {
             return Self::default();
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        Self::load_from(&path)
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
-        match parse(&text) {
+        match std::str::from_utf8(&bytes).ok().and_then(parse) {
             Some(config) => config,
             None => {
-                let _ = std::fs::rename(&path, path.with_extension("json.bak"));
+                let _ = std::fs::rename(path, path.with_extension("json.bak"));
                 Self::default()
             }
         }
@@ -381,25 +439,33 @@ impl Config {
         Some(PathBuf::from(&self.save_dir))
     }
 
+    pub fn effective_save_original(&self) -> bool {
+        !self.privacy_mode && self.save_original
+    }
+
+    pub fn effective_auto_recovery(&self) -> bool {
+        !self.privacy_mode && self.auto_recovery
+    }
+
     fn to_json(&self) -> String {
-        format!(
-            "{{\n  \"hotkey_modifiers\": {},\n  \"hotkey_key\": {},\n  \"save_dir\": \"{}\",\n  \"copy_png\": {},\n  \"include_cursor\": {},\n  \"show_magnifier\": {},\n  \"run_at_startup\": {},\n  \"copy_and_save\": {},\n  \"save_original\": {},\n  \"greeted\": {},\n  \"light_theme\": {},\n  \"lang\": \"{}\",\n  \"toolbar_version\": 2,\n  \"toolbar_corner\": \"{}\",\n  \"toolbar_horizontal\": \"{}\",\n  \"toolbar_vertical\": \"{}\"\n}}\n",
-            self.hotkey.modifiers,
-            self.hotkey.key,
-            json_escape(&self.save_dir),
-            bool_json(self.copy_png),
-            bool_json(self.include_cursor),
-            bool_json(self.show_magnifier),
-            bool_json(self.run_at_startup),
-            bool_json(self.copy_and_save),
-            bool_json(self.save_original),
-            bool_json(self.greeted),
-            bool_json(self.light_theme),
-            self.lang.code(),
-            self.capture_toolbar.corner.code(),
-            encode_items(&self.capture_toolbar.horizontal),
-            encode_items(&self.capture_toolbar.vertical),
-        )
+        let mut json = serde_json::to_string_pretty(&SettingsFile {
+            config_version: CONFIG_VERSION,
+            hotkey_key: self.hotkey.key,
+            hotkey_modifiers: self.hotkey.modifiers,
+            repeat_hotkey_key: self.repeat_hotkey.map(|h| h.key),
+            repeat_hotkey_modifiers: self.repeat_hotkey.map_or(0, |h| h.modifiers),
+            repeat_hotkey_unset: self.repeat_hotkey.is_none(),
+            lang: Some(self.lang.code().into()),
+            english: None,
+            toolbar_version: 2,
+            toolbar_corner: Some(self.capture_toolbar.corner.code().into()),
+            toolbar_horizontal: Some(encode_items(&self.capture_toolbar.horizontal)),
+            toolbar_vertical: Some(encode_items(&self.capture_toolbar.vertical)),
+            settings: self.clone(),
+        })
+        .expect("settings contain only JSON primitives");
+        json.push('\n');
+        json
     }
 }
 
@@ -411,74 +477,77 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
     crate::storage::replace(path, text.as_bytes())
 }
 
-fn bool_json(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
-}
+// Version 0 is the original unversioned, flat file. Keep the wire keys readable
+// by older releases. Ordinary settings and their defaults live only on Config.
+const CONFIG_VERSION: u32 = 1;
 
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out
+#[derive(Serialize, Deserialize)]
+struct SettingsFile {
+    #[serde(default)]
+    config_version: u32,
+    hotkey_key: u32,
+    #[serde(default)]
+    hotkey_modifiers: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_hotkey_key: Option<u32>,
+    #[serde(default)]
+    repeat_hotkey_modifiers: u32,
+    #[serde(default)]
+    repeat_hotkey_unset: bool,
+    lang: Option<String>,
+    #[serde(skip_serializing)]
+    english: Option<bool>,
+    #[serde(default)]
+    toolbar_version: u32,
+    toolbar_corner: Option<String>,
+    toolbar_horizontal: Option<String>,
+    toolbar_vertical: Option<String>,
+    #[serde(flatten)]
+    settings: Config,
 }
 
 fn parse(text: &str) -> Option<Config> {
-    let mut config = Config::default();
-    let mut saw_key = false;
-    let mut toolbar_version: u32 = 1;
-    let mut saw_toolbar_bars = false;
-    for (key, value) in fields(text)? {
-        match key {
-            "hotkey_modifiers" => config.hotkey.modifiers = value.parse().ok()?,
-            "hotkey_key" => {
-                config.hotkey.key = value.parse().ok()?;
-                saw_key = true;
-            }
-            "save_dir" => config.save_dir = unescape(value)?,
-            "copy_png" => config.copy_png = parse_bool(value)?,
-            "include_cursor" => config.include_cursor = parse_bool(value)?,
-            "show_magnifier" => config.show_magnifier = parse_bool(value)?,
-            "run_at_startup" => config.run_at_startup = parse_bool(value)?,
-            "english" => {
-                if let Some(en) = parse_bool(value) {
-                    config.lang = if en { Lang::En } else { Lang::Tr };
-                }
-            }
-            "lang" => config.lang = Lang::from_code(&unescape(value)?),
-            "copy_and_save" => config.copy_and_save = parse_bool(value)?,
-            "save_original" => config.save_original = parse_bool(value)?,
-            "greeted" => config.greeted = parse_bool(value)?,
-            "light_theme" => config.light_theme = parse_bool(value)?,
-            "toolbar_version" => {
-                if let Ok(v) = value.parse::<u32>() {
-                    toolbar_version = v;
-                }
-            }
-            "toolbar_corner" => {
-                if let Some(corner) = ToolbarCorner::from_code(&unescape(value)?) {
-                    config.capture_toolbar.corner = corner;
-                }
-            }
-            "toolbar_horizontal" => {
-                saw_toolbar_bars = true;
-                config.capture_toolbar.horizontal = decode_items(&unescape(value)?);
-            }
-            "toolbar_vertical" => {
-                saw_toolbar_bars = true;
-                config.capture_toolbar.vertical = decode_items(&unescape(value)?);
-            }
-            _ => {}
-        }
+    let file: SettingsFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let mut config = file.settings;
+    config.hotkey = Hotkey {
+        modifiers: file.hotkey_modifiers,
+        key: file.hotkey_key,
+    };
+    if !config.hotkey.is_valid() {
+        return None;
+    }
+    config.repeat_hotkey = if file.repeat_hotkey_unset {
+        None
+    } else if let Some(key) = file.repeat_hotkey_key {
+        let hk = Hotkey {
+            modifiers: file.repeat_hotkey_modifiers,
+            key,
+        };
+        hk.is_valid().then_some(hk)
+    } else {
+        Some(Hotkey::default_repeat())
+    };
+    if let Some(code) = file.lang {
+        config.lang = Lang::from_code(&code);
+    } else if file.config_version == 0 && file.english == Some(false) {
+        config.lang = Lang::Tr;
+    }
+    if let Some(corner) = file
+        .toolbar_corner
+        .as_deref()
+        .and_then(ToolbarCorner::from_code)
+    {
+        config.capture_toolbar.corner = corner;
+    }
+    let saw_toolbar_bars = file.toolbar_horizontal.is_some() || file.toolbar_vertical.is_some();
+    if let Some(items) = file.toolbar_horizontal {
+        config.capture_toolbar.horizontal = decode_items(&items);
+    }
+    if let Some(items) = file.toolbar_vertical {
+        config.capture_toolbar.vertical = decode_items(&items);
     }
     config.capture_toolbar.normalize();
-    if toolbar_version < 2
+    if file.toolbar_version < 2
         && saw_toolbar_bars
         && !config.capture_toolbar.is_empty()
         && config.capture_toolbar.slot(CaptureToolItem::Pin) == ToolbarSlot::Hidden
@@ -497,102 +566,56 @@ fn parse(text: &str) -> Option<Config> {
             .capture_toolbar
             .set_slot(CaptureToolItem::Pin, target_slot);
     }
-    if !saw_key || !config.hotkey.is_valid() {
-        return None;
-    }
     Some(config)
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-/// Düz nesne. İç içe yok. Bilinmeyen anahtar atlanır.
-fn fields(text: &str) -> Option<Vec<(&str, &str)>> {
-    let text = text.trim_start_matches('\u{feff}').trim();
-    let text = text.strip_prefix('{')?.strip_suffix('}')?;
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t' | b',') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] != b'"' {
-            return None;
-        }
-        let (key, next) = quoted(text, i)?;
-        i = next;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t') {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b':' {
-            return None;
-        }
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return None;
-        }
-        if bytes[i] == b'"' {
-            let (value, next) = quoted(text, i)?;
-            out.push((key, value));
-            i = next;
-        } else {
-            let start = i;
-            while i < bytes.len() && !matches!(bytes[i], b',' | b' ' | b'\n' | b'\r' | b'\t') {
-                i += 1;
-            }
-            out.push((key, &text[start..i]));
-        }
-    }
-    Some(out)
-}
-
-fn quoted(text: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = text.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => return Some((&text[start + 1..i], i + 1)),
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn unescape(text: &str) -> Option<String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next()? {
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            other => out.push(other),
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrated_settings_keep_unicode_language_and_toolbar_across_saves() {
+        let old = r#"{"hotkey_key":44,"english":false,
+            "save_dir":"C:\\G\u00f6r\u00fcnt\u00fc\\\u0130\u015f\u0131k \ud83d\udcf7",
+            "toolbar_horizontal":"copy,save","toolbar_vertical":"pen,pen",
+            "future":{"ignored":[1,2]}}"#;
+        let config = parse(&format!("\u{feff}{old}")).unwrap();
+        assert_eq!(config.save_dir, r"C:\Görüntü\İşık 📷");
+        assert_eq!(config.lang, Lang::Tr);
+        assert_eq!(
+            config.capture_toolbar.slot(CaptureToolItem::Pin),
+            ToolbarSlot::Horizontal
+        );
+        let json = config.to_json();
+        let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved["config_version"], CONFIG_VERSION);
+        assert!(saved.get("english").is_none());
+        assert_eq!(parse(&json).unwrap(), config);
+        assert_eq!(
+            parse(r#"{"hotkey_key":44,"lang":"en","english":false}"#)
+                .unwrap()
+                .lang,
+            Lang::En
+        );
+    }
+
+    #[test]
+    fn malformed_files_are_backed_up_without_changing_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for raw in [
+            br#"{"hotkey_key":44,"save_dir":"\ud800"}"#.as_slice(),
+            br#"{"hotkey_key":17}"#,
+            b"{}",
+            b"\xff",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert_eq!(Config::load_from(&path), Config::default());
+            let backup = path.with_extension("json.bak");
+            assert_eq!(std::fs::read(&backup).unwrap(), raw);
+            std::fs::remove_file(backup).unwrap();
+        }
+    }
 
     #[test]
     fn old_config_defaults_to_dark_theme_and_english() {
@@ -602,6 +625,7 @@ mod tests {
         assert_eq!(config.lang, Lang::En);
         assert!(config.copy_png);
         assert!(!config.save_original);
+        assert!(!config.auto_check_updates);
         assert_eq!(config.hotkey.key, 44);
     }
 
@@ -612,6 +636,24 @@ mod tests {
                 modifiers: 2,
                 key: 0x70,
             },
+            repeat_hotkey: Some(Hotkey {
+                modifiers: 6,
+                key: 0x52,
+            }),
+            last_capture: Some(LastCaptureRegion::new(
+                Region {
+                    x: 10,
+                    y: 20,
+                    width: 300,
+                    height: 200,
+                },
+                vec![Region {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }],
+            )),
             save_dir: r"C:\Resimler\x".into(),
             copy_png: false,
             include_cursor: true,
@@ -619,6 +661,9 @@ mod tests {
             run_at_startup: true,
             copy_and_save: true,
             save_original: true,
+            privacy_mode: false,
+            auto_recovery: true,
+            auto_check_updates: true,
             greeted: true,
             light_theme: true,
             lang: Lang::Tr,
@@ -686,7 +731,10 @@ mod tests {
         assert_eq!(tb.slot(CaptureToolItem::Pen), ToolbarSlot::Vertical);
         assert_eq!(tb.slot(CaptureToolItem::Blur), ToolbarSlot::Hidden);
         // Canonical ordering preserved inside vertical bar (Arrow before Pen)
-        assert_eq!(tb.vertical, vec![CaptureToolItem::Arrow, CaptureToolItem::Pen]);
+        assert_eq!(
+            tb.vertical,
+            vec![CaptureToolItem::Arrow, CaptureToolItem::Pen]
+        );
 
         let cfg = Config {
             capture_toolbar: tb.clone(),
@@ -704,7 +752,10 @@ mod tests {
             "toolbar_vertical": "pen,copy,text,pen"
         }"#;
         let parsed_messy = parse(messy).unwrap();
-        assert_eq!(parsed_messy.capture_toolbar.corner, ToolbarCorner::BottomLeft);
+        assert_eq!(
+            parsed_messy.capture_toolbar.corner,
+            ToolbarCorner::BottomLeft
+        );
         assert_eq!(
             parsed_messy.capture_toolbar.horizontal,
             vec![CaptureToolItem::Copy, CaptureToolItem::Save]
@@ -751,5 +802,68 @@ mod tests {
 
         tb.reset();
         assert!(tb.is_default());
+    }
+
+    #[test]
+    fn last_capture_region_validates_monitor_layout_and_roundtrips() {
+        let m1 = Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let m2 = Region {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let saved = LastCaptureRegion::new(
+            Region {
+                x: 100,
+                y: 120,
+                width: 400,
+                height: 300,
+            },
+            vec![m1, m2],
+        );
+        // Same monitors in different enumeration order match
+        assert!(saved.matches_layout(&[m2, m1]));
+        // Single monitor removed -> mismatch
+        assert!(!saved.matches_layout(&[m1]));
+        // Resolution changed -> mismatch
+        assert!(!saved.matches_layout(&[
+            m1,
+            Region {
+                width: 1920,
+                ..m2
+            }
+        ]));
+        // Monitor repositioned -> mismatch
+        assert!(!saved.matches_layout(&[
+            m1,
+            Region {
+                x: -2560,
+                ..m2
+            }
+        ]));
+
+        // Explicit repeat_hotkey = None roundtrips without reverting to default
+        let cleared = Config {
+            repeat_hotkey: None,
+            privacy_mode: true,
+            auto_recovery: true,
+            ..Config::default()
+        };
+        let parsed = parse(&cleared.to_json()).unwrap();
+        assert_eq!(parsed.repeat_hotkey, None);
+        assert!(parsed.privacy_mode);
+        assert!(!parsed.effective_auto_recovery());
+
+        // Legacy config without repeat_hotkey field gets Shift+PrintScreen default
+        let legacy = parse(r#"{"hotkey_key":44}"#).unwrap();
+        assert_eq!(legacy.repeat_hotkey, Some(Hotkey::default_repeat()));
+        assert!(!legacy.privacy_mode);
+        assert!(!legacy.auto_recovery);
     }
 }

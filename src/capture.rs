@@ -15,7 +15,7 @@ use windows::{
     core::{Interface, Result},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     pub x: i32,
     pub y: i32,
@@ -276,6 +276,11 @@ impl Frame {
                 src += frame.bounds.width as usize * 4;
                 dst += width * 4;
             }
+        }
+        // DXGI's unused high byte, cursor layers and gaps between monitors
+        // are all opaque in a desktop capture. Imported files bypass compose.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
         }
         Self {
             bounds: region,
@@ -963,8 +968,8 @@ mod tests {
         assert_eq!(composed.bounds, selection);
         // Each row should have 2 pixels of 1, then 2 pixels of 2:
         for row in composed.bgra.as_chunks::<16>().0 {
-            assert_eq!(&row[0..8], &[1, 1, 1, 1, 1, 1, 1, 1]);
-            assert_eq!(&row[8..16], &[2, 2, 2, 2, 2, 2, 2, 2]);
+            assert_eq!(&row[0..8], &[1, 1, 1, 255, 1, 1, 1, 255]);
+            assert_eq!(&row[8..16], &[2, 2, 2, 255, 2, 2, 2, 255]);
         }
     }
 }

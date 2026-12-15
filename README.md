@@ -45,7 +45,7 @@
 
 - **Instant Multi-Monitor Capture** — Freezes all connected displays with per-monitor DPI v2 and HDR awareness. Drag to select, hold `Alt` to snap to window bounds, refine with edge/corner handles, and enable the optional zoomed pixel magnifier with HEX color readout.
 - **Annotate in Place or in the Studio Editor** — Draw directly on the floating capture overlay (powered by crisp SDF vector icons) or press `Ctrl+E` to continue in **Editor** with every shape still selectable and editable.
-- **11 Non-Destructive Tools + Crop** — Select (`V`), Arrow (`A`), Line (`L`), Rectangle (`R`), Ellipse (`E`), Triangle, Pen (`P`), Highlighter (`H`, independent color), Text (`T`, in-place re-editing), Step Numbers (`N`, custom start `1–999`), and Blur (`B`: Soft, Mosaic, Heavy). Includes Word-style **shape rotation** with live degree badges, **`Shift` snapping** (`15°` rotation, `0°/45°/90°` lines/arrows/strokes, `1:1` squares/circles), and rule-of-thirds **Crop (`C`)** that preserves editable annotations.
+- **11 Non-Destructive Tools + Crop** — Select (`V`), Arrow (`A`), Line (`L`), Rectangle (`R`), Ellipse (`E`), Triangle, Pen (`P`), Highlighter (`H`, independent color), Text (`T`, in-place re-editing), Step Numbers (`N`, custom start `1–999`), and Blur (`B`: Soft, Mosaic, Heavy, Redact). Includes Word-style **shape rotation** with live degree badges, **`Shift` snapping** (`15°` rotation, `0°/45°/90°` lines/arrows/strokes, `1:1` squares/circles), and rule-of-thirds **Crop (`C`)** that preserves editable annotations.
 - **Album & Zoomable Lightbox** — Browse saved captures in a virtualized adaptive grid with live filename search, hover quick actions (`Edit`, `Copy`, `Open`, `Delete`), and a full-resolution zoomable **Lightbox** (`←` / `→` navigation and instant `Ctrl+C` copy).
 - **Live Shortcut Recorder, Themes & Bilingual UI** — Bind any global capture shortcut (`Win`/`Ctrl`/`Alt`/`Shift` + key) directly in Settings, switch seamlessly between **Dark** and **Light** themes, and toggle **English / Türkçe** across the Studio, capture overlay, and system tray menu.
 - **Portable, Lightweight & Private** — Runs as a single statically linked `x64` executable with no installer, single-instance window activation, Windows EcoQoS and automatic idle memory trimming in the tray, zero telemetry, and SHA-256 verified in-app updates.
@@ -109,7 +109,8 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 ## Quick Start
 
 1. **Capture** — Press `Print Screen` (or your custom shortcut) to freeze all monitors and drag a selection. Hold `Alt` to snap to the window under your pointer.
-2. **Annotate** — Mark up directly in the capture overlay, or press `Ctrl+E` to open the selection in **Editor** with all annotations still editable. The original stays in memory by default. Enabling **Save original to Album on edit** writes the unannotated image, including anything hidden by blur, to disk.
+2. **Annotate** — Mark up directly in the capture overlay, or press `Ctrl+E` to open the selection in **Editor** with all annotations still editable. The original stays in memory by default. Enabling **Save original to Album on edit** writes the unannotated image, including anything hidden by blur or redaction, to disk.
+   - **Redact sensitive information** — Right-click Blur in the overlay, or press `B` in the Editor, then choose **Redact**. Drag over the entire sensitive area and check the solid black preview before copying or saving. You can move, resize or undo the mask while editing. Exported images replace the covered pixels with opaque black, even where other annotations overlap. Existing source files and previously saved originals are separate from the exported copy.
 3. **Copy or Save** — Press `Enter` to copy, `Ctrl+S` to save a PNG, or `Ctrl+Shift+S` during capture to do both. **Auto-save file when copying** also saves a PNG when you copy a capture.
 
 ## Keyboard Shortcuts
@@ -138,7 +139,7 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 | --- | --- | --- |
 | `V` | Editor | Select / move / resize / rotate tool |
 | `A` / `L` / `R` / `E` | Editor | Arrow / Line / Rectangle / Ellipse |
-| `P` / `H` / `T` / `N` / `B` | Editor | Pen / Highlighter / Text / Step Number / Blur & Mosaic |
+| `P` / `H` / `T` / `N` / `B` | Editor | Pen / Highlighter / Text / Step Number / Blur, Mosaic & Redact |
 | `C` | Editor | Toggle non-destructive Crop (`Enter` applies) |
 | `Space + Drag` / Middle-drag | Editor | Pan canvas |
 | `Mouse Wheel` | Editor / Lightbox | Zoom around cursor (`5%–800%`), proportional to scroll distance |
@@ -154,7 +155,7 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 
 ## Privacy and Storage
 
-- **Zero telemetry & offline by default** — xscreen never uploads screenshots or collects analytics. Network requests happen only when you explicitly check for or download an update from GitHub Releases.
+- **Zero telemetry & offline by default** — xscreen never uploads screenshots or collects analytics. By default, it contacts GitHub Releases only when you check for or download an update. Enable **Settings → Updates → Check for updates automatically** to check at startup and every six hours. Downloads always require your action.
 - **Screenshots** — Saved locally to `Pictures\xscreen` by default (configurable in Settings).
 - **Configuration & logs** — Stored locally under `%APPDATA%\xscreen` (`config.json` and a size-capped `error.log`).
 - **Clipboard** — Copying places both standard bitmap (`CF_DIBV5`) and optional lossless PNG data on the Windows clipboard.
@@ -170,6 +171,18 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 ### Local performance checks
+
+Pull requests run Windows tests and Clippy. A manual **Windows checks** workflow run also compares the shipping size profile (`release`, `s`) with `speed` (`3`) on one runner and archives the report. Neither profile publishes anything during these checks. Use the same machine, power mode, compiler, and background load for cross-version comparisons; hosted runners can vary.
+
+Run from the repository root with PowerShell 7. The default comparison is headless:
+
+```powershell
+pwsh -NoProfile -File tests/compare-profiles.ps1
+```
+
+Both profiles build before measurement. Each runs three 30-second marker drags over a 4K image with blur. `target/performance/<version>/` stores JSON by revision, source fingerprint, mode and UTC time. Pass `-Baseline <previous-report.json>` to record current minus previous values per profile. The script checks CPU, logical processor count, OS and Rust version. Compare median interval p95/p99 (including the 5 ms input delay), CPU frame p95, total frames over 33 ms, first headless Studio frame (initialization through tessellation), peak test-process working set and EXE bytes together. The headless time excludes process launch, GPU presentation and native capture. Leave release settings unchanged unless repeated measurements show a worthwhile improvement.
+
+`-Desktop` additionally runs the interactive checks below for each EXE, keeping the four capture timings and three drag summaries in the report. Tray startup measures process launch until the tray owner window is detected (10 ms polling plus enumeration overhead). Compare matching display, DPI and refresh-rate setups only.
 
 Exit any running instance before testing. These PowerShell checks open real windows on the current Windows desktop. The drag benchmark sends window messages to Studio using a temporary 3840×2160 PNG; keep the test window unobstructed.
 

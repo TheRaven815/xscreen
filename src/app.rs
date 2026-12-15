@@ -194,29 +194,7 @@ enum DragState {
 }
 
 fn hit_test_handle(sel: Region, px: i32, py: i32, threshold: i32) -> Option<Handle> {
-    let handles = [
-        (Handle::TopLeft, sel.x, sel.y),
-        (Handle::Top, sel.x + sel.width as i32 / 2, sel.y),
-        (Handle::TopRight, sel.x + sel.width as i32, sel.y),
-        (
-            Handle::Right,
-            sel.x + sel.width as i32,
-            sel.y + sel.height as i32 / 2,
-        ),
-        (
-            Handle::BottomRight,
-            sel.x + sel.width as i32,
-            sel.y + sel.height as i32,
-        ),
-        (
-            Handle::Bottom,
-            sel.x + sel.width as i32 / 2,
-            sel.y + sel.height as i32,
-        ),
-        (Handle::BottomLeft, sel.x, sel.y + sel.height as i32),
-        (Handle::Left, sel.x, sel.y + sel.height as i32 / 2),
-    ];
-    for (handle, hx, hy) in handles {
+    for (handle, hx, hy) in selection_handles(sel) {
         if (px - hx).abs() <= threshold && (py - hy).abs() <= threshold {
             return Some(handle);
         }
@@ -256,6 +234,7 @@ const PIN_MIN_LOGICAL_SIDE: f32 = 48.0;
 struct PreparedPin {
     frame: Frame,
     image: egui::ColorImage,
+    transparent: bool,
     bounds: Region,
     zoom: f32,
 }
@@ -266,6 +245,7 @@ struct PinnedWindow {
     width: u32,
     height: u32,
     bgra: Arc<Vec<u8>>,
+    transparent: bool,
     texture: egui::TextureHandle,
     initial_bounds: Region,
     zoom: f32,
@@ -399,6 +379,185 @@ impl Export {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HotkeyTarget {
+    Capture,
+    Repeat,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureCountdown {
+    pub(crate) fire_at: Instant,
+    pub(crate) total_secs: u8,
+    pub(crate) repeat_last: bool,
+    pub(crate) placed: bool,
+    pub(crate) esc_was_down: bool,
+}
+
+impl CaptureCountdown {
+    pub(crate) fn remaining_secs(&self, now: Instant) -> u8 {
+        let secs = self.fire_at.saturating_duration_since(now).as_secs_f32();
+        (secs.ceil() as u8).clamp(1, self.total_secs.max(1))
+    }
+
+    pub(crate) fn fraction(&self, now: Instant) -> f32 {
+        let total = (self.total_secs.max(1)) as f32;
+        (self.fire_at.saturating_duration_since(now).as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+fn countdown_id() -> ViewportId {
+    ViewportId::from_hash_of("xscreen-countdown")
+}
+
+fn scroll_hud_id() -> ViewportId {
+    ViewportId::from_hash_of("xscreen-scroll-hud")
+}
+
+pub(crate) struct LiveScrollCapture {
+    pub(crate) session: crate::scroll_capture::ScrollSession,
+    pub(crate) auto_capture: bool,
+    pub(crate) last_sample: Instant,
+    pub(crate) in_flight: Option<mpsc::Receiver<Result<crate::scroll_capture::ScrollFrame, String>>>,
+    pub(crate) placed: bool,
+    pub(crate) esc_was_down: bool,
+    pub(crate) work_area: Region,
+    pub(crate) error: Option<String>,
+}
+
+impl LiveScrollCapture {
+    pub(crate) fn new(region: Region, first_frame: Frame) -> Self {
+        let mut session = crate::scroll_capture::ScrollSession::new(region);
+        let _ = session.push_frame(crate::scroll_capture::ScrollFrame::from_frame(first_frame));
+        let center = (
+            region.x.saturating_add(region.width as i32 / 2),
+            region.y.saturating_add(region.height as i32 / 2),
+        );
+        let work_area = crate::native::monitor_work_area(Some(center));
+        Self {
+            session,
+            auto_capture: true,
+            last_sample: Instant::now(),
+            in_flight: None,
+            placed: false,
+            esc_was_down: crate::native::escape_key_down(),
+            work_area,
+            error: None,
+        }
+    }
+}
+
+pub(crate) enum ScrollExportDone {
+    Single(std::path::PathBuf),
+    Split(Vec<std::path::PathBuf>),
+}
+
+pub(crate) struct ScrollReviewState {
+    pub(crate) session: crate::scroll_capture::ScrollSession,
+    pub(crate) active_seam: usize,
+    pub(crate) cached_revision: u64,
+    pub(crate) tile_textures: Vec<(u32, u32, egui::TextureHandle)>,
+    pub(crate) seam_closeup: Option<(usize, u64, u32, egui::TextureHandle)>,
+    pub(crate) exporting: Option<mpsc::Receiver<Result<ScrollExportDone, String>>>,
+    pub(crate) error: Option<String>,
+}
+
+impl ScrollReviewState {
+    pub(crate) fn new(session: crate::scroll_capture::ScrollSession) -> Self {
+        Self {
+            session,
+            active_seam: 0,
+            cached_revision: 0,
+            tile_textures: Vec::new(),
+            seam_closeup: None,
+            exporting: None,
+            error: None,
+        }
+    }
+
+    pub(crate) fn ensure_preview_textures(&mut self, ctx: &egui::Context) {
+        if self.cached_revision == self.session.revision && !self.tile_textures.is_empty() {
+            return;
+        }
+        self.tile_textures.clear();
+        let total_h = self.session.stitched_height();
+        let tile_h = 1536u32;
+        let mut y = 0u32;
+        let mut idx = 0usize;
+        while y < total_h {
+            let end = y.saturating_add(tile_h).min(total_h);
+            let img = self.session.render_slice_color_image(y, end, 1400);
+            let tex = ctx.load_texture(
+                format!("scroll-preview-{}-{}", self.session.revision, idx),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.tile_textures.push((y, end, tex));
+            y = end;
+            idx += 1;
+        }
+        self.cached_revision = self.session.revision;
+    }
+
+    pub(crate) fn ensure_seam_closeup(&mut self, ctx: &egui::Context) {
+        let seams = self.session.seam_y_positions();
+        if seams.is_empty() {
+            self.seam_closeup = None;
+            return;
+        }
+        let seam_idx = self.active_seam.min(seams.len() - 1);
+        self.active_seam = seam_idx;
+        if let Some((cached_idx, cached_rev, _, _)) = &self.seam_closeup
+            && *cached_idx == seam_idx
+            && *cached_rev == self.session.revision
+        {
+            return;
+        }
+        let seam_y = seams[seam_idx];
+        let total_h = self.session.stitched_height();
+        let half = 64u32;
+        let y0 = seam_y.saturating_sub(half);
+        let y1 = seam_y.saturating_add(half).min(total_h);
+        if y1 <= y0 {
+            self.seam_closeup = None;
+            return;
+        }
+        let local_seam_y = seam_y.saturating_sub(y0);
+        let img = self.session.render_slice_color_image(y0, y1, 900);
+        let tex = ctx.load_texture(
+            format!("scroll-seam-{}-{}", self.session.revision, seam_idx),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.seam_closeup = Some((seam_idx, self.session.revision, local_seam_y, tex));
+    }
+}
+
+fn capture_region_live(region: Region) -> Result<crate::scroll_capture::ScrollFrame, String> {
+    let backend = DesktopCapture;
+    let monitors = backend.monitors().map_err(|e| e.to_string())?;
+    let rx2 = i64::from(region.x) + i64::from(region.width);
+    let ry2 = i64::from(region.y) + i64::from(region.height);
+    let mut frames = Vec::new();
+    for monitor in monitors {
+        let mb = monitor.bounds;
+        let mx2 = i64::from(mb.x) + i64::from(mb.width);
+        let my2 = i64::from(mb.y) + i64::from(mb.height);
+        if i64::from(region.x) < mx2
+            && rx2 > i64::from(mb.x)
+            && i64::from(region.y) < my2
+            && ry2 > i64::from(mb.y)
+        {
+            frames.push(backend.frame(&monitor).map_err(|e| e.to_string())?);
+        }
+    }
+    if frames.is_empty() {
+        return Err("Capture region is outside active displays.".into());
+    }
+    let composed = Frame::compose(&frames, region);
+    Ok(crate::scroll_capture::ScrollFrame::from_frame(composed))
+}
+
 pub struct App {
     native: Native,
     events: mpsc::Receiver<Event>,
@@ -421,14 +580,17 @@ pub struct App {
     perf: crate::perf::Session,
     pub(crate) settings: bool,
     hotkey: Option<Hotkey>,
+    pub(crate) repeat_hotkey: Option<Hotkey>,
     draft: Hotkey,
     recording_hotkey: bool,
+    pub(crate) recording_target: HotkeyTarget,
     recording_modifiers: u32,
     recording_started_frame: u64,
     pub(crate) config: Config,
     folder_draft: String,
     error: Option<String>,
     applying: bool,
+    pub(crate) applying_repeat: bool,
     toolbar_h_measured: Option<((usize, usize), egui::Vec2)>,
     toolbar_v_measured: Option<((usize, usize), egui::Vec2)>,
     pub(crate) page: Page,
@@ -440,7 +602,7 @@ pub struct App {
     scroll_updates_frames: u8,
     install_requested: bool,
     installs: Option<mpsc::Sender<(crate::update::Staged, crate::i18n::Lang)>>,
-    capture_exports: Vec<thread::JoinHandle<Result<(), ()>>>,
+    capture_exports: Vec<mpsc::Receiver<Result<(), ()>>>,
     editor_discard: Option<ui::EditorDiscardAction>,
     restore_main_after_capture: bool,
     focus_main: bool,
@@ -455,6 +617,13 @@ pub struct App {
     dxgi_idle_evict_at: Option<std::time::Instant>,
     windows: Vec<Region>,
     last_pointer: Option<((i32, i32), bool)>,
+    pub(crate) recovery_available: bool,
+    pub(crate) countdown: Option<CaptureCountdown>,
+    pending_repeat_region: Option<crate::config::LastCaptureRegion>,
+    overlay_banner: Option<String>,
+    pub(crate) pending_scroll_select: bool,
+    pub(crate) scroll_live: Option<LiveScrollCapture>,
+    pub(crate) scroll_review: Option<ScrollReviewState>,
 }
 
 impl App {
@@ -472,6 +641,12 @@ impl App {
         let (frame_sender, frames) = mpsc::channel();
         let config = Config::load();
         let folder_draft = config.save_dir.clone();
+        let recovery_available = if config.effective_auto_recovery() {
+            crate::project::has_recovery()
+        } else {
+            crate::project::clear_recovery();
+            false
+        };
         Ok(Self {
             native,
             events,
@@ -493,14 +668,17 @@ impl App {
             perf: Default::default(),
             settings: false,
             hotkey: None,
+            repeat_hotkey: config.repeat_hotkey,
             draft: config.hotkey,
             recording_hotkey: false,
+            recording_target: HotkeyTarget::Capture,
             recording_modifiers: 0,
             recording_started_frame: 0,
             config,
             folder_draft,
             error: None,
             applying: false,
+            applying_repeat: false,
             toolbar_h_measured: None,
             toolbar_v_measured: None,
             page: Page::Album,
@@ -527,6 +705,13 @@ impl App {
             dxgi_idle_evict_at: None,
             windows: Vec::new(),
             last_pointer: None,
+            recovery_available,
+            countdown: None,
+            pending_repeat_region: None,
+            overlay_banner: None,
+            pending_scroll_select: false,
+            scroll_live: None,
+            scroll_review: None,
         })
     }
 
@@ -537,10 +722,12 @@ impl App {
 
     fn poll_updates(&mut self, ctx: &egui::Context) {
         self.updater.poll();
-        if matches!(
-            self.updater,
-            Updater::Idle | Updater::NoRelease | Updater::Current | Updater::CheckFailed(_)
-        ) {
+        if self.config.auto_check_updates
+            && matches!(
+                self.updater,
+                Updater::Idle | Updater::NoRelease | Updater::Current | Updater::CheckFailed(_)
+            )
+        {
             let now = Instant::now();
             if now >= self.next_update_check {
                 self.last_update_ui_tag = None;
@@ -560,6 +747,10 @@ impl App {
         self.cancel_hotkey_recording();
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
+        self.countdown = None;
+        self.pending_repeat_region = None;
+        self.pending_scroll_select = false;
+        self.overlay_banner = None;
         let had_overlay = !self.overlay.is_empty() || !self.raw_frames.is_empty();
         self.overlay.clear();
         self.overlay.shrink_to_fit();
@@ -602,10 +793,20 @@ impl App {
         }
     }
 
+    fn record_last_selection(&mut self, selection: Region) {
+        if selection.width < 8 || selection.height < 8 || self.raw_frames.is_empty() {
+            return;
+        }
+        let monitors: Vec<Region> = self.raw_frames.iter().map(|f| f.bounds).collect();
+        self.config.last_capture = Some(crate::config::LastCaptureRegion::new(selection, monitors));
+        self.persist();
+    }
+
     fn transfer_selection(&mut self, ctx: &egui::Context) {
         let Some(selection) = self.selection.filter(|s| s.width >= 8 && s.height >= 8) else {
             return;
         };
+        self.record_last_selection(selection);
         self.editor.commit_text();
         self.editor.commit();
         let composed = Frame::compose(&self.raw_frames, selection);
@@ -619,7 +820,7 @@ impl App {
         self.studio.load_captured_bgra(
             composed.bgra,
             [composed.bounds.width, composed.bounds.height],
-            std::mem::take(&mut *shapes),
+            shapes,
             next_num,
             &self.config,
             ctx,
@@ -631,6 +832,7 @@ impl App {
         let PreparedPin {
             frame,
             image,
+            transparent,
             bounds: initial_bounds,
             zoom: initial_zoom,
         } = pin;
@@ -649,6 +851,7 @@ impl App {
             width,
             height,
             bgra: Arc::new(bgra),
+            transparent,
             texture,
             initial_bounds,
             zoom: initial_zoom.clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM),
@@ -681,10 +884,16 @@ impl App {
     ) {
         self.preparing_pins.push_back(thread::spawn(move || {
             let frame = snapshot.render();
-            let image = color_image(&frame);
+            let transparent = crate::album::has_alpha(&frame.bgra);
+            let image = if transparent {
+                studio::bgra_to_color_image(&frame.bgra, frame.bounds.width, frame.bounds.height)
+            } else {
+                color_image(&frame)
+            };
             PreparedPin {
                 frame,
                 image,
+                transparent,
                 bounds,
                 zoom,
             }
@@ -697,6 +906,7 @@ impl App {
             return;
         };
         let bounds = snapshot.bounds;
+        self.record_last_selection(bounds);
         self.prepare_pin(snapshot, bounds, 1.0, ctx);
         self.restore_main_after_capture = false;
         self.cancel();
@@ -747,7 +957,7 @@ impl App {
         };
         let native = self.native.hwnd_bits();
         let s = Strings::new(self.config.lang);
-        self.capture_exports.push(thread::spawn(move || {
+        let export = move || {
             let frame = snapshot.render();
             let mut pending = target;
             loop {
@@ -778,7 +988,17 @@ impl App {
                 }
                 pending = failed;
             }
-        }));
+        };
+        let (tx, rx) = mpsc::channel();
+        self.capture_exports.push(rx);
+        let run = move || {
+            let _ = tx.send(export());
+        };
+        if target == Export::Save {
+            thread::spawn(run);
+        } else {
+            crate::native::queue_clipboard(run);
+        }
     }
 
     fn selection_snapshot(&mut self) -> Option<studio::Snapshot> {
@@ -786,17 +1006,16 @@ impl App {
             return None;
         }
         let selection = self.selection.filter(|s| s.width >= 8 && s.height >= 8)?;
-        self.editor.commit_text();
-        self.editor.commit();
-        Some(studio::Snapshot {
-            source: studio::Source::Desktop(self.raw_frames.clone()),
-            bounds: selection,
-            shapes: self.editor.shapes.clone(),
-        })
+        Some(studio::Snapshot::from_editor(
+            studio::Source::Desktop(self.raw_frames.clone()),
+            selection,
+            &mut self.editor,
+        ))
     }
 
     fn export_selection(&mut self, target: Export) {
         if let Some(frame) = self.selection_snapshot() {
+            self.record_last_selection(frame.bounds);
             self.export_frame(frame, target);
             self.cancel();
         }
@@ -813,8 +1032,10 @@ impl App {
         self.studio.saving
             || self.studio.loading
             || self.studio.pending_copies != 0
-            || self.album.copying
+            || self.album.pending_copies != 0
             || self.album.deleting()
+            || self.album.batch_running()
+            || self.scroll_review.as_ref().is_some_and(|r| r.exporting.is_some())
             || !self.capture_exports.is_empty()
             || !self.preparing_pins.is_empty()
     }
@@ -826,6 +1047,8 @@ impl App {
             return;
         }
         self.album.cancel_delete();
+        self.studio.editor.finish_drag();
+        self.editor.finish_drag();
         self.studio.editor.commit_text();
         self.studio.editor.commit();
         self.studio.shape_drag = None;
@@ -857,12 +1080,65 @@ impl App {
         } else if matches!(self.editor_discard, Some(ui::EditorDiscardAction::Quit))
             && !self.studio.is_modified()
         {
+            crate::project::clear_recovery();
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return false;
         }
         self.settings = true;
         self.page = Page::Editor;
         true
+    }
+
+    // Worker completions belong to the root viewport, even while Studio is
+    // temporarily hidden for capture or waiting for a quit confirmation.
+    fn collect_image_jobs(&mut self, ctx: &egui::Context) {
+        let s = Strings::new(self.config.lang);
+        let album_visible = self.settings && self.page == Page::Album;
+        let album_failed = self.album.poll(ctx, &s, album_visible);
+        let waiting = self.studio.jobs() != 0;
+        let outcome = self.studio.poll(ctx, &s);
+        if let Some(path) = outcome.invalidate_album_path {
+            self.album.invalidate_path(&path);
+        }
+        if outcome.refresh_album {
+            self.album
+                .refresh_after_write(self.config.save_folder(), ctx);
+        }
+        if let Some(notice) = outcome.notice {
+            self.album.set_notice(notice);
+        }
+        if outcome.recovered_project {
+            self.recovery_available = false;
+            crate::project::clear_recovery();
+        }
+        if let Some(path) = outcome.picked_open_project {
+            ui::request_editor_action(self, ui::EditorDiscardAction::OpenProject(path), ctx);
+        }
+        self.studio
+            .tick_recovery(self.config.effective_auto_recovery(), ctx);
+        if self.quitting()
+            && (album_failed
+                || (waiting && self.studio.error.is_some() && !self.studio.is_modified()))
+        {
+            self.settings = true;
+            self.cancel_quit(ctx);
+            self.error = Some(s.exit_cancelled().into());
+            self.page = if album_failed {
+                Page::Album
+            } else {
+                Page::Editor
+            };
+        }
+        if waiting
+            && self.studio.jobs() == 0
+            && !self.settings
+            && !self.restore_main_after_capture
+            && !self.quitting()
+        {
+            self.studio.release_idle_memory();
+            self.idle_trim_frames = 2;
+            ctx.request_repaint();
+        }
     }
 
     fn collect_exports(&mut self, ctx: &egui::Context) {
@@ -880,11 +1156,15 @@ impl App {
         if !self.preparing_pins.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
-        for i in (0..self.capture_exports.len()).rev() {
-            if self.capture_exports[i].is_finished() {
-                let worker = self.capture_exports.swap_remove(i);
-                failed |= !matches!(worker.join(), Ok(Ok(())));
+        self.capture_exports.retain(|result| match result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => true,
+            outcome => {
+                failed |= !matches!(outcome, Ok(Ok(())));
+                false
             }
+        });
+        if !self.capture_exports.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         if failed && self.quitting() {
             self.error = Some(Strings::new(self.config.lang).exit_cancelled().into());
@@ -901,11 +1181,661 @@ impl App {
             && self.studio.shape_drag.is_none()
             && !self.work_pending()
             && !self.pending
+            && self.scroll_live.is_none()
+            && self.scroll_review.is_none()
             && self.overlay.is_empty()
     }
 
     fn toggle(&mut self, ctx: &egui::Context) {
         self.toggle_at(ctx, Instant::now());
+    }
+
+    pub(crate) fn repeat_last_capture(&mut self, ctx: &egui::Context, requested: Instant) {
+        if self.editor_discard.is_some()
+            || (self.settings && self.page == Page::Album && self.album.deletion.is_some())
+        {
+            self.focus_main = true;
+            return;
+        }
+        self.cancel_hotkey_recording();
+        if self.countdown.is_some() {
+            self.cancel_countdown();
+            return;
+        }
+        if self.pending || !self.overlay.is_empty() {
+            self.cancel();
+            return;
+        }
+        let Some(saved) = self.config.last_capture.clone() else {
+            let s = Strings::new(self.config.lang);
+            self.album.set_notice(s.no_last_region());
+            if !self.settings {
+                Native::post(self.native.hwnd_bits(), crate::native::NOTIFY_NO_LAST_REGION);
+            }
+            return;
+        };
+        self.pending_repeat_region = Some(saved);
+        self.start_capture_with_hidden(ctx, requested, None);
+    }
+
+    pub(crate) fn start_delayed_capture(
+        &mut self,
+        ctx: &egui::Context,
+        secs: u8,
+        repeat_last: bool,
+    ) {
+        if self.editor_discard.is_some()
+            || (self.settings && self.page == Page::Album && self.album.deletion.is_some())
+        {
+            self.focus_main = true;
+            return;
+        }
+        self.cancel_hotkey_recording();
+        if repeat_last && self.config.last_capture.is_none() {
+            let s = Strings::new(self.config.lang);
+            self.album.set_notice(s.no_last_region());
+            if !self.settings {
+                Native::post(self.native.hwnd_bits(), crate::native::NOTIFY_NO_LAST_REGION);
+            }
+            return;
+        }
+        let was_studio = self.settings;
+        if self.pending || !self.overlay.is_empty() || self.countdown.is_some() {
+            self.restore_main_after_capture = false;
+            self.cancel();
+        }
+        if was_studio {
+            self.restore_main_after_capture = true;
+            self.settings = false;
+            self.focus_main = false;
+            ctx.request_repaint_of(ViewportId::ROOT);
+            let _ = crate::native::hide_studio();
+        }
+        let secs = secs.clamp(1, 60);
+        self.countdown = Some(CaptureCountdown {
+            fire_at: Instant::now() + Duration::from_secs(secs as u64),
+            total_secs: secs,
+            repeat_last,
+            placed: false,
+            esc_was_down: crate::native::escape_key_down(),
+        });
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn cancel_countdown(&mut self) {
+        if self.countdown.take().is_some() {
+            self.pending_repeat_region = None;
+            let _ = crate::native::hide_countdown();
+            if std::mem::take(&mut self.restore_main_after_capture) {
+                self.settings = true;
+                self.focus_main = true;
+            }
+        }
+    }
+
+    fn update_countdown(&mut self, ctx: &egui::Context) {
+        let Some(mut cd) = self.countdown.take() else {
+            return;
+        };
+        let esc_down = crate::native::escape_key_down();
+        if esc_down && !cd.esc_was_down {
+            self.countdown = Some(cd);
+            self.cancel_countdown();
+            ctx.request_repaint();
+            return;
+        }
+        cd.esc_was_down = esc_down;
+
+        let now = Instant::now();
+        if now >= cd.fire_at {
+            let cd_hwnd = crate::native::hide_countdown();
+            if cd.repeat_last {
+                self.pending_repeat_region = self.config.last_capture.clone();
+            } else {
+                self.pending_repeat_region = None;
+            }
+            self.start_capture_with_hidden(ctx, now, cd_hwnd);
+            return;
+        }
+
+        let rem = cd.remaining_secs(now);
+        let frac = cd.fraction(now);
+        let light = self.config.light_theme;
+        let palette = ui::palette(light);
+        let s = Strings::new(self.config.lang);
+        let width_pt = 264.0;
+        let height_pt = 54.0;
+        let mut cancelled = false;
+        let mut placed = cd.placed;
+
+        let builder = egui::ViewportBuilder::default()
+            .with_title(crate::native::COUNTDOWN_TITLE)
+            .with_inner_size([width_pt, height_pt])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false);
+
+        ctx.show_viewport_immediate(countdown_id(), builder, |vctx, _| {
+            vctx.style_mut(|st| st.visuals.panel_fill = Color32::TRANSPARENT);
+            if !placed {
+                let work = crate::native::monitor_work_area(crate::native::cursor_pos());
+                let scale = crate::native::monitor_scale(work);
+                if crate::native::place_countdown_window(
+                    crate::native::COUNTDOWN_TITLE,
+                    work,
+                    (width_pt * scale).round() as i32,
+                    (height_pt * scale).round() as i32,
+                )
+                .is_ok()
+                {
+                    placed = true;
+                }
+            }
+            if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancelled = true;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.bar)
+                        .stroke(egui::Stroke::new(1.2_f32, palette.accent))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(vctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(badge_rect.center(), 14.0, palette.accent);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{rem}"),
+                            egui::FontId::proportional(14.5),
+                            palette.accent_fg,
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                egui::RichText::new(s.countdown_title(rem))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette.text),
+                            );
+                            ui.label(
+                                egui::RichText::new(s.countdown_cancel_hint())
+                                    .size(10.5)
+                                    .color(palette.muted),
+                            );
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(s.cancel())
+                                                .size(11.5)
+                                                .color(palette.text),
+                                        )
+                                        .fill(palette.panel)
+                                        .stroke(egui::Stroke::new(1.0_f32, palette.line))
+                                        .corner_radius(egui::CornerRadius::same(5)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancelled = true;
+                                }
+                            },
+                        );
+                    });
+                    let rect = ui.max_rect();
+                    let bar_y = rect.max.y + 4.0;
+                    let bar_w = rect.width() * frac;
+                    ui.painter().line_segment(
+                        [egui::pos2(rect.min.x, bar_y), egui::pos2(rect.min.x + bar_w, bar_y)],
+                        egui::Stroke::new(2.0_f32, palette.accent_bright),
+                    );
+                });
+        });
+
+        cd.placed = placed;
+        if cancelled {
+            self.countdown = Some(cd);
+            self.cancel_countdown();
+        } else {
+            self.countdown = Some(cd);
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    pub(crate) fn start_scroll_capture_select(&mut self, ctx: &egui::Context) {
+        if self.editor_discard.is_some()
+            || (self.settings && self.page == Page::Album && self.album.deletion.is_some())
+        {
+            self.focus_main = true;
+            return;
+        }
+        self.cancel_hotkey_recording();
+        if self.countdown.is_some() {
+            self.cancel_countdown();
+        }
+        if self.scroll_live.is_some() {
+            self.cancel_scroll_live();
+            return;
+        }
+        if self.pending || !self.overlay.is_empty() {
+            self.cancel();
+        }
+        let s = Strings::new(self.config.lang);
+        self.pending_repeat_region = None;
+        self.pending_scroll_select = true;
+        self.overlay_banner = Some(s.scroll_select_banner().to_owned());
+        self.start_capture_with_hidden(ctx, Instant::now(), None);
+    }
+
+    pub(crate) fn begin_scroll_live(
+        &mut self,
+        region: Region,
+        first_frame: Frame,
+        ctx: &egui::Context,
+    ) {
+        self.pending_scroll_select = false;
+        self.overlay_banner = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
+        self.overlay.clear();
+        self.raw_frames = Default::default();
+        self.windows.clear();
+        self.selection = None;
+        self.drag = DragState::Idle;
+        self.overlay_shape_drag = None;
+        self.editor = Editor::default();
+        self.editing = false;
+        self.scroll_live = Some(LiveScrollCapture::new(region, first_frame));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn cancel_scroll_live(&mut self) {
+        if self.scroll_live.take().is_some() {
+            let _ = crate::native::hide_scroll_hud();
+            if std::mem::take(&mut self.restore_main_after_capture) {
+                self.settings = true;
+                self.focus_main = true;
+            }
+        }
+    }
+
+    pub(crate) fn finish_scroll_live(&mut self, ctx: &egui::Context) {
+        let Some(live) = self.scroll_live.take() else {
+            return;
+        };
+        let _ = crate::native::hide_scroll_hud();
+        self.restore_main_after_capture = false;
+        if live.session.frames.is_empty() {
+            return;
+        }
+        self.scroll_review = Some(ScrollReviewState::new(live.session));
+        self.settings = true;
+        self.focus_main = true;
+        ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn trigger_scroll_sample(live: &mut LiveScrollCapture, ctx: &egui::Context) {
+        if live.in_flight.is_some() || live.session.limit_hit.is_some() {
+            return;
+        }
+        live.last_sample = Instant::now();
+        let region = live.session.region;
+        let (tx, rx) = mpsc::channel();
+        live.in_flight = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = capture_region_live(region);
+            let _ = tx.send(res);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        });
+    }
+
+    fn update_scroll_live(&mut self, ctx: &egui::Context) {
+        let Some(mut live) = self.scroll_live.take() else {
+            return;
+        };
+        let esc_down = crate::native::escape_key_down();
+        if esc_down && !live.esc_was_down {
+            self.scroll_live = Some(live);
+            self.cancel_scroll_live();
+            ctx.request_repaint();
+            return;
+        }
+        live.esc_was_down = esc_down;
+
+        if let Some(rx) = &live.in_flight {
+            match rx.try_recv() {
+                Ok(Ok(frame)) => {
+                    live.in_flight = None;
+                    live.error = None;
+                    live.session.push_frame(frame);
+                }
+                Ok(Err(err)) => {
+                    live.in_flight = None;
+                    live.error = Some(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    live.in_flight = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if live.auto_capture
+            && live.in_flight.is_none()
+            && live.session.limit_hit.is_none()
+            && live.last_sample.elapsed() >= Duration::from_millis(320)
+        {
+            Self::trigger_scroll_sample(&mut live, ctx);
+        }
+
+        let light = self.config.light_theme;
+        let palette = ui::palette(light);
+        let s = Strings::new(self.config.lang);
+        let frames_count = live.session.frames.len();
+        let stitched_w = live.session.width();
+        let stitched_h = live.session.stitched_height();
+        let used_mb = live.session.memory_used_bytes() as f32 / (1024.0 * 1024.0);
+        let limit_mb = live.session.memory_limit_bytes as f32 / (1024.0 * 1024.0);
+        let limit_hit = live.session.limit_hit;
+        let mut auto_capture = live.auto_capture;
+        let mut manual_add = false;
+        let mut finish_now = false;
+        let mut cancel_now = false;
+        let mut placed = live.placed;
+        let work_area = live.work_area;
+        let cap_region = live.session.region;
+        let width_pt = 430.0_f32;
+        let height_pt = 68.0_f32;
+
+        let builder = egui::ViewportBuilder::default()
+            .with_title(crate::native::SCROLL_HUD_TITLE)
+            .with_inner_size([width_pt, height_pt])
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_visible(true);
+
+        ctx.show_viewport_immediate(scroll_hud_id(), builder, |vctx, _| {
+            if !placed {
+                let ppp = vctx.pixels_per_point().max(1.0);
+                if crate::native::place_scroll_hud_window(
+                    crate::native::SCROLL_HUD_TITLE,
+                    cap_region,
+                    work_area,
+                    (width_pt * ppp).round() as i32,
+                    (height_pt * ppp).round() as i32,
+                )
+                .is_ok()
+                {
+                    placed = true;
+                }
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.bar)
+                        .stroke(egui::Stroke::new(1.2_f32, palette.accent))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(vctx, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new(s.scroll_hud_status(
+                                    frames_count,
+                                    stitched_w,
+                                    stitched_h,
+                                    used_mb,
+                                    limit_mb,
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(palette.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(s.cancel())
+                                                    .size(11.0)
+                                                    .color(palette.text),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(egui::Stroke::new(1.0_f32, palette.line))
+                                            .corner_radius(egui::CornerRadius::same(5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        cancel_now = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(s.scroll_finish())
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(palette.accent_fg),
+                                            )
+                                            .fill(palette.accent)
+                                            .corner_radius(egui::CornerRadius::same(5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        finish_now = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            limit_hit.is_none(),
+                                            egui::Button::new(
+                                                egui::RichText::new(s.scroll_add_frame())
+                                                    .size(11.0)
+                                                    .color(palette.text),
+                                            )
+                                            .fill(palette.panel)
+                                            .stroke(egui::Stroke::new(1.0_f32, palette.line))
+                                            .corner_radius(egui::CornerRadius::same(5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        manual_add = true;
+                                    }
+                                    ui.checkbox(&mut auto_capture, s.scroll_auto_label());
+                                },
+                            );
+                        });
+                        let sub_text = match limit_hit {
+                            Some(crate::scroll_capture::ScrollLimitReason::MemoryBudget) => {
+                                (s.scroll_limit_memory(), palette.err)
+                            }
+                            Some(crate::scroll_capture::ScrollLimitReason::OutputSizeLimit) => {
+                                (s.scroll_limit_output(), palette.err)
+                            }
+                            Some(crate::scroll_capture::ScrollLimitReason::MaxFrames) => {
+                                (s.scroll_limit_frames(), palette.err)
+                            }
+                            None => (s.scroll_hud_hint(), palette.muted),
+                        };
+                        ui.label(
+                            egui::RichText::new(sub_text.0)
+                                .size(10.5)
+                                .color(sub_text.1),
+                        );
+                    });
+                });
+        });
+
+        live.placed = placed;
+        live.auto_capture = auto_capture;
+        if manual_add {
+            Self::trigger_scroll_sample(&mut live, ctx);
+        }
+        self.scroll_live = Some(live);
+        if cancel_now {
+            self.cancel_scroll_live();
+        } else if finish_now {
+            self.finish_scroll_live(ctx);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    fn poll_scroll_review(&mut self, ctx: &egui::Context) {
+        let outcome = match self
+            .scroll_review
+            .as_ref()
+            .and_then(|r| r.exporting.as_ref())
+        {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Export worker stopped.".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let s = Strings::new(self.config.lang);
+        match outcome {
+            Ok(ScrollExportDone::Single(_path)) => {
+                self.scroll_review = None;
+                self.album.set_notice(s.saved_short());
+                self.album.refresh_after_write(self.config.save_folder(), ctx);
+                self.page = Page::Album;
+            }
+            Ok(ScrollExportDone::Split(paths)) => {
+                let count = paths.len();
+                self.scroll_review = None;
+                self.album.set_notice(s.scroll_saved_split_notice(count));
+                self.album.refresh_after_write(self.config.save_folder(), ctx);
+                self.page = Page::Album;
+            }
+            Err(err) => {
+                if let Some(review) = &mut self.scroll_review {
+                    review.exporting = None;
+                    review.error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn scroll_review_open_in_editor(&mut self, ctx: &egui::Context) {
+        let Some(review) = &mut self.scroll_review else {
+            return;
+        };
+        if review.exporting.is_some() {
+            return;
+        }
+        match review.session.compose_full_frame() {
+            Ok(frame) => {
+                let w = frame.bounds.width;
+                let h = frame.bounds.height;
+                self.scroll_review = None;
+                self.studio.load_captured_bgra(
+                    frame.bgra,
+                    [w, h],
+                    edit::Shapes::default(),
+                    1,
+                    &self.config,
+                    ctx,
+                );
+                self.page = Page::Editor;
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                review.error = Some(err);
+            }
+        }
+    }
+
+    pub(crate) fn scroll_review_save_single(&mut self, ctx: &egui::Context) {
+        let Some(review) = &mut self.scroll_review else {
+            return;
+        };
+        if review.exporting.is_some() {
+            return;
+        }
+        let Some(dir) = self.config.save_folder() else {
+            review.error = Some("No save folder configured.".into());
+            return;
+        };
+        let session = review.session.clone();
+        let stamp = format!(
+            "xscreen_scroll_{}",
+            crate::native::format_date_ymd(std::time::SystemTime::now())
+        );
+        let (tx, rx) = mpsc::channel();
+        review.exporting = Some(rx);
+        review.error = None;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = session
+                .export_single_png(&dir, &stamp)
+                .map(ScrollExportDone::Single);
+            let _ = tx.send(res);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        });
+    }
+
+    pub(crate) fn scroll_review_save_split(&mut self, ctx: &egui::Context) {
+        let Some(review) = &mut self.scroll_review else {
+            return;
+        };
+        if review.exporting.is_some() {
+            return;
+        }
+        let Some(dir) = self.config.save_folder() else {
+            review.error = Some("No save folder configured.".into());
+            return;
+        };
+        let session = review.session.clone();
+        let stamp = format!(
+            "xscreen_scroll_{}",
+            crate::native::format_date_ymd(std::time::SystemTime::now())
+        );
+        let (tx, rx) = mpsc::channel();
+        review.exporting = Some(rx);
+        review.error = None;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = session
+                .export_split_pngs(&dir, &stamp)
+                .map(ScrollExportDone::Split);
+            let _ = tx.send(res);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        });
+    }
+
+    pub(crate) fn scroll_review_discard(&mut self) {
+        if self
+            .scroll_review
+            .as_ref()
+            .is_some_and(|r| r.exporting.is_some())
+        {
+            return;
+        }
+        self.scroll_review = None;
     }
 
     fn toggle_at(&mut self, ctx: &egui::Context, requested: Instant) {
@@ -916,10 +1846,24 @@ impl App {
             return;
         }
         self.cancel_hotkey_recording();
+        if self.countdown.is_some() {
+            self.cancel_countdown();
+            return;
+        }
         if self.pending || !self.overlay.is_empty() {
             self.cancel();
             return;
         }
+        self.pending_repeat_region = None;
+        self.start_capture_with_hidden(ctx, requested, None);
+    }
+
+    fn start_capture_with_hidden(
+        &mut self,
+        ctx: &egui::Context,
+        requested: Instant,
+        extra_hidden: Option<isize>,
+    ) {
         let studio = self.settings;
         let mut timing = self.perf.capture(requested, studio);
         let studio_handle = if studio {
@@ -940,6 +1884,9 @@ impl App {
         let include_cursor = self.config.include_cursor;
         thread::spawn(move || {
             let capture = || -> Result<FrozenDesktop, String> {
+                if extra_hidden.is_some() {
+                    crate::native::wait_for_window_hidden(extra_hidden, deadline);
+                }
                 if studio && !crate::native::wait_for_desktop(studio_handle, deadline) {
                     return Err("Studio is still visible".into());
                 }
@@ -1010,8 +1957,17 @@ impl App {
     }
 
     pub(crate) fn begin_hotkey_recording(&mut self, ctx: &egui::Context) {
+        self.begin_hotkey_recording_for(HotkeyTarget::Capture, ctx);
+    }
+
+    pub(crate) fn begin_repeat_hotkey_recording(&mut self, ctx: &egui::Context) {
+        self.begin_hotkey_recording_for(HotkeyTarget::Repeat, ctx);
+    }
+
+    fn begin_hotkey_recording_for(&mut self, target: HotkeyTarget, ctx: &egui::Context) {
         self.error = None;
         self.recording_hotkey = true;
+        self.recording_target = target;
         self.recording_modifiers = 0;
         self.recording_started_frame = ctx.cumulative_frame_nr();
         self.native.set_hotkey_paused(true);
@@ -1039,6 +1995,22 @@ impl App {
         self.native.set_hotkey(hotkey);
     }
 
+    pub(crate) fn apply_repeat_hotkey(&mut self, hotkey: Option<Hotkey>) {
+        self.recording_hotkey = false;
+        self.recording_modifiers = 0;
+        crate::native::end_hotkey_capture();
+        self.error = None;
+        self.applying_repeat = true;
+        self.native.set_repeat_hotkey(hotkey);
+    }
+
+    fn finish_captured_hotkey(&mut self, hotkey: Hotkey) {
+        match self.recording_target {
+            HotkeyTarget::Capture => self.apply_hotkey(hotkey),
+            HotkeyTarget::Repeat => self.apply_repeat_hotkey(Some(hotkey)),
+        }
+    }
+
     pub(crate) fn poll_hotkey_recording(&mut self, ctx: &egui::Context) {
         if !self.recording_hotkey {
             return;
@@ -1051,7 +2023,7 @@ impl App {
         if let Some(event) = poll.event {
             match event {
                 crate::native::HotkeyCaptureEvent::Captured(hotkey) => {
-                    self.apply_hotkey(hotkey);
+                    self.finish_captured_hotkey(hotkey);
                 }
                 crate::native::HotkeyCaptureEvent::Cancelled => {
                     self.cancel_hotkey_recording();
@@ -1098,7 +2070,7 @@ impl App {
         if cancelled {
             self.cancel_hotkey_recording();
         } else if let Some(hotkey) = captured {
-            self.apply_hotkey(hotkey);
+            self.finish_captured_hotkey(hotkey);
         } else {
             self.recording_modifiers = live_mods;
         }
@@ -1220,7 +2192,7 @@ impl App {
             let builder = egui::ViewportBuilder::default()
                 .with_title(&pin.title)
                 .with_decorations(false)
-                .with_transparent(false)
+                .with_transparent(pin.transparent)
                 .with_resizable(false)
                 .with_position(init_pos)
                 .with_inner_size(init_size)
@@ -1338,7 +2310,11 @@ impl App {
                             pin.texture.id(),
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
+                            if pin.transparent {
+                                Color32::WHITE.gamma_multiply(pin.opacity)
+                            } else {
+                                Color32::WHITE
+                            },
                         );
 
                         if win_hovered || focused {
@@ -1589,7 +2565,7 @@ impl App {
                 );
             }
             let target_alpha = (pin.opacity * 255.0).round().clamp(64.0, 255.0) as u8;
-            if target_alpha != pin.applied_opacity {
+            if !pin.transparent && target_alpha != pin.applied_opacity {
                 let _ = crate::native::set_pin_opacity(&pin.title, target_alpha);
                 pin.applied_opacity = target_alpha;
             }
@@ -1631,7 +2607,7 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 1.0]
+        [0.0; 4]
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -1639,11 +2615,173 @@ impl eframe::App for App {
             return; // Restart committed. Ignore queued capture and tray events during shutdown.
         }
         self.poll_updates(ctx);
+        self.process_events(ctx);
+        self.collect_exports(ctx);
+        self.collect_image_jobs(ctx);
+        let jobs = self.album.jobs()
+            + self.capture_exports.len()
+            + self.preparing_pins.len()
+            + self.studio.jobs()
+            + self.pending as usize;
+        self.perf.active(
+            self.settings || jobs > 0 || !self.overlay.is_empty() || !self.pins.is_empty(),
+            jobs,
+        );
+        if self.quitting() {
+            self.pins_ui(ctx);
+            if self.advance_quit(ctx) {
+                self.was_settings_open = true;
+                self.settings_ui(ctx);
+            }
+            return;
+        }
+        self.receive_captures(ctx);
+        self.update_countdown(ctx);
+        self.update_scroll_live(ctx);
+        self.poll_scroll_review(ctx);
+        self.update_main_window(ctx);
+        self.pins_ui(ctx);
+        if std::mem::take(&mut self.install_requested)
+            && self.can_install_update()
+            && let Some(staged) = self.updater.take_ready()
+            && let Some(installs) = self.installs.take()
+        {
+            match installs.send((staged, self.config.lang)) {
+                Ok(()) => {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+                    return;
+                }
+                Err(mpsc::SendError((staged, _))) => {
+                    self.installs = Some(installs);
+                    self.updater = Updater::Available(
+                        staged.release().clone(),
+                        Some(crate::update::Failure::Worker),
+                    );
+                }
+            }
+        }
+        if !self.overlay.is_empty() && self.editor_discard.is_none() {
+            self.capture_viewports(ctx);
+        }
+        if self.focus_main && self.settings {
+            ctx.request_repaint();
+        }
+        self.update_idle_state(ctx);
+    }
+}
+
+/// The same pixel space can be a virtual desktop (negative origins, monitor DPI)
+/// or a zoomed image inside the Studio canvas.
+#[derive(Clone, Copy)]
+struct DocumentView {
+    origin: egui::Pos2,
+    offset: (i32, i32),
+    px_to_ui: f32,
+}
+
+impl DocumentView {
+    fn document(self, pos: egui::Pos2) -> (i32, i32) {
+        let delta = (pos - self.origin) / self.px_to_ui;
+        (
+            self.offset.0 + delta.x.round() as i32,
+            self.offset.1 + delta.y.round() as i32,
+        )
+    }
+
+    fn screen(self, pt: (i32, i32)) -> egui::Pos2 {
+        self.origin
+            + egui::vec2((pt.0 - self.offset.0) as f32, (pt.1 - self.offset.1) as f32)
+                * self.px_to_ui
+    }
+}
+
+struct CaptureInput {
+    cursor_phys: Option<(i32, i32)>,
+    changed: bool,
+    window: Option<Region>,
+    targets_x: Vec<i32>,
+    targets_y: Vec<i32>,
+}
+
+impl CaptureInput {
+    fn snap(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        (
+            crate::native::snap_value(x, &self.targets_x, 6),
+            crate::native::snap_value(y, &self.targets_y, 6),
+        )
+    }
+}
+
+struct CaptureHover {
+    alt: bool,
+    cursor: Option<(i32, i32)>,
+    handle: Option<Handle>,
+    shape_handle: Option<edit::ShapeHandle>,
+    precision: bool,
+}
+
+struct CaptureBars {
+    monitor: Option<usize>,
+    horizontal: Vec<BarEntry>,
+    vertical: Vec<BarEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct Display {
+    index: usize,
+    bounds: Region,
+    scale: f32,
+}
+
+impl Display {
+    fn view(self) -> DocumentView {
+        DocumentView {
+            origin: egui::Pos2::ZERO,
+            offset: (self.bounds.x, self.bounds.y),
+            px_to_ui: 1.0 / self.scale,
+        }
+    }
+}
+
+fn selection_handles(sel: Region) -> [(Handle, i32, i32); 8] {
+    [
+        (Handle::TopLeft, sel.x, sel.y),
+        (Handle::Top, sel.x + sel.width as i32 / 2, sel.y),
+        (Handle::TopRight, sel.x + sel.width as i32, sel.y),
+        (
+            Handle::Right,
+            sel.x + sel.width as i32,
+            sel.y + sel.height as i32 / 2,
+        ),
+        (
+            Handle::BottomRight,
+            sel.x + sel.width as i32,
+            sel.y + sel.height as i32,
+        ),
+        (
+            Handle::Bottom,
+            sel.x + sel.width as i32 / 2,
+            sel.y + sel.height as i32,
+        ),
+        (Handle::BottomLeft, sel.x, sel.y + sel.height as i32),
+        (Handle::Left, sel.x, sel.y + sel.height as i32 / 2),
+    ]
+}
+
+impl App {
+    fn process_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             if self.quitting()
                 && matches!(
                     event,
-                    Event::Activate | Event::Toggle(_) | Event::Settings | Event::Album | Event::Editor
+                    Event::Activate
+                        | Event::Toggle(_)
+                        | Event::RepeatCapture(_)
+                        | Event::DelayedCapture(_)
+                        | Event::ScrollCapture
+                        | Event::Settings
+                        | Event::Album
+                        | Event::Editor
                 )
             {
                 self.focus_main = true;
@@ -1667,6 +2805,9 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Focus);
                 }
                 Event::Toggle(at) => self.toggle_at(ctx, at),
+                Event::RepeatCapture(at) => self.repeat_last_capture(ctx, at),
+                Event::DelayedCapture(secs) => self.start_delayed_capture(ctx, secs, false),
+                Event::ScrollCapture => self.start_scroll_capture_select(ctx),
                 Event::Cancel => self.cancel(),
                 Event::Settings => {
                     self.cancel();
@@ -1699,7 +2840,8 @@ impl eframe::App for App {
                 }
                 Event::CaptureSaved => {
                     if self.settings {
-                        self.album.refresh_after_write(self.config.save_folder(), ctx);
+                        self.album
+                            .refresh_after_write(self.config.save_folder(), ctx);
                     }
                 }
                 Event::Quit => self.request_quit(ctx),
@@ -1716,57 +2858,36 @@ impl eframe::App for App {
                         self.applying = false;
                     }
                 }
+                Event::RepeatHotkey(hotkey) => {
+                    self.repeat_hotkey = hotkey;
+                    if self.applying_repeat {
+                        self.config.repeat_hotkey = hotkey;
+                        self.persist();
+                        self.applying_repeat = false;
+                    }
+                }
                 Event::Error(error) => {
                     self.error = Some(error);
                     self.draft = self.hotkey.unwrap_or(self.config.hotkey);
                     self.applying = false;
+                    self.applying_repeat = false;
                 }
             }
         }
-        self.collect_exports(ctx);
-        // A closed Studio has no viewport to consume worker completions.
-        // Drain stale decodes and pending saves even when only the tray exists.
-        if !self.settings && !self.restore_main_after_capture && !self.quitting() {
-            let s = Strings::new(self.config.lang);
-            if self.album.jobs() > 0 {
-                self.album.poll(ctx, &s);
-            }
-            if self.studio.jobs() > 0 {
-                let outcome = self.studio.poll(ctx, &s);
-                if let Some(path) = outcome.invalidate_album_path {
-                    self.album.invalidate_path(&path);
-                }
-                if self.studio.jobs() == 0 {
-                    self.studio.release_idle_memory();
-                    self.idle_trim_frames = 2;
-                    ctx.request_repaint();
-                }
-            }
-        }
-        let jobs = self.album.jobs()
-            + self.capture_exports.len()
-            + self.preparing_pins.len()
-            + self.studio.jobs()
-            + self.pending as usize;
-        self.perf.active(
-            self.settings || jobs > 0 || !self.overlay.is_empty() || !self.pins.is_empty(),
-            jobs,
-        );
-        if self.quitting() {
-            self.pins_ui(ctx);
-            if self.advance_quit(ctx) {
-                self.was_settings_open = true;
-                self.settings_ui(ctx);
-            }
-            return;
-        }
+    }
+
+    fn receive_captures(&mut self, ctx: &egui::Context) {
         while let Ok((generation, frame)) = self.frames.try_recv() {
             if generation != self.generation {
                 continue;
             }
             self.pending = false;
             match frame {
-                Ok(FrozenDesktop { screens, windows, mut timing }) => {
+                Ok(FrozenDesktop {
+                    screens,
+                    windows,
+                    mut timing,
+                }) => {
                     timing.received = Instant::now();
                     let mut raw_frames = Vec::with_capacity(screens.len());
                     let mut overlays = Vec::with_capacity(screens.len());
@@ -1789,12 +2910,33 @@ impl eframe::App for App {
                             hwnd_bits: None,
                         });
                     }
+                    let current_monitors: Vec<Region> =
+                        raw_frames.iter().map(|f| f.bounds).collect();
                     self.raw_frames = Arc::new(raw_frames);
                     timing.queued = Instant::now();
                     self.overlay = overlays;
                     self.windows = windows;
                     self.timing = Some(timing);
-                    self.selection = None;
+                    if let Some(saved) = self.pending_repeat_region.take() {
+                        if saved.matches_layout(&current_monitors) {
+                            self.selection = Some(saved.region);
+                            self.overlay_banner = None;
+                        } else {
+                            let msg = Strings::new(self.config.lang)
+                                .layout_changed_no_repeat()
+                                .to_owned();
+                            self.selection = None;
+                            self.overlay_banner = Some(msg.clone());
+                            self.album.set_notice(msg);
+                            Native::post(
+                                self.native.hwnd_bits(),
+                                crate::native::NOTIFY_LAYOUT_CHANGED,
+                            );
+                        }
+                    } else {
+                        self.selection = None;
+                        self.overlay_banner = None;
+                    }
                     self.drag = DragState::Idle;
                     self.overlay_shape_drag = None;
                     self.editor = Editor::default();
@@ -1807,6 +2949,9 @@ impl eframe::App for App {
                 }
             }
         }
+    }
+
+    fn update_main_window(&mut self, ctx: &egui::Context) {
         if self.settings {
             if self.idle_power_mode {
                 self.idle_power_mode = false;
@@ -1828,1401 +2973,17 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        self.pins_ui(ctx);
-        if std::mem::take(&mut self.install_requested)
-            && self.can_install_update()
-            && let Some(staged) = self.updater.take_ready()
-            && let Some(installs) = self.installs.take()
-        {
-            match installs.send((staged, self.config.lang)) {
-                Ok(()) => {
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
-                    return;
-                }
-                Err(mpsc::SendError((staged, _))) => {
-                    self.installs = Some(installs);
-                    self.updater = Updater::Available(
-                        staged.release().clone(),
-                        Some(crate::update::Failure::Worker),
-                    );
-                }
-            }
-        }
-        let mut close = false;
-        let mut copy = false;
-        let mut save = false;
-        let mut pin = false;
-        let mut open_studio = false;
-        let mut edit_action: Option<EditAction> = None;
+    }
 
-        if !self.overlay.is_empty() && self.editor_discard.is_none() {
-            if self.idle_power_mode {
-                self.idle_power_mode = false;
-                crate::native::set_idle_power_mode(false);
-            }
-            let cursor_phys = crate::native::cursor_pos();
-            let free = crate::native::free_selection();
-            let pointer = cursor_phys.map(|pt| (pt, free));
-            let changed = self.last_pointer != pointer;
-            self.last_pointer = pointer;
-            let cached_win = cursor_phys.and_then(|pt| crate::native::window_at(&self.windows, pt));
-
-            let mut targets_x = Vec::with_capacity(self.overlay.len() * 2 + 2);
-            let mut targets_y = Vec::with_capacity(self.overlay.len() * 2 + 2);
-            if !free {
-                for ov in &self.overlay {
-                    targets_x.push(ov.bounds.x);
-                    targets_x.push(ov.bounds.x + ov.bounds.width as i32);
-                    targets_y.push(ov.bounds.y);
-                    targets_y.push(ov.bounds.y + ov.bounds.height as i32);
-                }
-            }
-            if !free && let Some(win) = cached_win {
-                targets_x.push(win.x);
-                targets_x.push(win.x + win.width as i32);
-                targets_y.push(win.y);
-                targets_y.push(win.y + win.height as i32);
-            }
-
-            let (snapped_x, snapped_y) = if let Some((cx, cy)) = cursor_phys {
-                (
-                    crate::native::snap_value(cx, &targets_x, 6),
-                    crate::native::snap_value(cy, &targets_y, 6),
-                )
-            } else {
-                (0, 0)
-            };
-
-            let i18n = Strings::new(self.config.lang);
-            let clip_selection = |selection| {
-                clip_capture_selection(selection, self.raw_frames.iter().map(|frame| frame.bounds))
-            };
-            let window = cached_win.and_then(clip_selection).filter(|r| r.width >= 8 && r.height >= 8);
-
-            let toolbar_monitor = self
-                .selection
-                .filter(|s| s.width >= 8 && s.height >= 8)
-                .and_then(|sel| {
-                    select_toolbar_monitor(&self.overlay, sel, self.config.capture_toolbar.corner)
-                });
-            let (bar_h_entries, bar_v_entries) = build_capture_bar_entries(
-                &self.config.capture_toolbar,
-                self.editor.selected.is_some(),
-            );
-            let bar_h_key = bar_entries_key(&bar_h_entries);
-            let bar_v_key = bar_entries_key(&bar_v_entries);
-
-            let mut all_visible = true;
-            let monitor_count = self.overlay.len();
-            for (index, overlay) in self.overlay.iter_mut().enumerate() {
-                let Overlay {
-                    bounds,
-                    texture,
-                    blurs,
-                    shown,
-                    fitted_cursor,
-                    applied_theme,
-                    hwnd_bits,
-                } = &mut *overlay;
-                let title = format!("xscreen · Display {} · Capture", index + 1);
-                let scale = crate::native::monitor_scale(*bounds);
-                let mut want_precision_cursor = false;
-                let native_paste = hwnd_bits.is_some_and(crate::native::take_paste_shortcut_for_hwnd);
-                ctx.show_viewport_immediate(
-                    overlay_id(index),
-                    egui::ViewportBuilder::default()
-                        .with_title(&title)
-                        .with_decorations(false)
-                        .with_transparent(false)
-                        .with_resizable(false)
-                        .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale])
-                        .with_inner_size([
-                            (bounds.width as f32 + OVERLAY_BLEED) / scale,
-                            (bounds.height as f32 + OVERLAY_BLEED) / scale,
-                        ])
-                        .with_taskbar(false)
-                        .with_window_level(egui::WindowLevel::AlwaysOnTop)
-                        .with_visible(false),
-                    |viewport_ctx, _| {
-                        self.perf.input(viewport_ctx);
-                        let text_layout = edit::TextLayout {
-                            ctx: viewport_ctx,
-                            px_to_ui: 1.0 / scale,
-                        };
-                        let popup_was_open = egui::Popup::is_any_open(viewport_ctx);
-                        let focused = viewport_ctx.input(|i| i.focused);
-                        let palette = capture_palette(self.config.light_theme);
-                        if *applied_theme != Some(self.config.light_theme) {
-                            viewport_ctx.set_visuals(capture_visuals(palette));
-                            viewport_ctx.style_mut(|style| {
-                                style.spacing.button_padding = egui::vec2(6.0, 3.0);
-                                style.spacing.interact_size.y = CAPTURE_ROW_H;
-                                style.spacing.item_spacing = egui::vec2(4.0, 4.0);
-                            });
-                            *applied_theme = Some(self.config.light_theme);
-                        }
-                    if viewport_ctx.input(|i| i.viewport().close_requested()) {
-                        close = true;
-                    }
-                    if focused
-                        && !popup_was_open
-                        && viewport_ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        if self.editor.text_at.is_some() {
-                            self.editor.commit_text();
-                            self.editing = false;
-                        } else if self.editor.draft.is_some() {
-                            self.editor.cancel_draft();
-                            self.editing = false;
-                        } else if self.editor.selected.is_some() {
-                            self.editor.select_shape_index(None);
-                        } else if self.editing {
-                            self.editing = false;
-                        } else {
-                            close = true;
-                        }
-                    }
-                    if focused
-                        && !popup_was_open
-                        && self.editor.text_at.is_none()
-                        && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        if let Some(sel_idx) = self.editor.selected
-                            && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
-                        {
-                            self.editor.begin_edit_existing_text(sel_idx);
-                        } else {
-                            copy = true;
-                        }
-                    }
-                    if focused && self.editor.text_at.is_none() {
-                        if let Some(sel_idx) = self.editor.selected
-                            && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
-                            && viewport_ctx.input(|i| i.key_pressed(egui::Key::F2))
-                        {
-                            self.editor.begin_edit_existing_text(sel_idx);
-                        }
-                        if !popup_was_open
-                            && !egui::Popup::is_any_open(viewport_ctx)
-                            && viewport_ctx.input(|i| {
-                                i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                                    || (i.modifiers.command
-                                        && !i.modifiers.shift
-                                        && i.key_pressed(egui::Key::C))
-                            })
-                        {
-                            if self.editor.selected.is_some() {
-                                edit_action = Some(EditAction::CopySelected);
-                            } else if self
-                                .selection
-                                .is_some_and(|s| s.width >= 8 && s.height >= 8)
-                            {
-                                copy = true;
-                            }
-                        }
-                        if !popup_was_open
-                            && !egui::Popup::is_any_open(viewport_ctx)
-                            && (native_paste
-                                || viewport_ctx.input(|i| {
-                                    i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                                        || (i.modifiers.command
-                                            && !i.modifiers.shift
-                                            && i.key_pressed(egui::Key::V))
-                                }))
-                            && self.editor.has_copied_shape()
-                        {
-                            edit_action = Some(EditAction::PasteCopied);
-                        }
-                        if viewport_ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-                            save = true;
-                            copy |= viewport_ctx.input(|i| i.modifiers.shift);
-                        }
-                        if viewport_ctx.input(|i| {
-                            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E)
-                        }) {
-                            open_studio = true;
-                        }
-                        if viewport_ctx.input(|i| {
-                            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)
-                        }) {
-                            pin = true;
-                        }
-                        if viewport_ctx.input(|i| {
-                            i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
-                        }) && self.editor.selected.is_some()
-                        {
-                            edit_action = Some(EditAction::DeleteSelected);
-                        }
-                        if viewport_ctx.input(|i| {
-                            i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift
-                        }) {
-                            edit_action = Some(EditAction::Undo);
-                        }
-                        if self.editor.can_redo()
-                            && viewport_ctx.input(|i| {
-                                i.modifiers.command
-                                    && (i.key_pressed(egui::Key::Y)
-                                        || (i.key_pressed(egui::Key::Z) && i.modifiers.shift))
-                            })
-                        {
-                            edit_action = Some(EditAction::Redo);
-                        }
-                    }
-
-                    if native_paste
-                        && !focused
-                        && !popup_was_open
-                        && !egui::Popup::is_any_open(viewport_ctx)
-                        && self.editor.text_at.is_none()
-                        && self.editor.has_copied_shape()
-                    {
-                        edit_action = Some(EditAction::PasteCopied);
-                    }
-
-                    let alt = viewport_ctx.input(|i| i.modifiers.alt);
-                    let shift = viewport_ctx.input(|i| i.modifiers.shift);
-                    let ui_hit = capture_ui_hit(viewport_ctx, popup_was_open);
-                    let primary_pressed = viewport_ctx.input(|i| i.pointer.primary_pressed());
-                    let secondary_clicked = viewport_ctx.input(|i| i.pointer.secondary_clicked());
-                    let primary_down = viewport_ctx.input(|i| i.pointer.primary_down());
-                    let primary_released = viewport_ctx.input(|i| i.pointer.primary_released());
-                    let scroll = viewport_ctx.input(|i| i.raw_scroll_delta.y);
-                    let double_click = viewport_ctx.input(|i| {
-                        i.pointer
-                            .button_double_clicked(egui::PointerButton::Primary)
-                    });
-
-                    let is_cursor_on_this_monitor = if let Some((cx, cy)) = cursor_phys {
-                        bounds.x <= cx
-                            && cx < bounds.x + bounds.width as i32
-                            && bounds.y <= cy
-                            && cy < bounds.y + bounds.height as i32
-                    } else {
-                        false
-                    };
-
-                    let mut hovered_obj_handle = None;
-
-                    if is_cursor_on_this_monitor
-                        && !ui_hit
-                        && let Some((cx, cy)) = cursor_phys
-                    {
-                        let hovered_sel_handle =
-                            self.selection.and_then(|s| hit_test_handle(s, cx, cy, 8));
-                        let is_inside_sel = self.selection.is_some_and(|s| {
-                            s.x <= cx
-                                && cx < s.x + s.width as i32
-                                && s.y <= cy
-                                && cy < s.y + s.height as i32
-                        });
-
-                        // Right-click any drawn shape on overlay to select it immediately!
-                        let hit_tol = (6.5 * scale).max(4.0);
-                        let hovered_obj = if is_inside_sel && (secondary_clicked || (self.editing
-                            && self.editor.tool == Tool::Select && self.overlay_shape_drag.is_none())) {
-                            self.editor.shapes.hit((cx,cy), hit_tol, text_layout)
-                        } else { None };
-                        if secondary_clicked
-                            && is_inside_sel
-                            && let Some(hit_idx) = hovered_obj
-                        {
-                            self.editor.commit_text();
-                            self.editor.select_tool(Tool::Select);
-                            self.editor.select_shape_index(Some(hit_idx));
-                            self.editing = true;
-                        }
-
-                        hovered_obj_handle = self
-                            .editor
-                            .selected
-                            .and_then(|i| self.editor.shapes.get(i))
-                            .and_then(|sh| {
-                                edit::hit_shape_handle(
-                                    sh,
-                                    (cx, cy),
-                                    (8.0 * scale) as i32,
-                                    text_layout,
-                                )
-                            });
-
-                        if let Some(oh) = hovered_obj_handle {
-                            viewport_ctx.set_cursor_icon(studio::cursor_for_shape_handle(oh));
-                        } else if let Some(handle) = hovered_sel_handle {
-                            viewport_ctx.set_cursor_icon(cursor_for_handle(handle));
-                        } else if self.editing {
-                            if self.editor.tool == Tool::Select {
-                                viewport_ctx.set_cursor_icon(
-                                    if hovered_obj.is_some() || self.overlay_shape_drag.is_some() {
-                                        egui::CursorIcon::Move
-                                    } else {
-                                        egui::CursorIcon::Default
-                                    },
-                                );
-                            } else if self.editor.tool == Tool::Text {
-                                viewport_ctx.set_cursor_icon(if self.overlay_shape_drag.is_some() {
-                                    egui::CursorIcon::Move
-                                } else {
-                                    egui::CursorIcon::Text
-                                });
-                            } else {
-                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                                want_precision_cursor = true;
-                            }
-                        } else if is_inside_sel
-                            && matches!(self.drag, DragState::Idle | DragState::Moving { .. })
-                        {
-                            viewport_ctx.set_cursor_icon(egui::CursorIcon::Move);
-                        } else {
-                            viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                            want_precision_cursor = true;
-                        }
-
-                        if primary_pressed {
-                            if let (Some(oh), Some(sel_idx)) =
-                                (hovered_obj_handle, self.editor.selected)
-                            {
-                                self.editor.commit_text();
-                                if oh == edit::ShapeHandle::Rotate {
-                                    if let Some(sh) = self.editor.shapes.get(sel_idx)
-                                        && let (Some(center), Some(start_angle)) =
-                                            (sh.center_f32(), sh.angle())
-                                    {
-                                        let start_mouse_angle = (cy as f32 - center.1)
-                                            .atan2(cx as f32 - center.0);
-                                        self.overlay_shape_drag = Some(ShapeDrag::Rotating {
-                                            index: sel_idx,
-                                            center,
-                                            start_angle,
-                                            start_mouse_angle,
-                                            moved: false,
-                                        });
-                                    }
-                                } else {
-                                    let origin = self.editor.shapes[sel_idx].clone();
-                                    self.overlay_shape_drag = Some(ShapeDrag::Resizing {
-                                        index: sel_idx,
-                                        handle: oh,
-                                        start_mouse: (cx, cy),
-                                        origin,
-                                        moved: false,
-                                    });
-                                }
-                            } else if let Some(handle) = hovered_sel_handle {
-                                if let Some(origin) = self.selection {
-                                    self.editor.commit_text();
-                                    self.editing = false;
-                                    self.drag = DragState::Resizing {
-                                        handle,
-                                        start_mouse: (cx, cy),
-                                        origin,
-                                    };
-                                }
-                            } else if self.editing && is_inside_sel {
-                                match self.editor.tool {
-                                    Tool::Select => {
-                                        self.editor.commit_text();
-                                        if let Some(idx) = hovered_obj {
-                                            self.editor.select_shape_index(Some(idx));
-                                            self.overlay_shape_drag = Some(ShapeDrag::Moving {
-                                                index: idx,
-                                                start_mouse: (cx, cy),
-                                                last_mouse: (cx, cy),
-                                                moved: false,
-                                            });
-                                        } else {
-                                            self.editor.select_shape_index(None);
-                                        }
-                                    }
-                                    Tool::Number => self.editor.place_number((cx, cy)),
-                                    Tool::Text => {
-                                        let had_text = self.editor.text_at.is_some();
-                                        self.editor.commit_text();
-                                        if let Some(index) = edit::hit_text(
-                                            &self.editor.shapes,
-                                            (cx, cy),
-                                            text_layout,
-                                        ) {
-                                            self.editor.select_shape_index(Some(index));
-                                            self.overlay_shape_drag = Some(ShapeDrag::Moving {
-                                                index,
-                                                start_mouse: (cx, cy),
-                                                last_mouse: (cx, cy),
-                                                moved: false,
-                                            });
-                                        } else if !had_text {
-                                            self.editor.begin_text_centered((cx, cy), text_layout);
-                                        }
-                                    }
-                                    tool if tool.is_drag() => self.editor.begin((cx, cy)),
-                                    _ => {}
-                                }
-                            } else if alt {
-                                if let Some(win) = window {
-                                    self.selection = Some(win);
-                                    self.drag = DragState::Idle;
-                                    self.editing = false;
-                                }
-                            } else if is_inside_sel {
-                                self.drag = DragState::Moving {
-                                    start_mouse: (cx, cy),
-                                    origin: self.selection.unwrap(),
-                                };
-                            } else {
-                                self.drag = DragState::Creating {
-                                    start: (snapped_x, snapped_y),
-                                    start_cursor: (cx, cy),
-                                    preview: None,
-                                };
-                            }
-                        }
-
-                        // Double-click fires on pointer release in egui, so handle it outside primary_pressed!
-                        if double_click && is_inside_sel && self.editor.text_at.is_none() {
-                            if self.editing {
-                                if let Some(idx) =
-                                    edit::hit_text(&self.editor.shapes, (cx, cy), text_layout)
-                                {
-                                    self.overlay_shape_drag = None;
-                                    self.editor.begin_edit_existing_text(idx);
-                                }
-                            } else if hovered_sel_handle.is_none()
-                                && matches!(self.drag, DragState::Idle)
-                            {
-                                copy = true;
-                            }
-                        }
-                    }
-
-                    let drag_input = primary_released || (primary_down && (changed || primary_pressed));
-                    if self.editing && drag_input && self.editor.draft.is_some() {
-                        if let Some((cx, cy)) = cursor_phys {
-                            self.editor.extend_with_shift((cx, cy), shift);
-                        }
-                        viewport_ctx.request_repaint();
-                    }
-
-                    if drag_input
-                        && let Some(sd) = &mut self.overlay_shape_drag
-                        && let Some((cx, cy)) = cursor_phys
-                    {
-                        match sd {
-                            ShapeDrag::Moving {
-                                index,
-                                start_mouse,
-                                last_mouse,
-                                moved,
-                            } => {
-                                if !*moved
-                                    && (cx - start_mouse.0).abs().max((cy - start_mouse.1).abs())
-                                        >= 3
-                                {
-                                    self.editor.record_snapshot();
-                                    *moved = true;
-                                }
-                                if *moved {
-                                    let dx = cx - last_mouse.0;
-                                    let dy = cy - last_mouse.1;
-                                    if (dx != 0 || dy != 0)
-                                        && let Some(sh) = self.editor.shapes.get_mut(*index)
-                                    {
-                                        edit::translate_shape(sh, dx, dy);
-                                        *last_mouse = (cx, cy);
-                                    }
-                                }
-                            }
-                            ShapeDrag::Resizing {
-                                index,
-                                handle,
-                                start_mouse,
-                                origin,
-                                moved,
-                            } => {
-                                if cx != start_mouse.0 || cy != start_mouse.1 {
-                                    if !*moved {
-                                        self.editor.record_snapshot();
-                                        *moved = true;
-                                    }
-                                    let updated = edit::resize_shape_from_origin_opts(
-                                        origin,
-                                        *handle,
-                                        *start_mouse,
-                                        (cx, cy),
-                                        text_layout,
-                                        shift,
-                                    );
-                                    if let Shape::Number { size, .. } = updated {
-                                        self.editor.number_size = size;
-                                    }
-                                    if let Some(sh) = self.editor.shapes.get_mut(*index) {
-                                        *sh = updated;
-                                    }
-                                }
-                            }
-                            ShapeDrag::Rotating {
-                                index,
-                                center,
-                                start_angle,
-                                start_mouse_angle,
-                                moved,
-                            } => {
-                                let cur_angle =
-                                    (cy as f32 - center.1).atan2(cx as f32 - center.0);
-                                let mut next = *start_angle + (cur_angle - *start_mouse_angle);
-                                if shift {
-                                    let step = std::f32::consts::PI / 12.0; // 15 deg
-                                    next = (next / step).round() * step;
-                                }
-                                if (next - *start_angle).abs() > 1e-3 {
-                                    if !*moved {
-                                        self.editor.record_snapshot();
-                                        *moved = true;
-                                    }
-                                    if let Some(sh) = self.editor.shapes.get_mut(*index) {
-                                        sh.set_angle(next);
-                                    }
-                                }
-                                viewport_ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                            }
-                        }
-                        viewport_ctx.request_repaint();
-                    }
-
-                    if primary_released
-                        && let Some(finished) = self.overlay_shape_drag.take()
-                    {
-                        self.editor.break_coalesce();
-                        // Single-click (without drag) on existing text with Text tool opens it for editing!
-                        if let ShapeDrag::Moving {
-                            index,
-                            moved: false,
-                            ..
-                        } = finished
-                            && self.editing
-                            && self.editor.tool == Tool::Text
-                            && self.editor.text_at.is_none()
-                            && matches!(self.editor.shapes.get(index), Some(Shape::Text { .. }))
-                        {
-                            self.editor.begin_edit_existing_text(index);
-                        }
-                    }
-
-                    if self.editing
-                        && is_cursor_on_this_monitor
-                        && !popup_was_open
-                        && !egui::Popup::is_any_open(viewport_ctx)
-                        && (!ui_hit || self.editor.text_at.is_some())
-                        && adjust_capture_size_from_scroll(&mut self.editor, scroll)
-                    {
-                        viewport_ctx.request_repaint();
-                    }
-
-                    if drag_input
-                        && let DragState::Creating {
-                            start,
-                            start_cursor,
-                            preview,
-                        } = &mut self.drag
-                    {
-                        if let Some(cursor) = cursor_phys {
-                            // Snapping can change between press and release even if the mouse didn't move.
-                            *preview = (cursor != *start_cursor)
-                                .then(|| edit::norm_rect(*start, (snapped_x, snapped_y)))
-                                .and_then(clip_selection)
-                                .filter(|region| region.width >= 8 && region.height >= 8);
-                        }
-                        viewport_ctx.request_repaint();
-                    } else if drag_input
-                        && let Some((cx, cy)) = cursor_phys
-                        && !matches!(self.drag, DragState::Idle)
-                        && !self.editing
-                    {
-                        viewport_ctx.request_repaint();
-                        match self.drag {
-                            DragState::Moving {
-                                start_mouse,
-                                origin,
-                            } => {
-                                self.selection = clip_selection(Region {
-                                    x: if cx == start_mouse.0 { origin.x } else { crate::native::snap_edge(origin.x + cx - start_mouse.0, origin.width, &targets_x) },
-                                    y: if cy == start_mouse.1 { origin.y } else { crate::native::snap_edge(origin.y + cy - start_mouse.1, origin.height, &targets_y) },
-                                    width: origin.width,
-                                    height: origin.height,
-                                });
-                            }
-                            DragState::Resizing {
-                                handle,
-                                start_mouse,
-                                origin,
-                            } => {
-                                let dx = cx - start_mouse.0;
-                                let dy = cy - start_mouse.1;
-                                let mut l = origin.x;
-                                let mut r = origin.x + origin.width as i32;
-                                let mut t = origin.y;
-                                let mut b = origin.y + origin.height as i32;
-                                match handle {
-                                    Handle::TopLeft => {
-                                        l += dx;
-                                        t += dy;
-                                    }
-                                    Handle::Top => t += dy,
-                                    Handle::TopRight => {
-                                        r += dx;
-                                        t += dy;
-                                    }
-                                    Handle::Right => r += dx,
-                                    Handle::BottomRight => {
-                                        r += dx;
-                                        b += dy;
-                                    }
-                                    Handle::Bottom => b += dy,
-                                    Handle::BottomLeft => {
-                                        l += dx;
-                                        b += dy;
-                                    }
-                                    Handle::Left => l += dx,
-                                }
-                                if l != origin.x { l = crate::native::snap_value(l, &targets_x, 6); }
-                                if r != origin.x + origin.width as i32 { r = crate::native::snap_value(r, &targets_x, 6); }
-                                if t != origin.y { t = crate::native::snap_value(t, &targets_y, 6); }
-                                if b != origin.y + origin.height as i32 { b = crate::native::snap_value(b, &targets_y, 6); }
-                                self.selection = clip_selection(edit::norm_rect((l, t), (r, b)));
-                            }
-                            DragState::Idle | DragState::Creating { .. } => {}
-                        }
-                    }
-
-                    if primary_released && self.editor.draft.is_some() {
-                        self.editor.commit();
-                        viewport_ctx.request_repaint();
-                    }
-
-                    if primary_released && !matches!(self.drag, DragState::Idle) {
-                        match self.drag {
-                            DragState::Creating { preview: Some(region), .. } => {
-                                self.selection = Some(region);
-                                self.editing = false;
-                            }
-                            DragState::Creating { preview: None, .. } => {}
-                            _ if self.selection.is_some_and(|s| s.width < 8 || s.height < 8) => {
-                                self.selection = None;
-                                self.editing = false;
-                            }
-                            _ => {}
-                        }
-                        self.drag = DragState::Idle;
-                        viewport_ctx.request_repaint();
-                    }
-
-                    if let Some(raw_frame) = self.raw_frames.get(index) {
-                        blurs.sync(viewport_ctx, *bounds, &raw_frame.bgra, &self.editor, true);
-                    }
-
-                    let active_selection = match self.drag {
-                        DragState::Creating { preview, .. } => preview.or(self.selection),
-                        DragState::Idle if alt => {
-                            window.or(self.selection)
-                        }
-                        _ => self.selection,
-                    };
-                    let hovered_handle = if !alt
-                        && self.editor.text_at.is_none()
-                        && matches!(self.drag, DragState::Idle)
-                        && is_cursor_on_this_monitor
-                        && !ui_hit
-                    {
-                        cursor_phys.and_then(|(cx, cy)| {
-                            self.selection.and_then(|s| hit_test_handle(s, cx, cy, 8))
-                        })
-                    } else {
-                        None
-                    };
-                    let toolbar_layout = if matches!(self.drag, DragState::Idle)
-                        && !alt
-                        && toolbar_monitor == Some(index)
-                    {
-                        self.perf.toolbar();
-                        self.selection
-                            .filter(|s| s.width >= 8 && s.height >= 8)
-                            .map(|sel| {
-                                let local = (
-                                    (sel.x - bounds.x) as f32 / scale,
-                                    (sel.y - bounds.y) as f32 / scale,
-                                    sel.width as f32 / scale,
-                                    sel.height as f32 / scale,
-                                );
-                                let screen =
-                                    (bounds.width as f32 / scale, bounds.height as f32 / scale);
-                                let h_size = (!bar_h_entries.is_empty()).then(|| {
-                                    self.toolbar_h_measured
-                                        .filter(|(k, _)| *k == bar_h_key)
-                                        .map(|(_, sz)| (sz.x, sz.y))
-                                        .unwrap_or_else(|| estimate_bar_size(&bar_h_entries, false))
-                                });
-                                let v_size = (!bar_v_entries.is_empty()).then(|| {
-                                    self.toolbar_v_measured
-                                        .filter(|(k, _)| *k == bar_v_key)
-                                        .map(|(_, sz)| (sz.x, sz.y))
-                                        .unwrap_or_else(|| estimate_bar_size(&bar_v_entries, true))
-                                });
-                                compute_capture_bars_layout(
-                                    local,
-                                    screen,
-                                    self.config.capture_toolbar.corner,
-                                    h_size,
-                                    v_size,
-                                    8.0,
-                                )
-                            })
-                    } else {
-                        None
-                    };
-                    let mut toolbar_rects = Vec::with_capacity(2);
-                    if let Some(layout) = toolbar_layout {
-                        if let Some(r) = layout.horizontal {
-                            toolbar_rects.push(r);
-                        }
-                        if let Some(r) = layout.vertical {
-                            toolbar_rects.push(r);
-                        }
-                    }
-
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(
-                        viewport_ctx,
-                        |ui| {
-                            viewport_ctx
-                                .style_mut(|style| style.visuals.panel_fill = Color32::TRANSPARENT);
-                            let screen_rect = egui::Rect::from_min_size(
-                                ui.max_rect().min,
-                                egui::vec2(
-                                    bounds.width as f32 / scale,
-                                    bounds.height as f32 / scale,
-                                ),
-                            );
-                            if index == 0 && let Some(timing) = &mut self.timing {
-                                timing.mark_upload(ui.painter(), screen_rect);
-                            }
-                            ui.painter().image(
-                                texture.id(),
-                                screen_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
-                            );
-
-                            let scrim_tint = Color32::from_rgba_unmultiplied(10, 12, 16, 148);
-                            let intersection = active_selection.and_then(|sel| {
-                                let left = sel.x.max(bounds.x);
-                                let top = sel.y.max(bounds.y);
-                                let right =
-                                    (sel.x + sel.width as i32).min(bounds.x + bounds.width as i32);
-                                let bottom = (sel.y + sel.height as i32)
-                                    .min(bounds.y + bounds.height as i32);
-                                if right > left && bottom > top {
-                                    Some(egui::Rect::from_min_max(
-                                        egui::pos2(
-                                            (left - bounds.x) as f32 / scale,
-                                            (top - bounds.y) as f32 / scale,
-                                        ),
-                                        egui::pos2(
-                                            (right - bounds.x) as f32 / scale,
-                                            (bottom - bounds.y) as f32 / scale,
-                                        ),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            });
-
-                            let mut drawn_badge_rect = None;
-                            if let Some(local_rect) = intersection {
-                                if local_rect.min.y > screen_rect.min.y {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_max(
-                                            screen_rect.min,
-                                            egui::pos2(screen_rect.max.x, local_rect.min.y),
-                                        ),
-                                        0.0,
-                                        scrim_tint,
-                                    );
-                                }
-                                if local_rect.max.y < screen_rect.max.y {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(screen_rect.min.x, local_rect.max.y),
-                                            screen_rect.max,
-                                        ),
-                                        0.0,
-                                        scrim_tint,
-                                    );
-                                }
-                                if local_rect.min.x > screen_rect.min.x {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(screen_rect.min.x, local_rect.min.y),
-                                            egui::pos2(local_rect.min.x, local_rect.max.y),
-                                        ),
-                                        0.0,
-                                        scrim_tint,
-                                    );
-                                }
-                                if local_rect.max.x < screen_rect.max.x {
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(local_rect.max.x, local_rect.min.y),
-                                            egui::pos2(screen_rect.max.x, local_rect.max.y),
-                                        ),
-                                        0.0,
-                                        scrim_tint,
-                                    );
-                                }
-
-                                let window_pick = alt && matches!(self.drag, DragState::Idle);
-                                if window_pick {
-                                    ui.painter().rect_filled(
-                                        local_rect,
-                                        0.0,
-                                        with_alpha(palette.accent, 22),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        local_rect.expand(0.5),
-                                        0.0,
-                                        egui::Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        local_rect,
-                                        0.0,
-                                        egui::Stroke::new(1.5_f32, Color32::WHITE),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                } else {
-                                    ui.painter().rect_stroke(
-                                        local_rect.expand(0.5),
-                                        0.0,
-                                        egui::Stroke::new(1.0_f32, Color32::from_black_alpha(115)),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        local_rect,
-                                        0.0,
-                                        egui::Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 238),
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-
-                                if let Some(sel) =
-                                    active_selection.filter(|s| s.width >= 8 && s.height >= 8)
-                                {
-                                    let (badge_text, font, left_pad) = if window_pick {
-                                        (
-                                            crate::i18n::Strings::new(self.config.lang)
-                                                .window_pick_badge(sel.width, sel.height),
-                                            egui::FontId::proportional(11.5),
-                                            16.0,
-                                        )
-                                    } else {
-                                        (
-                                            format!("{} × {}", sel.width, sel.height),
-                                            egui::FontId::monospace(11.5),
-                                            8.0,
-                                        )
-                                    };
-                                    let galley =
-                                        ui.painter().layout_no_wrap(badge_text, font, palette.text);
-                                    let badge_size =
-                                        galley.size() + egui::vec2(left_pad + 8.0, 6.0);
-                                    let badge_pos = dimension_badge_pos(
-                                        local_rect,
-                                        badge_size,
-                                        screen_rect,
-                                        &toolbar_rects,
-                                    );
-                                    let badge_rect =
-                                        egui::Rect::from_min_size(badge_pos, badge_size);
-                                    drawn_badge_rect = Some(badge_rect);
-                                    paint_floating_shadow(
-                                        ui.painter(),
-                                        badge_rect,
-                                        4,
-                                        palette,
-                                        true,
-                                    );
-                                    ui.painter().rect_filled(badge_rect, 4.0, palette.surface);
-                                    ui.painter().rect_stroke(
-                                        badge_rect,
-                                        4.0_f32,
-                                        egui::Stroke::new(1.0_f32, palette.hairline),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    if window_pick {
-                                        ui.painter().circle_filled(
-                                            egui::pos2(
-                                                badge_rect.left() + 9.0,
-                                                badge_rect.center().y,
-                                            ),
-                                            2.5,
-                                            palette.accent,
-                                        );
-                                    }
-                                    ui.painter().galley(
-                                        badge_rect.min + egui::vec2(left_pad, 3.0),
-                                        galley,
-                                        palette.text,
-                                    );
-                                }
-                            } else {
-                                ui.painter().rect_filled(screen_rect, 0.0, scrim_tint);
-                            }
-
-                            paint_shapes_view(
-                                ui.painter(),
-                                bounds,
-                                egui::Pos2::ZERO,
-                                1.0 / scale,
-                                &self.editor,
-                                blurs,
-                            );
-
-                            if let Some(Shape::Blur { a, b, .. }) = &self.editor.draft
-                                && let Some(r) = intersect(*bounds, edit::norm_rect(*a, *b))
-                            {
-                                let rect = egui::Rect::from_min_max(
-                                    to_local(bounds, scale, (r.x, r.y)),
-                                    to_local(
-                                        bounds,
-                                        scale,
-                                        (r.x + r.width as i32, r.y + r.height as i32),
-                                    ),
-                                );
-                                studio::paint_dashed_rect(ui.painter(), rect, palette.accent);
-                            }
-
-                            // Selected shape dashed outline, circular resize handles, and Word-style Rotate knob!
-                            if self.editor.text_at.is_none()
-                                && let Some(sel_idx) = self.editor.selected
-                                && let Some(sel_shape) = self.editor.shapes.get(sel_idx)
-                            {
-                                let rotating_angle = matches!(
-                                    self.overlay_shape_drag,
-                                    Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
-                                )
-                                .then(|| sel_shape.angle())
-                                .flatten();
-                                studio::paint_shape_selection_ext(
-                                    ui.painter(),
-                                    sel_shape,
-                                    hovered_obj_handle,
-                                    rotating_angle,
-                                    palette.accent,
-                                    text_layout,
-                                    |pt| to_local(bounds, scale, pt),
-                                );
-                            }
-
-                            if is_cursor_on_this_monitor
-                                && self.editing
-                                && !ui_hit
-                                && let Some((cx, cy)) = cursor_phys
-                            {
-                                let diameter = match self.editor.tool {
-                                    Tool::Text => self.editor.text_size() / scale,
-                                    Tool::Arrow
-                                    | Tool::Line
-                                    | Tool::Rect
-                                    | Tool::Ellipse
-                                    | Tool::Triangle
-                                    | Tool::Pen => self.editor.width / scale,
-                                    Tool::Marker => edit::MARKER_WIDTH / scale,
-                                    Tool::Number => self.editor.number_size / scale,
-                                    Tool::Select | Tool::Blur => 0.0,
-                                };
-                                if diameter > 0.0 {
-                                    let center = egui::pos2(
-                                        (cx - bounds.x) as f32 / scale,
-                                        (cy - bounds.y) as f32 / scale,
-                                    );
-                                    let radius = (diameter * 0.5).clamp(2.0, 64.0);
-                                    ui.painter().circle_stroke(
-                                        center,
-                                        radius + 1.0,
-                                        egui::Stroke::new(1.5_f32, Color32::from_black_alpha(180)),
-                                    );
-                                    ui.painter().circle_stroke(
-                                        center,
-                                        radius,
-                                        egui::Stroke::new(1.0_f32, Color32::WHITE),
-                                    );
-                                    ui.painter().circle_filled(center, 1.0, Color32::WHITE);
-                                }
-                            }
-
-                            // Selection resize handles
-                            if !alt
-                                && self.editor.text_at.is_none()
-                                && matches!(self.drag, DragState::Idle)
-                                && let Some(sel) = self.selection
-                            {
-                                let handles = [
-                                    (Handle::TopLeft, sel.x, sel.y),
-                                    (Handle::Top, sel.x + sel.width as i32 / 2, sel.y),
-                                    (Handle::TopRight, sel.x + sel.width as i32, sel.y),
-                                    (
-                                        Handle::Right,
-                                        sel.x + sel.width as i32,
-                                        sel.y + sel.height as i32 / 2,
-                                    ),
-                                    (
-                                        Handle::BottomRight,
-                                        sel.x + sel.width as i32,
-                                        sel.y + sel.height as i32,
-                                    ),
-                                    (
-                                        Handle::Bottom,
-                                        sel.x + sel.width as i32 / 2,
-                                        sel.y + sel.height as i32,
-                                    ),
-                                    (Handle::BottomLeft, sel.x, sel.y + sel.height as i32),
-                                    (Handle::Left, sel.x, sel.y + sel.height as i32 / 2),
-                                ];
-                                for (kind, hx, hy) in handles {
-                                    if bounds.x <= hx
-                                        && hx <= bounds.x + bounds.width as i32
-                                        && bounds.y <= hy
-                                        && hy <= bounds.y + bounds.height as i32
-                                    {
-                                        let pt = egui::pos2(
-                                            (hx - bounds.x) as f32 / scale,
-                                            (hy - bounds.y) as f32 / scale,
-                                        );
-                                        let hot = hovered_handle == Some(kind);
-                                        let r = if hot { 4.6 } else { 3.7 };
-                                        ui.painter().circle_stroke(
-                                            pt,
-                                            r + 0.9,
-                                            egui::Stroke::new(
-                                                1.5_f32,
-                                                Color32::from_black_alpha(155),
-                                            ),
-                                        );
-                                        ui.painter().circle_filled(pt, r, Color32::WHITE);
-                                        ui.painter().circle_stroke(
-                                            pt,
-                                            r,
-                                            egui::Stroke::new(
-                                                if hot { 1.5_f32 } else { 1.0_f32 },
-                                                if hot { palette.accent } else { HANDLE_INK },
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-
-                            // Optional compact pixel magnifier (opt-in from Settings)
-                            if self.config.show_magnifier
-                                && !ui_hit
-                                && is_cursor_on_this_monitor
-                                && let Some((cx, cy)) = cursor_phys
-                            {
-                                let show_magnifier = match self.drag {
-                                    DragState::Creating { .. } | DragState::Resizing { .. } => true,
-                                    DragState::Idle => self.selection.is_none() && !alt,
-                                    _ => false,
-                                };
-                                if show_magnifier {
-                                    let px_x = cx - bounds.x;
-                                    let px_y = cy - bounds.y;
-                                    let rgb = self
-                                        .raw_frames
-                                        .iter()
-                                        .find(|f| f.bounds == *bounds)
-                                        .and_then(|f| {
-                                            if px_x >= 0
-                                                && px_x < bounds.width as i32
-                                                && px_y >= 0
-                                                && px_y < bounds.height as i32
-                                            {
-                                                let idx = (px_y as usize * bounds.width as usize
-                                                    + px_x as usize)
-                                                    * 4;
-                                                Some((
-                                                    f.bgra[idx + 2],
-                                                    f.bgra[idx + 1],
-                                                    f.bgra[idx],
-                                                ))
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or((0, 0, 0));
-                                    paint_compact_magnifier(
-                                        ui.painter(),
-                                        texture.id(),
-                                        *bounds,
-                                        scale,
-                                        (cx, cy),
-                                        rgb,
-                                        screen_rect,
-                                        drawn_badge_rect,
-                                        palette,
-                                    );
-                                }
-                            }
-                        },
-                    );
-
-                    // Capture Floating Toolbars (Horizontal + Vertical anchored to chosen corner)
-                    if matches!(self.drag, DragState::Idle)
-                        && self
-                            .selection
-                            .is_some_and(|s| s.width >= 8 && s.height >= 8)
-                    {
-                        let screen = (bounds.width as f32 / scale, bounds.height as f32 / scale);
-                        if let Some(layout) = toolbar_layout {
-                            let mut actions = ToolbarActions::default();
-                            if let Some(h_rect) = layout.horizontal {
-                                let tools = egui::Area::new(egui::Id::new(("tools_h", index)))
-                                    .order(egui::Order::Foreground)
-                                    .movable(false)
-                                    .fixed_pos(h_rect.min)
-                                    .pivot(egui::Align2::LEFT_TOP)
-                                    .show(viewport_ctx, |ui| {
-                                        let shadow_idx = ui.painter().add(egui::Shape::Noop);
-                                        let resp = floating_surface_frame(
-                                            palette,
-                                            TOOLBAR_RADIUS,
-                                            egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
-                                        )
-                                        .show(ui, |ui| {
-                                            render_capture_bar_entries(
-                                                ui,
-                                                &bar_h_entries,
-                                                false,
-                                                &mut self.editor,
-                                                &mut self.editing,
-                                                &i18n,
-                                                palette,
-                                                &mut actions,
-                                            );
-                                        });
-                                        ui.painter().set(
-                                            shadow_idx,
-                                            contact_shadow_shape(
-                                                resp.response.rect,
-                                                TOOLBAR_RADIUS,
-                                                palette,
-                                            ),
-                                        );
-                                    });
-                                self.toolbar_h_measured =
-                                    Some((bar_h_key, tools.response.rect.size()));
-                            }
-                            if let Some(v_rect) = layout.vertical {
-                                let tools = egui::Area::new(egui::Id::new(("tools_v", index)))
-                                    .order(egui::Order::Foreground)
-                                    .movable(false)
-                                    .fixed_pos(v_rect.min)
-                                    .pivot(egui::Align2::LEFT_TOP)
-                                    .show(viewport_ctx, |ui| {
-                                        let shadow_idx = ui.painter().add(egui::Shape::Noop);
-                                        let resp = floating_surface_frame(
-                                            palette,
-                                            TOOLBAR_RADIUS,
-                                            egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
-                                        )
-                                        .show(ui, |ui| {
-                                            render_capture_bar_entries(
-                                                ui,
-                                                &bar_v_entries,
-                                                true,
-                                                &mut self.editor,
-                                                &mut self.editing,
-                                                &i18n,
-                                                palette,
-                                                &mut actions,
-                                            );
-                                        });
-                                        ui.painter().set(
-                                            shadow_idx,
-                                            contact_shadow_shape(
-                                                resp.response.rect,
-                                                TOOLBAR_RADIUS,
-                                                palette,
-                                            ),
-                                        );
-                                    });
-                                self.toolbar_v_measured =
-                                    Some((bar_v_key, tools.response.rect.size()));
-                            }
-                            if actions.open_studio {
-                                open_studio = true;
-                            }
-                            if actions.pin {
-                                pin = true;
-                            }
-                            if actions.copy {
-                                copy = true;
-                            }
-                            if actions.save {
-                                save = true;
-                            }
-                            if actions.close {
-                                close = true;
-                            }
-                            if let Some(act) = actions.edit_action {
-                                edit_action = Some(act);
-                            }
-                        }
-
-                        if self.editing
-                            && let Some(at) = self.editor.text_at
-                            && let Some(center_y) = self.editor.text_vertical_center(text_layout)
-                            && bounds.x <= at.0
-                            && at.0 < bounds.x + bounds.width as i32
-                            && bounds.y <= center_y
-                            && center_y < bounds.y + bounds.height as i32
-                        {
-                            self.editor.sync_text_origin(text_layout);
-                            let at = self.editor.text_at.unwrap_or(at);
-                            let font = self.editor.text_size() / scale;
-                            let ink = self.editor.color;
-                            let ink = Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
-                            let pos = egui::pos2(
-                                (at.0 - bounds.x) as f32 / scale,
-                                (at.1 - bounds.y) as f32 / scale,
-                            );
-                            if viewport_ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                            }) {
-                                self.editor.commit_text();
-                            } else {
-                                let out = studio::live_text_input(
-                                    viewport_ctx,
-                                    egui::Id::new(("text", index)),
-                                    pos,
-                                    egui::Rect::from_min_size(
-                                        egui::Pos2::ZERO,
-                                        egui::vec2(screen.0, screen.1),
-                                    ),
-                                    1.0 / scale,
-                                    &mut self.editor.text,
-                                    font,
-                                    ink,
-                                    palette.accent,
-                                    i18n.text_placeholder(),
-                                );
-                                if out.drag_delta_px != (0, 0) {
-                                    let min_x = bounds.x;
-                                    let max_x = bounds.x + (bounds.width as i32).saturating_sub(1);
-                                    let min_y = bounds.y;
-                                    let max_y = bounds.y + (bounds.height as i32).saturating_sub(1);
-                                    let clamped_dx = (at.0.saturating_add(out.drag_delta_px.0))
-                                        .clamp(min_x, max_x)
-                                        - at.0;
-                                    let clamped_dy = (center_y.saturating_add(out.drag_delta_px.1))
-                                        .clamp(min_y, max_y)
-                                        - center_y;
-                                    self.editor.translate_active_text(clamped_dx, clamped_dy);
-                                    viewport_ctx.request_repaint();
-                                }
-                                if self.editor.text_at.is_some()
-                                    && !out.dragging
-                                    && !egui::Popup::is_any_open(viewport_ctx)
-                                {
-                                    out.response.request_focus();
-                                }
-                            }
-                        }
-                    }
-                },
-            );
-                if index + 1 == monitor_count && let Some(timing) = &mut self.timing {
-                    timing.uploaded.get_or_insert_with(Instant::now);
-                }
-                if !*shown || *fitted_cursor != Some(want_precision_cursor) {
-                    if let Err(error) =
-                        crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
-                    {
-                        tracing::error!(%error, "overlay placement failed");
-                        close = true;
-                        self.native.error();
-                    } else {
-                        *fitted_cursor = Some(want_precision_cursor);
-                    }
-                }
-                if hwnd_bits.is_none() {
-                    *hwnd_bits = crate::native::attach_paste_shortcut_hook(&title, ctx);
-                }
-                if self.timing.is_some() && !close && !crate::native::reveal_overlay(&title, !*shown) {
-                    all_visible = false;
-                }
-                if !*shown {
-                    *shown = true;
-                    ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
-                    if index == 0 {
-                        ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Focus);
-                    }
-                    ctx.request_repaint();
-                }
-            }
-            self.perf.painted(ctx);
-            if let Some(timing) = &mut self.timing {
-                if all_visible && !close {
-                    let bytes = self.raw_frames.iter().map(|f| f.bgra.len()).sum();
-                    self.perf.visible(self.timing.take().unwrap(), self.overlay.len(), bytes, self.windows.len());
-                } else if timing.received.elapsed() < Duration::from_secs(2) {
-                    ctx.request_repaint_after(Duration::from_millis(8));
-                } else {
-                    self.timing = None;
-                    tracing::error!("overlay visibility timeout");
-                }
-            }
-        }
-
-        if open_studio {
-            self.open_selection_in_editor(ctx);
-        } else if pin {
-            self.pin_selection(ctx);
-        } else if let Some(target) =
-            Export::targets(copy, save || (copy && self.config.copy_and_save))
-        {
-            self.export_selection(target);
-        } else if close {
-            self.cancel();
-            ctx.request_repaint();
-        } else if let Some(action) = edit_action {
-            match action {
-                EditAction::Undo => self.editor.undo(),
-                EditAction::Redo => self.editor.redo(),
-                EditAction::DeleteSelected => {
-                    self.editor.delete_selected();
-                }
-                EditAction::CopySelected => {
-                    self.editor.copy_selected();
-                }
-                EditAction::PasteCopied => {
-                    if self.editor.paste_copied_in(self.selection) {
-                        self.editing = true;
-                    }
-                }
-            }
-            ctx.request_repaint();
-        }
-        if self.focus_main && self.settings {
-            ctx.request_repaint();
-        }
-
+    fn update_idle_state(&mut self, ctx: &egui::Context) {
         let is_tray_idle = !self.settings
             && self.overlay.is_empty()
             && self.pins.is_empty()
+            && self.countdown.is_none()
+            && self.scroll_live.is_none()
             && !self.pending
             && !self.work_pending()
-            && !self.album.loading
+            && self.album.jobs() == 0
             && !matches!(
                 self.updater,
                 Updater::Checking(_) | Updater::Downloading(_, _, _)
@@ -3275,6 +3036,1418 @@ impl eframe::App for App {
             }
         }
     }
+
+    fn capture_input(&mut self) -> CaptureInput {
+        let cursor_phys = crate::native::cursor_pos();
+        let free = crate::native::free_selection();
+        let pointer = cursor_phys.map(|pt| (pt, free));
+        let changed = self.last_pointer != pointer;
+        self.last_pointer = pointer;
+        let cached_win = cursor_phys.and_then(|pt| crate::native::window_at(&self.windows, pt));
+
+        let mut targets_x = Vec::with_capacity(self.overlay.len() * 2 + 2);
+        let mut targets_y = Vec::with_capacity(self.overlay.len() * 2 + 2);
+        if !free {
+            for ov in &self.overlay {
+                targets_x.push(ov.bounds.x);
+                targets_x.push(ov.bounds.x + ov.bounds.width as i32);
+                targets_y.push(ov.bounds.y);
+                targets_y.push(ov.bounds.y + ov.bounds.height as i32);
+            }
+        }
+        if !free && let Some(win) = cached_win {
+            targets_x.push(win.x);
+            targets_x.push(win.x + win.width as i32);
+            targets_y.push(win.y);
+            targets_y.push(win.y + win.height as i32);
+        }
+
+        let clip_selection = |selection| {
+            clip_capture_selection(selection, self.raw_frames.iter().map(|frame| frame.bounds))
+        };
+        let window = cached_win
+            .and_then(clip_selection)
+            .filter(|r| r.width >= 8 && r.height >= 8);
+
+        CaptureInput {
+            cursor_phys,
+            changed,
+            window,
+            targets_x,
+            targets_y,
+        }
+    }
+
+    fn capture_viewports(&mut self, ctx: &egui::Context) {
+        if self.idle_power_mode {
+            self.idle_power_mode = false;
+            crate::native::set_idle_power_mode(false);
+        }
+        let input = self.capture_input();
+        let mut actions = ToolbarActions::default();
+        let toolbar_monitor = self
+            .selection
+            .filter(|s| s.width >= 8 && s.height >= 8)
+            .and_then(|sel| {
+                select_toolbar_monitor(&self.overlay, sel, self.config.capture_toolbar.corner)
+            });
+        let (bar_h_entries, bar_v_entries) =
+            build_capture_bar_entries(&self.config.capture_toolbar, self.editor.selected.is_some());
+
+        let bars = CaptureBars {
+            monitor: toolbar_monitor,
+            horizontal: bar_h_entries,
+            vertical: bar_v_entries,
+        };
+        let mut all_visible = true;
+        let monitor_count = self.overlay.len();
+
+        for index in 0..monitor_count {
+            let bounds = &self.overlay[index].bounds;
+            let title = format!("xscreen · Display {} · Capture", index + 1);
+            let scale = crate::native::monitor_scale(*bounds);
+            let mut want_precision_cursor = false;
+
+            let display = Display {
+                index,
+                bounds: *bounds,
+                scale,
+            };
+            let native_paste = self.overlay[index]
+                .hwnd_bits
+                .is_some_and(crate::native::take_paste_shortcut_for_hwnd);
+            ctx.show_viewport_immediate(
+                overlay_id(index),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_decorations(false)
+                    .with_transparent(false)
+                    .with_resizable(false)
+                    .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale])
+                    .with_inner_size([
+                        (bounds.width as f32 + OVERLAY_BLEED) / scale,
+                        (bounds.height as f32 + OVERLAY_BLEED) / scale,
+                    ])
+                    .with_taskbar(false)
+                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                    .with_visible(false),
+                |viewport_ctx, _| {
+                    want_precision_cursor = self.capture_display(
+                        viewport_ctx,
+                        display,
+                        &input,
+                        &bars,
+                        native_paste,
+                        &mut actions,
+                    );
+                },
+            );
+
+            let Overlay {
+                shown,
+                fitted_cursor,
+                hwnd_bits,
+                bounds,
+                ..
+            } = &mut self.overlay[index];
+            if index + 1 == monitor_count
+                && let Some(timing) = &mut self.timing
+            {
+                timing.uploaded.get_or_insert_with(Instant::now);
+            }
+            if !*shown || *fitted_cursor != Some(want_precision_cursor) {
+                if let Err(error) =
+                    crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
+                {
+                    tracing::error!(%error, "overlay placement failed");
+                    actions.close = true;
+                    self.native.error();
+                } else {
+                    *fitted_cursor = Some(want_precision_cursor);
+                }
+            }
+            if hwnd_bits.is_none() {
+                *hwnd_bits = crate::native::attach_paste_shortcut_hook(&title, ctx);
+            }
+            if self.timing.is_some()
+                && !actions.close
+                && !crate::native::reveal_overlay(&title, !*shown)
+            {
+                all_visible = false;
+            }
+            if !*shown {
+                *shown = true;
+                ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Visible(true));
+                if index == 0 {
+                    ctx.send_viewport_cmd_to(overlay_id(index), ViewportCommand::Focus);
+                }
+                ctx.request_repaint();
+            }
+        }
+        self.perf.painted(ctx);
+        if let Some(timing) = &mut self.timing {
+            if all_visible && !actions.close {
+                let bytes = self.raw_frames.iter().map(|f| f.bgra.len()).sum();
+                self.perf.visible(
+                    self.timing.take().unwrap(),
+                    self.overlay.len(),
+                    bytes,
+                    self.windows.len(),
+                );
+            } else if timing.received.elapsed() < Duration::from_secs(2) {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            } else {
+                self.timing = None;
+                tracing::error!("overlay visibility timeout");
+            }
+        }
+
+        self.apply_capture_actions(ctx, actions);
+    }
+
+    fn apply_capture_actions(&mut self, ctx: &egui::Context, actions: ToolbarActions) {
+        let ToolbarActions {
+            open_studio,
+            pin,
+            copy,
+            save,
+            close,
+            edit_action,
+        } = actions;
+        if open_studio {
+            self.open_selection_in_editor(ctx);
+        } else if pin {
+            self.pin_selection(ctx);
+        } else if let Some(target) =
+            Export::targets(copy, save || (copy && self.config.copy_and_save))
+        {
+            self.export_selection(target);
+        } else if close {
+            self.cancel();
+            ctx.request_repaint();
+        } else if let Some(action) = edit_action {
+            match action {
+                EditAction::Undo => self.editor.undo(),
+                EditAction::Redo => self.editor.redo(),
+                EditAction::DeleteSelected => {
+                    self.editor.delete_selected();
+                }
+                EditAction::CopySelected => {
+                    self.editor.copy_selected();
+                }
+                EditAction::PasteCopied => {
+                    if self.editor.paste_copied_in(self.selection) {
+                        self.editing = true;
+                    }
+                }
+                EditAction::SelectAll => {
+                    if self.editor.select_all() {
+                        self.editing = true;
+                    }
+                }
+                EditAction::Group => {
+                    self.editor.group_selected();
+                }
+                EditAction::Ungroup => {
+                    self.editor.ungroup_selected();
+                }
+                EditAction::ToggleLock => {
+                    self.editor.toggle_lock_selected();
+                }
+                EditAction::LayerOrder(order) => {
+                    self.editor.reorder_selected(order);
+                }
+                EditAction::Nudge(dx, dy) => {
+                    self.editor.nudge_selected(dx, dy);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn capture_display(
+        &mut self,
+        viewport_ctx: &egui::Context,
+        display: Display,
+        input: &CaptureInput,
+        bars: &CaptureBars,
+        native_paste: bool,
+        actions: &mut ToolbarActions,
+    ) -> bool {
+        let index = display.index;
+        let bounds = &display.bounds;
+        let scale = display.scale;
+        let applied_theme = &mut self.overlay[index].applied_theme;
+        self.perf.input(viewport_ctx);
+        let text_layout = edit::TextLayout {
+            ctx: viewport_ctx,
+            px_to_ui: 1.0 / scale,
+        };
+        let popup_was_open = egui::Popup::is_any_open(viewport_ctx);
+        let palette = capture_palette(self.config.light_theme);
+        if *applied_theme != Some(self.config.light_theme) {
+            viewport_ctx.set_visuals(capture_visuals(palette));
+            viewport_ctx.style_mut(|style| {
+                style.spacing.button_padding = egui::vec2(6.0, 3.0);
+                style.spacing.interact_size.y = CAPTURE_ROW_H;
+                style.spacing.item_spacing = egui::vec2(4.0, 4.0);
+            });
+            *applied_theme = Some(self.config.light_theme);
+        }
+
+        self.capture_shortcuts(viewport_ctx, native_paste, popup_was_open, actions);
+        let hover = self.capture_pointer(viewport_ctx, display, input, popup_was_open, actions);
+        let blurs = &mut self.overlay[index].blurs;
+        if let Some(raw_frame) = self.raw_frames.get(index) {
+            blurs.sync(viewport_ctx, *bounds, &raw_frame.bgra, &self.editor, true);
+        }
+
+        let alt = hover.alt;
+        let window = input.window;
+        let active_selection = match self.drag {
+            DragState::Creating { preview, .. } => preview.or(self.selection),
+            DragState::Idle if alt => window.or(self.selection),
+            _ => self.selection,
+        };
+
+        let bar_h_entries = &bars.horizontal;
+        let bar_v_entries = &bars.vertical;
+        let bar_h_key = bar_entries_key(bar_h_entries);
+        let bar_v_key = bar_entries_key(bar_v_entries);
+        let toolbar_layout =
+            if matches!(self.drag, DragState::Idle) && !alt && bars.monitor == Some(index) {
+                self.perf.toolbar();
+                self.selection
+                    .filter(|s| s.width >= 8 && s.height >= 8)
+                    .map(|sel| {
+                        let local = (
+                            (sel.x - bounds.x) as f32 / scale,
+                            (sel.y - bounds.y) as f32 / scale,
+                            sel.width as f32 / scale,
+                            sel.height as f32 / scale,
+                        );
+                        let screen = (bounds.width as f32 / scale, bounds.height as f32 / scale);
+                        let h_size = (!bar_h_entries.is_empty()).then(|| {
+                            self.toolbar_h_measured
+                                .filter(|(k, _)| *k == bar_h_key)
+                                .map(|(_, sz)| (sz.x, sz.y))
+                                .unwrap_or_else(|| estimate_bar_size(bar_h_entries, false))
+                        });
+                        let v_size = (!bar_v_entries.is_empty()).then(|| {
+                            self.toolbar_v_measured
+                                .filter(|(k, _)| *k == bar_v_key)
+                                .map(|(_, sz)| (sz.x, sz.y))
+                                .unwrap_or_else(|| estimate_bar_size(bar_v_entries, true))
+                        });
+                        compute_capture_bars_layout(
+                            local,
+                            screen,
+                            self.config.capture_toolbar.corner,
+                            h_size,
+                            v_size,
+                            8.0,
+                        )
+                    })
+            } else {
+                None
+            };
+        let mut toolbar_rects = Vec::with_capacity(2);
+        if let Some(layout) = toolbar_layout {
+            if let Some(r) = layout.horizontal {
+                toolbar_rects.push(r);
+            }
+            if let Some(r) = layout.vertical {
+                toolbar_rects.push(r);
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(viewport_ctx, |ui| {
+                self.paint_capture(
+                    ui,
+                    display,
+                    &hover,
+                    active_selection,
+                    &toolbar_rects,
+                    palette,
+                );
+            });
+        let i18n = Strings::new(self.config.lang);
+        if matches!(self.drag, DragState::Idle)
+            && self
+                .selection
+                .is_some_and(|s| s.width >= 8 && s.height >= 8)
+        {
+            let screen = (bounds.width as f32 / scale, bounds.height as f32 / scale);
+            if let Some(layout) = toolbar_layout {
+                for (vertical, rect, entries, key, measured) in [
+                    (
+                        false,
+                        layout.horizontal,
+                        bar_h_entries,
+                        bar_h_key,
+                        &mut self.toolbar_h_measured,
+                    ),
+                    (
+                        true,
+                        layout.vertical,
+                        bar_v_entries,
+                        bar_v_key,
+                        &mut self.toolbar_v_measured,
+                    ),
+                ] {
+                    let Some(rect) = rect else { continue };
+                    let id = if vertical { "tools_v" } else { "tools_h" };
+                    let tools = egui::Area::new(egui::Id::new((id, index)))
+                        .order(egui::Order::Foreground)
+                        .movable(false)
+                        .fixed_pos(rect.min)
+                        .pivot(egui::Align2::LEFT_TOP)
+                        .show(viewport_ctx, |ui| {
+                            let shadow_idx = ui.painter().add(egui::Shape::Noop);
+                            let resp = floating_surface_frame(
+                                palette,
+                                TOOLBAR_RADIUS,
+                                egui::vec2(TOOLBAR_PAD, TOOLBAR_PAD),
+                            )
+                            .show(ui, |ui| {
+                                render_capture_bar_entries(
+                                    ui,
+                                    entries,
+                                    vertical,
+                                    &mut self.editor,
+                                    &mut self.editing,
+                                    &i18n,
+                                    palette,
+                                    actions,
+                                );
+                            });
+                            ui.painter().set(
+                                shadow_idx,
+                                contact_shadow_shape(resp.response.rect, TOOLBAR_RADIUS, palette),
+                            );
+                        });
+
+                    *measured = Some((key, tools.response.rect.size()));
+                }
+            }
+            if self.editing
+                && let Some(at) = self.editor.text_at
+                && let Some(center_y) = self.editor.text_vertical_center(text_layout)
+                && bounds.x <= at.0
+                && at.0 < bounds.x + bounds.width as i32
+                && bounds.y <= center_y
+                && center_y < bounds.y + bounds.height as i32
+            {
+                self.editor.sync_text_origin(text_layout);
+                let at = self.editor.text_at.unwrap_or(at);
+                let font = self.editor.text_size() / scale;
+                let ink = self.editor.color;
+                let ink = Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, ink.a);
+                let pos = display.view().screen(at);
+                if viewport_ctx
+                    .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+                {
+                    self.editor.commit_text();
+                } else {
+                    let out = studio::live_text_input(
+                        viewport_ctx,
+                        egui::Id::new(("text", index)),
+                        pos,
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen.0, screen.1)),
+                        1.0 / scale,
+                        &mut self.editor.text,
+                        font,
+                        ink,
+                        palette.accent,
+                        i18n.text_placeholder(),
+                    );
+                    if out.drag_delta_px != (0, 0) {
+                        let min_x = bounds.x;
+                        let max_x = bounds.x + (bounds.width as i32).saturating_sub(1);
+                        let min_y = bounds.y;
+                        let max_y = bounds.y + (bounds.height as i32).saturating_sub(1);
+                        let clamped_dx =
+                            (at.0.saturating_add(out.drag_delta_px.0)).clamp(min_x, max_x) - at.0;
+                        let clamped_dy = (center_y.saturating_add(out.drag_delta_px.1))
+                            .clamp(min_y, max_y)
+                            - center_y;
+                        self.editor.translate_active_text(clamped_dx, clamped_dy);
+                        viewport_ctx.request_repaint();
+                    }
+                    if self.editor.text_at.is_some()
+                        && !out.dragging
+                        && !egui::Popup::is_any_open(viewport_ctx)
+                    {
+                        out.response.request_focus();
+                    }
+                }
+            }
+        }
+
+        hover.precision
+    }
+
+    fn capture_shortcuts(
+        &mut self,
+        viewport_ctx: &egui::Context,
+        native_paste: bool,
+        popup_was_open: bool,
+        actions: &mut ToolbarActions,
+    ) {
+        let focused = viewport_ctx.input(|i| i.focused);
+        if viewport_ctx.input(|i| i.viewport().close_requested()) {
+            actions.close = true;
+        }
+        if focused && !popup_was_open && viewport_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.editor.text_at.is_some() {
+                self.editor.commit_text();
+                self.editing = false;
+            } else if self.editor.draft.is_some() {
+                self.editor.cancel_draft();
+                self.editing = false;
+            } else if self.editor.selected.is_some() {
+                self.editor.select_shape_index(None);
+            } else if self.editing {
+                self.editing = false;
+            } else {
+                actions.close = true;
+            }
+        }
+        if focused
+            && !popup_was_open
+            && self.editor.text_at.is_none()
+            && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            if self.editor.selection_count() == 1
+                && let Some(sel_idx) = self.editor.selected
+                && !self.editor.is_locked(sel_idx)
+                && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+            {
+                self.editor.begin_edit_existing_text(sel_idx);
+            } else {
+                actions.copy = true;
+            }
+        }
+        if focused && self.editor.text_at.is_none() {
+            if self.editor.selection_count() == 1
+                && let Some(sel_idx) = self.editor.selected
+                && !self.editor.is_locked(sel_idx)
+                && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                && viewport_ctx.input(|i| i.key_pressed(egui::Key::F2))
+            {
+                self.editor.begin_edit_existing_text(sel_idx);
+            }
+            if !popup_was_open
+                && !egui::Popup::is_any_open(viewport_ctx)
+                && viewport_ctx.input(|i| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                        || (i.modifiers.command
+                            && !i.modifiers.shift
+                            && i.key_pressed(egui::Key::C))
+                })
+            {
+                if self.editor.selected.is_some() {
+                    actions.edit_action = Some(EditAction::CopySelected);
+                } else if self
+                    .selection
+                    .is_some_and(|s| s.width >= 8 && s.height >= 8)
+                {
+                    actions.copy = true;
+                }
+            }
+            if !popup_was_open
+                && !egui::Popup::is_any_open(viewport_ctx)
+                && (native_paste
+                    || viewport_ctx.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                            || (i.modifiers.command
+                                && !i.modifiers.shift
+                                && i.key_pressed(egui::Key::V))
+                    }))
+                && self.editor.has_copied_shape()
+            {
+                actions.edit_action = Some(EditAction::PasteCopied);
+            }
+            if viewport_ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                actions.save = true;
+                actions.copy |= viewport_ctx.input(|i| i.modifiers.shift);
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E))
+            {
+                actions.open_studio = true;
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P))
+            {
+                actions.pin = true;
+            }
+            if viewport_ctx
+                .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                && self.editor.selected.is_some()
+            {
+                actions.edit_action = Some(EditAction::DeleteSelected);
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::A))
+                && !self.editor.shapes.is_empty()
+            {
+                actions.edit_action = Some(EditAction::SelectAll);
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::G))
+            {
+                actions.edit_action = Some(EditAction::Ungroup);
+            } else if viewport_ctx
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::G))
+            {
+                actions.edit_action = Some(EditAction::Group);
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::L))
+                && self.editor.selection_count() > 0
+            {
+                actions.edit_action = Some(EditAction::ToggleLock);
+            }
+            if viewport_ctx.input(|i| {
+                i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::CloseBracket)
+            }) {
+                actions.edit_action = Some(EditAction::LayerOrder(edit::LayerOrder::Front));
+            } else if viewport_ctx.input(|i| {
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::CloseBracket)
+            }) {
+                actions.edit_action = Some(EditAction::LayerOrder(edit::LayerOrder::Forward));
+            }
+            if viewport_ctx.input(|i| {
+                i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::OpenBracket)
+            }) {
+                actions.edit_action = Some(EditAction::LayerOrder(edit::LayerOrder::Back));
+            } else if viewport_ctx.input(|i| {
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::OpenBracket)
+            }) {
+                actions.edit_action = Some(EditAction::LayerOrder(edit::LayerOrder::Backward));
+            }
+            if self.editor.selection_count() > 0 {
+                let step = if viewport_ctx.input(|i| i.modifiers.shift) {
+                    10
+                } else {
+                    1
+                };
+                let (mut dx, mut dy) = (0, 0);
+                if viewport_ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    dx -= step;
+                }
+                if viewport_ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    dx += step;
+                }
+                if viewport_ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    dy -= step;
+                }
+                if viewport_ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    dy += step;
+                }
+                if (dx, dy) != (0, 0) {
+                    actions.edit_action = Some(EditAction::Nudge(dx, dy));
+                }
+            }
+            if viewport_ctx
+                .input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift)
+            {
+                actions.edit_action = Some(EditAction::Undo);
+            }
+            if self.editor.can_redo()
+                && viewport_ctx.input(|i| {
+                    i.modifiers.command
+                        && (i.key_pressed(egui::Key::Y)
+                            || (i.key_pressed(egui::Key::Z) && i.modifiers.shift))
+                })
+            {
+                actions.edit_action = Some(EditAction::Redo);
+            }
+        }
+
+        if native_paste
+            && !focused
+            && !popup_was_open
+            && !egui::Popup::is_any_open(viewport_ctx)
+            && self.editor.text_at.is_none()
+            && self.editor.has_copied_shape()
+        {
+            actions.edit_action = Some(EditAction::PasteCopied);
+        }
+    }
+
+    fn capture_pointer(
+        &mut self,
+        viewport_ctx: &egui::Context,
+        display: Display,
+        input: &CaptureInput,
+        popup_was_open: bool,
+        actions: &mut ToolbarActions,
+    ) -> CaptureHover {
+        let bounds = &display.bounds;
+        let scale = display.scale;
+        let cursor_phys = input.cursor_phys;
+        let window = input.window;
+        let changed = input.changed;
+        let mut want_precision_cursor = false;
+        let text_layout = edit::TextLayout {
+            ctx: viewport_ctx,
+            px_to_ui: 1.0 / scale,
+        };
+        let alt = viewport_ctx.input(|i| i.modifiers.alt);
+
+        let physical = |pos| display.view().document(pos);
+        let (press, release, shift) = viewport_ctx.input(|i| {
+            let release = edit::primary_event(i, false);
+            (
+                edit::primary_event(i, true).map(|e| physical(e.0)),
+                release.map(|e| physical(e.0)),
+                release.map_or(i.modifiers.shift, |e| e.1),
+            )
+        });
+        let hit_pos = press.or(cursor_phys);
+        let drag_pos = release.or(cursor_phys);
+        let ui_hit = capture_ui_hit(viewport_ctx, popup_was_open);
+        let primary_pressed = viewport_ctx.input(|i| i.pointer.primary_pressed());
+        let secondary_clicked = viewport_ctx.input(|i| i.pointer.secondary_clicked());
+        let primary_down = viewport_ctx.input(|i| i.pointer.primary_down());
+        let primary_released = viewport_ctx.input(|i| i.pointer.primary_released());
+        let scroll = viewport_ctx.input(|i| i.raw_scroll_delta.y);
+        let double_click = viewport_ctx.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        });
+
+        let is_cursor_on_this_monitor = if let Some((cx, cy)) = hit_pos {
+            bounds.x <= cx
+                && cx < bounds.x + bounds.width as i32
+                && bounds.y <= cy
+                && cy < bounds.y + bounds.height as i32
+        } else {
+            false
+        };
+
+        let mut hovered_obj_handle = None;
+
+        if is_cursor_on_this_monitor
+            && !ui_hit
+            && let Some((cx, cy)) = hit_pos
+        {
+            let hovered_sel_handle = self.selection.and_then(|s| hit_test_handle(s, cx, cy, 8));
+            let is_inside_sel = self.selection.is_some_and(|s| {
+                s.x <= cx && cx < s.x + s.width as i32 && s.y <= cy && cy < s.y + s.height as i32
+            });
+
+            // Right-click any drawn shape on overlay to select it immediately!
+            let hit_tol = (6.5 * scale).max(4.0);
+            let hovered_obj = if is_inside_sel
+                && (secondary_clicked
+                    || (self.editing
+                        && self.editor.tool == Tool::Select
+                        && self.overlay_shape_drag.is_none()))
+            {
+                self.editor.shapes.hit((cx, cy), hit_tol, text_layout)
+            } else {
+                None
+            };
+            if secondary_clicked
+                && is_inside_sel
+                && let Some(hit_idx) = hovered_obj
+            {
+                self.editor.commit_text();
+                self.editor.select_tool(Tool::Select);
+                if !self.editor.is_selected(hit_idx) {
+                    self.editor.select_shape_index(Some(hit_idx));
+                }
+                self.editing = true;
+            }
+
+            hovered_obj_handle = if self.editor.selection_count() == 1 {
+                self.editor
+                    .selected
+                    .filter(|&i| !self.editor.is_locked(i))
+                    .and_then(|i| self.editor.shapes.get(i))
+                    .and_then(|sh| {
+                        edit::hit_shape_handle(sh, (cx, cy), (8.0 * scale) as i32, text_layout)
+                    })
+            } else {
+                None
+            };
+
+            if let Some(oh) = hovered_obj_handle {
+                viewport_ctx.set_cursor_icon(studio::cursor_for_shape_handle(oh));
+            } else if let Some(handle) = hovered_sel_handle {
+                viewport_ctx.set_cursor_icon(cursor_for_handle(handle));
+            } else if self.editing {
+                if self.editor.tool == Tool::Select {
+                    viewport_ctx.set_cursor_icon(
+                        if hovered_obj.is_some() || self.overlay_shape_drag.is_some() {
+                            egui::CursorIcon::Move
+                        } else {
+                            egui::CursorIcon::Default
+                        },
+                    );
+                } else if self.editor.tool == Tool::Text {
+                    viewport_ctx.set_cursor_icon(if self.overlay_shape_drag.is_some() {
+                        egui::CursorIcon::Move
+                    } else {
+                        egui::CursorIcon::Text
+                    });
+                } else {
+                    viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    want_precision_cursor = true;
+                }
+            } else if is_inside_sel
+                && matches!(self.drag, DragState::Idle | DragState::Moving { .. })
+            {
+                viewport_ctx.set_cursor_icon(egui::CursorIcon::Move);
+            } else {
+                viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                want_precision_cursor = true;
+            }
+
+            if primary_pressed {
+                if let Some(handle) = hovered_obj_handle {
+                    self.overlay_shape_drag = ShapeDrag::handle(&mut self.editor, handle, (cx, cy));
+                } else if let Some(handle) = hovered_sel_handle {
+                    if let Some(origin) = self.selection {
+                        self.editor.commit_text();
+                        self.editing = false;
+                        self.drag = DragState::Resizing {
+                            handle,
+                            start_mouse: (cx, cy),
+                            origin,
+                        };
+                    }
+                } else if self.editing && is_inside_sel {
+                    self.overlay_shape_drag = ShapeDrag::press(
+                        &mut self.editor,
+                        (cx, cy),
+                        true,
+                        hovered_obj,
+                        text_layout,
+                        shift,
+                    );
+                } else if alt {
+                    if let Some(win) = window {
+                        self.selection = Some(win);
+                        self.drag = DragState::Idle;
+                        self.editing = false;
+                    }
+                } else if is_inside_sel {
+                    self.drag = DragState::Moving {
+                        start_mouse: (cx, cy),
+                        origin: self.selection.unwrap(),
+                    };
+                } else {
+                    self.drag = DragState::Creating {
+                        start: input.snap((cx, cy)),
+                        start_cursor: (cx, cy),
+                        preview: None,
+                    };
+                }
+            }
+
+            // Double-click fires on pointer release in egui, so handle it outside primary_pressed!
+            if double_click && is_inside_sel && self.editor.text_at.is_none() {
+                if self.editing {
+                    if let Some(idx) = edit::hit_text(&self.editor.shapes, (cx, cy), text_layout) {
+                        self.editor.finish_drag();
+                        self.overlay_shape_drag = None;
+                        self.editor.begin_edit_existing_text(idx);
+                    }
+                } else if hovered_sel_handle.is_none() && matches!(self.drag, DragState::Idle) {
+                    actions.copy = true;
+                }
+            }
+        }
+
+        let drag_input = primary_released || (primary_down && (changed || primary_pressed));
+        if self.editing && drag_input && self.editor.draft.is_some() {
+            if let Some(pt) = drag_pos {
+                self.editor.update_draft(pt, shift, primary_released);
+            }
+            viewport_ctx.request_repaint();
+        }
+
+        if drag_input
+            && let Some(sd) = &mut self.overlay_shape_drag
+            && let Some((cx, cy)) = drag_pos
+        {
+            sd.update(&mut self.editor, (cx, cy), text_layout, shift);
+            if matches!(sd, ShapeDrag::Rotating { .. }) {
+                viewport_ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            viewport_ctx.request_repaint();
+        }
+
+        if primary_released && let Some(finished) = self.overlay_shape_drag.take() {
+            finished.finish(&mut self.editor, self.editing);
+        }
+
+        if self.editing
+            && is_cursor_on_this_monitor
+            && !popup_was_open
+            && !egui::Popup::is_any_open(viewport_ctx)
+            && (!ui_hit || self.editor.text_at.is_some())
+            && adjust_capture_size_from_scroll(&mut self.editor, scroll)
+        {
+            viewport_ctx.request_repaint();
+        }
+
+        self.update_selection_drag(viewport_ctx, input, drag_pos, drag_input, primary_released);
+        if primary_released && self.editor.draft.is_some() {
+            self.editor.commit();
+            viewport_ctx.request_repaint();
+        }
+        let hovered_handle = if !alt
+            && self.editor.text_at.is_none()
+            && matches!(self.drag, DragState::Idle)
+            && is_cursor_on_this_monitor
+            && !ui_hit
+        {
+            cursor_phys
+                .and_then(|(cx, cy)| self.selection.and_then(|s| hit_test_handle(s, cx, cy, 8)))
+        } else {
+            None
+        };
+
+        CaptureHover {
+            alt,
+            cursor: cursor_phys.filter(|_| is_cursor_on_this_monitor && !ui_hit),
+            handle: hovered_handle,
+            shape_handle: hovered_obj_handle,
+            precision: want_precision_cursor,
+        }
+    }
+
+    fn update_selection_drag(
+        &mut self,
+        viewport_ctx: &egui::Context,
+        input: &CaptureInput,
+        drag_pos: Option<(i32, i32)>,
+        drag_input: bool,
+        primary_released: bool,
+    ) {
+        let targets_x = &input.targets_x;
+        let targets_y = &input.targets_y;
+        let clip_selection = |selection| {
+            clip_capture_selection(selection, self.raw_frames.iter().map(|frame| frame.bounds))
+        };
+        if drag_input
+            && let DragState::Creating {
+                start,
+                start_cursor,
+                preview,
+            } = &mut self.drag
+        {
+            if let Some(cursor) = drag_pos {
+                // Snapping can change between press and release even if the mouse didn't move.
+                *preview = (cursor != *start_cursor)
+                    .then(|| edit::norm_rect(*start, input.snap(cursor)))
+                    .and_then(clip_selection)
+                    .filter(|region| region.width >= 8 && region.height >= 8);
+            }
+            viewport_ctx.request_repaint();
+        } else if drag_input
+            && let Some((cx, cy)) = drag_pos
+            && !matches!(self.drag, DragState::Idle)
+            && !self.editing
+        {
+            viewport_ctx.request_repaint();
+            match self.drag {
+                DragState::Moving {
+                    start_mouse,
+                    origin,
+                } => {
+                    self.selection = clip_selection(Region {
+                        x: if cx == start_mouse.0 {
+                            origin.x
+                        } else {
+                            crate::native::snap_edge(
+                                origin.x + cx - start_mouse.0,
+                                origin.width,
+                                targets_x,
+                            )
+                        },
+                        y: if cy == start_mouse.1 {
+                            origin.y
+                        } else {
+                            crate::native::snap_edge(
+                                origin.y + cy - start_mouse.1,
+                                origin.height,
+                                targets_y,
+                            )
+                        },
+                        width: origin.width,
+                        height: origin.height,
+                    });
+                }
+                DragState::Resizing {
+                    handle,
+                    start_mouse,
+                    origin,
+                } => {
+                    let dx = cx - start_mouse.0;
+                    let dy = cy - start_mouse.1;
+                    let mut l = origin.x;
+                    let mut r = origin.x + origin.width as i32;
+                    let mut t = origin.y;
+                    let mut b = origin.y + origin.height as i32;
+                    match handle {
+                        Handle::TopLeft => {
+                            l += dx;
+                            t += dy;
+                        }
+                        Handle::Top => t += dy,
+                        Handle::TopRight => {
+                            r += dx;
+                            t += dy;
+                        }
+                        Handle::Right => r += dx,
+                        Handle::BottomRight => {
+                            r += dx;
+                            b += dy;
+                        }
+                        Handle::Bottom => b += dy,
+                        Handle::BottomLeft => {
+                            l += dx;
+                            b += dy;
+                        }
+                        Handle::Left => l += dx,
+                    }
+                    if l != origin.x {
+                        l = crate::native::snap_value(l, targets_x, 6);
+                    }
+                    if r != origin.x + origin.width as i32 {
+                        r = crate::native::snap_value(r, targets_x, 6);
+                    }
+                    if t != origin.y {
+                        t = crate::native::snap_value(t, targets_y, 6);
+                    }
+                    if b != origin.y + origin.height as i32 {
+                        b = crate::native::snap_value(b, targets_y, 6);
+                    }
+                    self.selection = clip_selection(edit::norm_rect((l, t), (r, b)));
+                }
+                DragState::Idle | DragState::Creating { .. } => {}
+            }
+        }
+        if primary_released && !matches!(self.drag, DragState::Idle) {
+            let mut start_scroll_region = None;
+            match self.drag {
+                DragState::Creating {
+                    preview: Some(region),
+                    ..
+                } => {
+                    if self.pending_scroll_select && region.width >= 32 && region.height >= 32 {
+                        start_scroll_region = Some(region);
+                    } else {
+                        self.selection = Some(region);
+                        self.editing = false;
+                    }
+                }
+                DragState::Creating { preview: None, .. } => {}
+                _ if self.selection.is_some_and(|s| s.width < 8 || s.height < 8) => {
+                    self.selection = None;
+                    self.editing = false;
+                }
+                _ => {}
+            }
+            self.drag = DragState::Idle;
+            if let Some(region) = start_scroll_region {
+                let first = Frame::compose(&self.raw_frames, region);
+                self.begin_scroll_live(region, first, viewport_ctx);
+            } else {
+                viewport_ctx.request_repaint();
+            }
+        }
+    }
+
+    fn paint_capture(
+        &mut self,
+        ui: &egui::Ui,
+        display: Display,
+        hover: &CaptureHover,
+        active_selection: Option<Region>,
+        toolbar_rects: &[egui::Rect],
+        palette: CapturePalette,
+    ) {
+        let index = display.index;
+        let bounds = &display.bounds;
+        let scale = display.scale;
+        let texture = &self.overlay[index].texture;
+        let blurs = &self.overlay[index].blurs;
+        let viewport_ctx = ui.ctx();
+        let alt = hover.alt;
+        let hovered_handle = hover.handle;
+        let hovered_obj_handle = hover.shape_handle;
+        let text_layout = edit::TextLayout {
+            ctx: viewport_ctx,
+            px_to_ui: 1.0 / scale,
+        };
+        viewport_ctx.style_mut(|style| style.visuals.panel_fill = Color32::TRANSPARENT);
+        let screen_rect = egui::Rect::from_min_size(
+            ui.max_rect().min,
+            egui::vec2(bounds.width as f32 / scale, bounds.height as f32 / scale),
+        );
+        if index == 0
+            && let Some(timing) = &mut self.timing
+        {
+            timing.mark_upload(ui.painter(), screen_rect);
+        }
+        ui.painter().image(
+            texture.id(),
+            screen_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        if index == 0
+            && let Some(banner) = &self.overlay_banner
+        {
+            let galley = ui.painter().layout_no_wrap(
+                banner.clone(),
+                egui::FontId::proportional(12.5),
+                Color32::WHITE,
+            );
+            let pad = egui::vec2(14.0, 7.0);
+            let sz = galley.size() + pad * 2.0;
+            let rect = egui::Rect::from_center_size(
+                egui::pos2(screen_rect.center().x, screen_rect.min.y + 28.0),
+                sz,
+            );
+            ui.painter()
+                .rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(20, 24, 32, 232));
+            ui.painter().rect_stroke(
+                rect,
+                7.0,
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                rect.center() - galley.size() * 0.5,
+                galley,
+                Color32::WHITE,
+            );
+        }
+
+        let drawn_badge_rect = self.paint_selection_mask(
+            ui,
+            display,
+            screen_rect,
+            active_selection,
+            toolbar_rects,
+            alt,
+        );
+        paint_shapes_view(
+            ui.painter(),
+            bounds,
+            egui::Pos2::ZERO,
+            1.0 / scale,
+            &self.editor,
+            blurs,
+            None,
+        );
+
+        if let Some(Shape::Blur { a, b, .. }) = &self.editor.draft
+            && let Some(r) = intersect(*bounds, edit::norm_rect(*a, *b))
+        {
+            let rect = egui::Rect::from_min_max(
+                display.view().screen((r.x, r.y)),
+                display
+                    .view()
+                    .screen((r.x + r.width as i32, r.y + r.height as i32)),
+            );
+            studio::paint_dashed_rect(ui.painter(), rect, palette.accent);
+        }
+
+        // Selected shape(s) dashed outline, circular resize handles, and Rotate knob!
+        if self.editor.text_at.is_none() && self.editor.selection_count() > 0 {
+            let sel = self.editor.selected_indices();
+            let rotating_angle = if sel.len() == 1 {
+                let sel_idx = sel[0];
+                matches!(
+                    self.overlay_shape_drag,
+                    Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
+                )
+                .then(|| self.editor.shapes.get(sel_idx).and_then(Shape::angle))
+                .flatten()
+            } else {
+                None
+            };
+            studio::paint_editor_selection(
+                ui.painter(),
+                &self.editor,
+                hovered_obj_handle,
+                rotating_angle,
+                palette.accent,
+                text_layout,
+                |pt| display.view().screen(pt),
+            );
+        }
+
+        if self.editing
+            && let Some((cx, cy)) = hover.cursor
+        {
+            let diameter = match self.editor.tool {
+                Tool::Text => self.editor.text_size() / scale,
+                Tool::Arrow
+                | Tool::Line
+                | Tool::Rect
+                | Tool::Ellipse
+                | Tool::Triangle
+                | Tool::Pen => self.editor.width / scale,
+                Tool::Marker => edit::MARKER_WIDTH / scale,
+                Tool::Number => self.editor.number_size / scale,
+                Tool::Select | Tool::Blur => 0.0,
+            };
+            if diameter > 0.0 {
+                let center = egui::pos2(
+                    (cx - bounds.x) as f32 / scale,
+                    (cy - bounds.y) as f32 / scale,
+                );
+                let radius = (diameter * 0.5).clamp(2.0, 64.0);
+                ui.painter().circle_stroke(
+                    center,
+                    radius + 1.0,
+                    egui::Stroke::new(1.5_f32, Color32::from_black_alpha(180)),
+                );
+                ui.painter().circle_stroke(
+                    center,
+                    radius,
+                    egui::Stroke::new(1.0_f32, Color32::WHITE),
+                );
+                ui.painter().circle_filled(center, 1.0, Color32::WHITE);
+            }
+        }
+
+        // Selection resize handles
+        if !alt
+            && self.editor.text_at.is_none()
+            && matches!(self.drag, DragState::Idle)
+            && let Some(sel) = self.selection
+        {
+            for (kind, hx, hy) in selection_handles(sel) {
+                if bounds.x <= hx
+                    && hx <= bounds.x + bounds.width as i32
+                    && bounds.y <= hy
+                    && hy <= bounds.y + bounds.height as i32
+                {
+                    let pt = egui::pos2(
+                        (hx - bounds.x) as f32 / scale,
+                        (hy - bounds.y) as f32 / scale,
+                    );
+                    let hot = hovered_handle == Some(kind);
+                    let r = if hot { 4.6 } else { 3.7 };
+                    ui.painter().circle_stroke(
+                        pt,
+                        r + 0.9,
+                        egui::Stroke::new(1.5_f32, Color32::from_black_alpha(155)),
+                    );
+                    ui.painter().circle_filled(pt, r, Color32::WHITE);
+                    ui.painter().circle_stroke(
+                        pt,
+                        r,
+                        egui::Stroke::new(
+                            if hot { 1.5_f32 } else { 1.0_f32 },
+                            if hot { palette.accent } else { HANDLE_INK },
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Optional compact pixel magnifier (opt-in from Settings)
+
+        if self.config.show_magnifier
+            && let Some((cx, cy)) = hover.cursor
+        {
+            let show_magnifier = match self.drag {
+                DragState::Creating { .. } | DragState::Resizing { .. } => true,
+                DragState::Idle => self.selection.is_none() && !alt,
+                _ => false,
+            };
+            if show_magnifier {
+                let px_x = cx - bounds.x;
+                let px_y = cy - bounds.y;
+                let rgb = self
+                    .raw_frames
+                    .iter()
+                    .find(|f| f.bounds == *bounds)
+                    .and_then(|f| {
+                        if px_x >= 0
+                            && px_x < bounds.width as i32
+                            && px_y >= 0
+                            && px_y < bounds.height as i32
+                        {
+                            let idx = (px_y as usize * bounds.width as usize + px_x as usize) * 4;
+                            Some((f.bgra[idx + 2], f.bgra[idx + 1], f.bgra[idx]))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((0, 0, 0));
+                paint_compact_magnifier(
+                    ui.painter(),
+                    texture.id(),
+                    *bounds,
+                    scale,
+                    (cx, cy),
+                    rgb,
+                    screen_rect,
+                    drawn_badge_rect,
+                    palette,
+                );
+            }
+        }
+    }
+
+    fn paint_selection_mask(
+        &self,
+        ui: &egui::Ui,
+        display: Display,
+        screen_rect: egui::Rect,
+        active_selection: Option<Region>,
+        toolbar_rects: &[egui::Rect],
+        alt: bool,
+    ) -> Option<egui::Rect> {
+        let palette = capture_palette(self.config.light_theme);
+        let view = display.view();
+        let intersection = active_selection
+            .and_then(|sel| intersect(display.bounds, sel))
+            .map(|r| {
+                egui::Rect::from_min_max(
+                    view.screen((r.x, r.y)),
+                    view.screen((r.x + r.width as i32, r.y + r.height as i32)),
+                )
+            });
+        let scrim_tint = Color32::from_rgba_unmultiplied(10, 12, 16, 148);
+        let mut drawn_badge_rect = None;
+        if let Some(local_rect) = intersection {
+            if local_rect.min.y > screen_rect.min.y {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        screen_rect.min,
+                        egui::pos2(screen_rect.max.x, local_rect.min.y),
+                    ),
+                    0.0,
+                    scrim_tint,
+                );
+            }
+            if local_rect.max.y < screen_rect.max.y {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(screen_rect.min.x, local_rect.max.y),
+                        screen_rect.max,
+                    ),
+                    0.0,
+                    scrim_tint,
+                );
+            }
+            if local_rect.min.x > screen_rect.min.x {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(screen_rect.min.x, local_rect.min.y),
+                        egui::pos2(local_rect.min.x, local_rect.max.y),
+                    ),
+                    0.0,
+                    scrim_tint,
+                );
+            }
+            if local_rect.max.x < screen_rect.max.x {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(local_rect.max.x, local_rect.min.y),
+                        egui::pos2(screen_rect.max.x, local_rect.max.y),
+                    ),
+                    0.0,
+                    scrim_tint,
+                );
+            }
+
+            let window_pick = alt && matches!(self.drag, DragState::Idle);
+            if window_pick {
+                ui.painter()
+                    .rect_filled(local_rect, 0.0, with_alpha(palette.accent, 22));
+                ui.painter().rect_stroke(
+                    local_rect.expand(0.5),
+                    0.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    egui::StrokeKind::Outside,
+                );
+                ui.painter().rect_stroke(
+                    local_rect,
+                    0.0,
+                    egui::Stroke::new(1.5_f32, Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().rect_stroke(
+                    local_rect.expand(0.5),
+                    0.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_black_alpha(115)),
+                    egui::StrokeKind::Outside,
+                );
+                ui.painter().rect_stroke(
+                    local_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 238)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            if let Some(sel) = active_selection.filter(|s| s.width >= 8 && s.height >= 8) {
+                let (badge_text, font, left_pad) = if window_pick {
+                    (
+                        crate::i18n::Strings::new(self.config.lang)
+                            .window_pick_badge(sel.width, sel.height),
+                        egui::FontId::proportional(11.5),
+                        16.0,
+                    )
+                } else {
+                    (
+                        format!("{} × {}", sel.width, sel.height),
+                        egui::FontId::monospace(11.5),
+                        8.0,
+                    )
+                };
+                let galley = ui.painter().layout_no_wrap(badge_text, font, palette.text);
+                let badge_size = galley.size() + egui::vec2(left_pad + 8.0, 6.0);
+                let badge_pos =
+                    dimension_badge_pos(local_rect, badge_size, screen_rect, toolbar_rects);
+                let badge_rect = egui::Rect::from_min_size(badge_pos, badge_size);
+                drawn_badge_rect = Some(badge_rect);
+                paint_floating_shadow(ui.painter(), badge_rect, 4, palette, true);
+                ui.painter().rect_filled(badge_rect, 4.0, palette.surface);
+                ui.painter().rect_stroke(
+                    badge_rect,
+                    4.0_f32,
+                    egui::Stroke::new(1.0_f32, palette.hairline),
+                    egui::StrokeKind::Inside,
+                );
+                if window_pick {
+                    ui.painter().circle_filled(
+                        egui::pos2(badge_rect.left() + 9.0, badge_rect.center().y),
+                        2.5,
+                        palette.accent,
+                    );
+                }
+                ui.painter().galley(
+                    badge_rect.min + egui::vec2(left_pad, 3.0),
+                    galley,
+                    palette.text,
+                );
+            }
+        } else {
+            ui.painter().rect_filled(screen_rect, 0.0, scrim_tint);
+        }
+
+        drawn_badge_rect
+    }
 }
 
 enum EditAction {
@@ -3283,6 +4456,12 @@ enum EditAction {
     DeleteSelected,
     CopySelected,
     PasteCopied,
+    SelectAll,
+    Group,
+    Ungroup,
+    ToggleLock,
+    LayerOrder(edit::LayerOrder),
+    Nudge(i32, i32),
 }
 
 #[derive(Default)]
@@ -3717,7 +4896,11 @@ fn render_capture_bar_entries(
                 BarEntry::Item(CaptureToolItem::Blur) => {
                     let mut blur_popup = false;
                     let selected = *editing && editor.tool == Tool::Blur;
-                    let tip = Tool::Blur.label_i18n(i18n);
+                    let tip = if selected && editor.blur == BlurKind::Redact {
+                        i18n.redact_tip()
+                    } else {
+                        Tool::Blur.label_i18n(i18n)
+                    };
                     let resp = tool_icon(ui, Tool::Blur, selected, true, tip, palette);
                     if resp.secondary_clicked() || (selected && resp.clicked()) {
                         blur_popup = true;
@@ -3734,8 +4917,14 @@ fn render_capture_bar_entries(
                         .show(|ui| {
                             ui.set_min_width(164.0);
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                            for kind in [BlurKind::Soft, BlurKind::Mosaic, BlurKind::Heavy] {
-                                if blur_option(ui, kind, editor.blur == kind, i18n, palette) {
+                            let current = editor
+                                .selected
+                                .and_then(|i| editor.shapes.get(i))
+                                .and_then(Shape::blur_kind)
+                                .unwrap_or(editor.blur);
+                            for kind in BlurKind::ALL {
+                                if blur_option(ui, kind, current == kind, i18n, palette) {
+                                    editor.commit_text();
                                     editor.select_blur(kind);
                                     *editing = true;
                                     ui.close();
@@ -4560,6 +5749,11 @@ fn blur_kind_icon(painter: &egui::Painter, c: egui::Pos2, kind: BlurKind, ink: C
         BlurKind::Soft => Glyph::BlurSoft,
         BlurKind::Mosaic => Glyph::BlurMosaic,
         BlurKind::Heavy => Glyph::BlurHeavy,
+        BlurKind::Redact => {
+            let bar = egui::Rect::from_center_size(c, egui::vec2(15.0, 9.0));
+            painter.rect_filled(bar, 1.0, ink);
+            return;
+        }
     };
     let rect = egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
     icons::paint_glyph(painter, rect, 15.0, glyph, ink);
@@ -4970,10 +6164,16 @@ fn capture_ui_hit(ctx: &egui::Context, popup_was_open: bool) -> bool {
     popup_was_open
         || egui::Popup::is_any_open(ctx)
         || ctx.dragged_id().is_some()
-        || ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
-            ctx.layer_id_at(pos)
-                .is_some_and(|layer| layer.order != egui::Order::Background)
-        })
+        || ctx
+            .input(|i| {
+                edit::primary_event(i, true)
+                    .map(|e| e.0)
+                    .or(i.pointer.interact_pos())
+            })
+            .is_some_and(|pos| {
+                ctx.layer_id_at(pos)
+                    .is_some_and(|layer| layer.order != egui::Order::Background)
+            })
 }
 
 pub(crate) fn intersect(frame: Region, selection: Region) -> Option<Region> {
@@ -5022,11 +6222,36 @@ pub(super) fn paint_shapes_view(
     px_to_ui: f32,
     editor: &Editor,
     blurs: &crate::blur::Cache,
+    checker_light: Option<bool>,
 ) {
+    let paint = |shape: &Shape, patch: Option<&egui::TextureHandle>| {
+        // A blur patch already contains the composited layers below it. Replace
+        // the area on the same checkerboard instead of blending those layers twice.
+        if let Some(light) = checker_light
+            && patch.is_some()
+            && let Shape::Blur { a, b, .. } = shape
+            && let Some(r) = intersect(*bounds, edit::norm_rect(*a, *b))
+        {
+            let min = map_view(bounds, origin_ui, px_to_ui, (r.x, r.y));
+            let size = egui::vec2(r.width as f32, r.height as f32) * px_to_ui;
+            let clip = egui::Rect::from_min_size(min, size).intersect(painter.clip_rect());
+            if clip.is_positive() {
+                studio::paint_checkerboard(
+                    &painter.with_clip_rect(clip),
+                    painter.clip_rect(),
+                    light,
+                );
+            }
+        }
+        paint_shape_mapped(painter, bounds, origin_ui, px_to_ui, shape, patch);
+    };
     let shapes = &editor.shapes;
     let info = shapes.analysis();
     let mut blur_i = 0;
     for (idx, shape) in shapes.iter().enumerate() {
+        if shape.redaction().is_some() {
+            continue;
+        }
         let patch = if matches!(shape, Shape::Blur { .. }) {
             let tex = blurs.texture(blur_i);
             blur_i += 1;
@@ -5045,7 +6270,7 @@ pub(super) fn paint_shapes_view(
         if matches!(shape, Shape::Marker { .. }) {
             paint_marker_cached(painter, bounds, origin_ui, px_to_ui, shape, info.keys[idx], 1.0);
         } else {
-            paint_shape_mapped(painter, bounds, origin_ui, px_to_ui, shape, patch);
+            paint(shape, patch);
         }
     }
     let id = egui::Id::new("live-marker");
@@ -5066,24 +6291,27 @@ pub(super) fn paint_shapes_view(
         painter
             .ctx()
             .data_mut(|d| d.remove::<Arc<std::sync::Mutex<LiveMarker>>>(id));
-        if let Some(shape) = &editor.draft {
-            paint_shape_mapped(
-                painter,
-                bounds,
-                origin_ui,
-                px_to_ui,
-                shape,
-                blurs.draft_texture(),
-            );
+        if let Some(shape) = &editor.draft
+            && shape.redaction().is_none()
+        {
+            paint(shape, blurs.draft_texture());
         }
     }
-}
 
-fn to_local(bounds: &Region, scale: f32, p: (i32, i32)) -> egui::Pos2 {
-    egui::pos2(
-        (p.0 - bounds.x) as f32 / scale,
-        (p.1 - bounds.y) as f32 / scale,
-    )
+    // The same topmost, opaque rectangles as in the flattened output. No texture
+    // readback or image-sized allocation is needed while dragging a redaction.
+    let draft = editor
+        .draft
+        .as_ref()
+        .and_then(Shape::redaction)
+        .filter(|r| r.width >= 2 && r.height >= 2);
+    for area in info.redactions.iter().map(|&(_, r)| r).chain(draft) {
+        if let Some(r) = intersect(*bounds, area) {
+            let min = map_view(bounds, origin_ui, px_to_ui, (r.x, r.y));
+            let size = egui::vec2(r.width as f32, r.height as f32) * px_to_ui;
+            painter.rect_filled(egui::Rect::from_min_size(min, size), 0.0, Color32::BLACK);
+        }
+    }
 }
 
 fn map_view(bounds: &Region, origin_ui: egui::Pos2, px_to_ui: f32, p: (i32, i32)) -> egui::Pos2 {
@@ -5849,8 +7077,10 @@ mod tests {
             perf: Default::default(),
             settings: true,
             hotkey: None,
+            repeat_hotkey: Some(Hotkey::default_repeat()),
             draft: Hotkey::default(),
             recording_hotkey: false,
+            recording_target: HotkeyTarget::Capture,
             recording_modifiers: 0,
             recording_started_frame: 0,
             config: Config {
@@ -5863,6 +7093,7 @@ mod tests {
             folder_draft: String::new(),
             error: None,
             applying: false,
+            applying_repeat: false,
             toolbar_h_measured: None,
             toolbar_v_measured: None,
             page: Page::Album,
@@ -5889,6 +7120,13 @@ mod tests {
             dxgi_idle_evict_at: None,
             windows: Vec::new(),
             last_pointer: None,
+            recovery_available: false,
+            countdown: None,
+            pending_repeat_region: None,
+            overlay_banner: None,
+            pending_scroll_select: false,
+            scroll_live: None,
+            scroll_review: None,
         }
     }
 
@@ -5900,6 +7138,358 @@ mod tests {
             )),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn capture_and_studio_produce_identical_edits_at_different_scales() {
+        let capture_ctx = egui::Context::default();
+        let studio_ctx = egui::Context::default();
+        ui::install_fonts(&studio_ctx);
+        let mut app = stub_app();
+        app.page = Page::Editor;
+        app.studio
+            .load_raw_bgra(None, vec![255; 600 * 400 * 4], [600, 400], &studio_ctx);
+        app.studio.fit_mode = false;
+        app.studio.zoom = 1.25;
+        let display = Display {
+            index: 0,
+            bounds: Region {
+                x: -600,
+                y: -100,
+                width: 600,
+                height: 400,
+            },
+            scale: 1.5,
+        };
+        app.selection = Some(display.bounds);
+        app.editing = true;
+        let anchor = egui::pos2(450., 350.);
+        for _ in 0..2 {
+            let mut input = studio_raw_input();
+            input.events.push(egui::Event::PointerMoved(anchor));
+            let _ = studio_ctx.run(input, |ctx| ui::show(&mut app, ctx));
+        }
+        let (x, y) = app.studio.cursor_img_pos.unwrap();
+        for (tool, start, end) in [
+            (Tool::Rect, (0, 0), (80, 60)),
+            (Tool::Select, (80, 60), (92, 72)),
+            // Stay clear of the top-middle resize handle at both DPI scales.
+            (Tool::Select, (24, 0), (36, 16)),
+            (Tool::Pen, (-40, -40), (-20, -24)),
+            (Tool::Blur, (-60, -60), (40, 40)),
+        ] {
+            app.editor.select_tool(tool);
+            app.studio.editor.select_tool(tool);
+            for ((dx, dy), pressed) in [(start, true), (end, false)] {
+                let event = |pos| egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                };
+                let pt = (x + dx - 600, y + dy - 100);
+                let mut input = studio_raw_input();
+                input.events.push(event(egui::pos2(
+                    (x + dx) as f32 / 1.5,
+                    (y + dy) as f32 / 1.5,
+                )));
+                let _ = capture_ctx.run(input, |ctx| {
+                    app.capture_pointer(
+                        ctx,
+                        display,
+                        &CaptureInput {
+                            cursor_phys: Some(pt),
+                            changed: true,
+                            window: None,
+                            targets_x: vec![],
+                            targets_y: vec![],
+                        },
+                        false,
+                        &mut ToolbarActions::default(),
+                    );
+                });
+                let mut input = studio_raw_input();
+                input
+                    .events
+                    .push(event(anchor + egui::vec2(dx as f32, dy as f32) * 1.25));
+                let _ = studio_ctx.run(input, |ctx| ui::show(&mut app, ctx));
+            }
+            let mut normalized = app.editor.shapes.to_vec();
+            for shape in &mut normalized {
+                edit::translate_shape(shape, 600, 100);
+            }
+            assert_eq!(normalized.as_slice(), app.studio.editor.shapes.as_slice());
+            assert_eq!(app.editor.selected, app.studio.editor.selected);
+        }
+        assert!(
+            matches!(app.editor.shapes.as_slice(), [Shape::Rect { a, b, .. }, Shape::Pen { .. }, Shape::Blur { .. }]
+            if *a == (x - 600 + 12, y - 100 + 16) && *b == (x - 600 + 104, y - 100 + 88))
+        );
+    }
+
+    #[test]
+    fn redaction_can_be_selected_from_capture_and_compact_studio_controls() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.config.lang = crate::i18n::Lang::Tr;
+        app.page = Page::Editor;
+        app.studio
+            .load_raw_bgra(None, vec![255; 80 * 80 * 4], [80, 80], &ctx);
+        app.studio.editor.select_tool(Tool::Blur);
+        let button = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let mut bar = egui::Rect::NOTHING;
+        let mut frame = |studio: bool, events, bar: &mut egui::Rect| {
+            let mut input = studio_raw_input();
+            input.screen_rect.as_mut().unwrap().max.x = 680.0;
+            input.events = events;
+            ctx.run(input, |ctx| {
+                if studio {
+                    ui::show(&mut app, ctx);
+                } else {
+                    *bar = egui::Area::new(egui::Id::new("blur-menu"))
+                        .fixed_pos(egui::pos2(120., 80.))
+                        .movable(false)
+                        .show(ctx, |ui| {
+                            render_capture_bar_entries(
+                                ui,
+                                &[BarEntry::Item(CaptureToolItem::Blur)],
+                                false,
+                                &mut app.editor,
+                                &mut app.editing,
+                                &Strings::new(app.config.lang),
+                                capture_palette(false),
+                                &mut ToolbarActions::default(),
+                            );
+                        })
+                        .response
+                        .rect;
+                }
+            })
+        };
+        for studio in [false, true] {
+            frame(studio, vec![], &mut bar);
+            if !studio {
+                frame(false, vec![], &mut bar);
+                let pos = bar.center();
+                frame(false, vec![egui::Event::PointerMoved(pos)], &mut bar);
+                for down in [true, false] {
+                    let events = button(pos, egui::PointerButton::Secondary, down);
+                    frame(false, events, &mut bar);
+                }
+            }
+            frame(studio, vec![], &mut bar);
+            let output = frame(studio, vec![], &mut bar);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Karart" => {
+                        let rect = t.visual_bounding_rect();
+                        assert!(s.clip_rect.contains_rect(rect) && rect.right() <= 680.0);
+                        Some(rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Karart missing: studio={studio}"));
+            for down in [true, false] {
+                let events = button(pos, egui::PointerButton::Primary, down);
+                frame(studio, events, &mut bar);
+            }
+        }
+        assert!(app.editing);
+        assert_eq!(app.editor.tool, Tool::Blur);
+        assert_eq!(app.editor.blur, BlurKind::Redact);
+        assert_eq!(app.studio.editor.blur, BlurKind::Redact);
+    }
+
+    #[test]
+    fn redaction_survives_capture_transfer_and_png_copy_without_saving_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = stub_app();
+        app.config.save_dir = dir.path().to_string_lossy().into_owned();
+        assert!(!app.config.save_original);
+        let bounds = edit::norm_rect((-30, -5), (-10, 7));
+        app.selection = Some(bounds);
+        app.raw_frames = Arc::new(vec![Frame {
+            bounds,
+            bgra: [51, 102, 240, 0].repeat(20 * 12),
+        }]);
+        app.editor.select_blur(BlurKind::Redact);
+        app.editor.begin((-14, 5));
+        app.editor.update_draft((-35, -3), false, true);
+        let frame = app.selection_snapshot().unwrap().render();
+        for (i, pixel) in frame.bgra.as_chunks::<4>().0.iter().enumerate() {
+            let hidden = i % 20 < 16 && (2..10).contains(&(i / 20));
+            let expected = if hidden {
+                [0, 0, 0, 255]
+            } else {
+                [51, 102, 240, 255]
+            };
+            assert_eq!(*pixel, expected);
+        }
+        let mut copied = false;
+        let failed = Export::Copy.attempt(&frame, None, true, |png| {
+            let (decoded, size) = crate::png_image::decode_bytes(&png.unwrap()).unwrap();
+            assert_eq!(size, [20, 12]);
+            assert_eq!(decoded, frame.bgra);
+            copied = true;
+            Ok(())
+        });
+        assert!(copied && failed.is_none());
+        let ctx = egui::Context::default();
+        app.transfer_selection(&ctx);
+        assert!(!app.studio.saving && app.studio.source_path.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(app.studio.snapshot().unwrap().render().bgra, frame.bgra);
+        app.studio.editor.select_shape_index(Some(0));
+        app.studio.editor.select_blur(BlurKind::Mosaic);
+        assert_ne!(app.studio.snapshot().unwrap().render().bgra, frame.bgra);
+        app.studio.undo(&ctx);
+        assert_eq!(app.studio.snapshot().unwrap().render().bgra, frame.bgra);
+    }
+
+    #[test]
+    fn redaction_preview_covers_later_ink_at_zoom_without_filter_textures() {
+        let ctx = egui::Context::default();
+        let canvas = edit::norm_rect((-30, 0), (70, 80));
+        let mut editor = Editor::default();
+        let mut cache = crate::blur::Cache::default();
+        editor.select_blur(BlurKind::Redact);
+        editor.begin((-35, 12));
+        editor.update_draft((10, 42), false, false);
+        for committed in [false, true] {
+            if committed {
+                assert!(editor.commit());
+                editor.push(Shape::Line {
+                    a: (-25, 24),
+                    b: (20, 24),
+                    color: edit::Rgba::rgb(255, 255, 255),
+                    width: 4.0,
+                });
+            }
+            cache.sync(&ctx, canvas, &vec![255; 100 * 80 * 4], &editor, false);
+            assert!(cache.draft_texture().is_none() && cache.texture(0).is_none());
+            let output = ctx.run(studio_raw_input(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let origin = egui::pos2(20., 10.);
+                paint_shapes_view(&painter, &canvas, origin, 1.5, &editor, &cache, None);
+            });
+            let egui::Shape::Rect(rect) = &output.shapes.last().unwrap().shape else {
+                panic!("expected a topmost opaque mask");
+            };
+            assert_eq!(rect.fill, Color32::BLACK);
+            assert_eq!(
+                rect.rect,
+                egui::Rect::from_min_max(egui::pos2(20., 28.), egui::pos2(80., 73.))
+            );
+        }
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.5,
+        };
+        assert_eq!(editor.shapes.hit((-10, 24), 5.0, layout), Some(0));
+    }
+
+    #[test]
+    fn export_commits_live_text_exactly_once_on_both_surfaces() {
+        let mut app = stub_app();
+        let bounds = Region {
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 100,
+        };
+        let pixels = vec![255; 240 * 100 * 4];
+        app.selection = Some(bounds);
+        app.raw_frames = Arc::new(vec![Frame {
+            bounds,
+            bgra: pixels.clone(),
+        }]);
+        app.studio
+            .load_raw_bgra(None, pixels.clone(), [240, 100], &egui::Context::default());
+        for editor in [&mut app.editor, &mut app.studio.editor] {
+            editor.begin_text((12, 16));
+            editor.text = "İstanbul".into();
+        }
+        for _ in 0..2 {
+            let capture = app.selection_snapshot().unwrap();
+            let studio = app.studio.snapshot().unwrap();
+            assert!(
+                matches!(capture.shapes.as_slice(), [Shape::Text { text, .. }] if &**text == "İstanbul")
+            );
+            assert_eq!(capture.shapes.as_slice(), studio.shapes.as_slice());
+            let rendered = capture.render().bgra;
+            assert_ne!(rendered, pixels);
+            assert_eq!(rendered, studio.render().bgra);
+        }
+    }
+
+    #[test]
+    fn studio_uses_button_positions_even_if_the_pointer_moves_after_release() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.page = Page::Editor;
+        app.studio
+            .load_raw_bgra(None, vec![255; 600 * 400 * 4], [600, 400], &ctx);
+        app.studio.fit_mode = false;
+        app.studio.zoom = 1.0;
+        let frame = |app: &mut App, events| {
+            let mut input = studio_raw_input();
+            input.events = events;
+            let _ = ctx.run(input, |ctx| ui::show(app, ctx));
+        };
+        let start = egui::pos2(450.0, 350.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let moved = egui::Event::PointerMoved;
+        frame(&mut app, vec![moved(start)]);
+        frame(&mut app, vec![moved(start)]);
+        let (x, y) = app.studio.cursor_img_pos.unwrap();
+        for (tool, dx, dy) in [(Tool::Arrow, 4, 2), (Tool::Pen, 1, 0), (Tool::Rect, 40, 40)] {
+            app.studio.editor.select_shape_index(None);
+            app.studio.editor.select_tool(tool);
+            let end = start + egui::vec2(dx as f32, dy as f32);
+            frame(
+                &mut app,
+                vec![
+                    button(start, true),
+                    button(end, false),
+                    moved(end + egui::vec2(20., 20.)),
+                ],
+            );
+            match app.studio.editor.shapes.last().unwrap() {
+                Shape::Arrow { a, b, .. } | Shape::Rect { a, b, .. } => {
+                    assert_eq!((*a, *b), ((x, y), (x + dx, y + dy)));
+                }
+                Shape::Pen { points, .. } => assert_eq!(points.as_slice(), &[(x, y), (x + 1, y)]),
+                _ => panic!(),
+            }
+        }
+        let corner = start + egui::vec2(40., 40.);
+        frame(&mut app, vec![button(corner, true)]);
+        frame(
+            &mut app,
+            vec![button(corner + egui::vec2(12., 15.), false), moved(start)],
+        );
+        assert!(
+            matches!(app.studio.editor.shapes.last(), Some(Shape::Rect { b, .. }) if *b == (x + 52, y + 55))
+        );
     }
 
     #[test]
@@ -5942,6 +7532,7 @@ mod tests {
         if cfg!(debug_assertions) {
             panic!("run with --release");
         }
+        let startup = Instant::now();
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let mut app = stub_app();
@@ -5976,6 +7567,7 @@ mod tests {
             let cold = Instant::now();
             frame(start, None);
             let toolbar = cold.elapsed();
+            let first_frame = (round == 1).then(|| startup.elapsed().as_secs_f64() * 1000.0);
             frame(start, Some(true));
             let mut samples = Vec::new();
             let mut uploaded = 0;
@@ -6006,8 +7598,14 @@ mod tests {
             let slow = samples.iter().filter(|v| v.0 > 33.0).count();
             samples.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
             println!(
-                "round={round} n={n} toolbar={toolbar:?} interval p95={p95:.3}ms p99={p99:.3}ms over33={slow} upload_bytes={uploaded} cpu_frame_p95={:.3}ms",
-                samples[n * 95 / 100].1
+                "XSCREEN_BENCH {}",
+                serde_json::json!({
+                    "round": round, "n": n, "toolbar_ms": toolbar.as_secs_f64() * 1000.0,
+                    "studio_first_frame_ms": first_frame, "p95_ms": p95, "p99_ms": p99,
+                    "over_33ms": slow, "upload_bytes": uploaded,
+                    "cpu_frame_p95_ms": samples[n * 95 / 100].1,
+                    "peak_working_set_bytes": crate::perf::peak_working_set(),
+                })
             );
             app.studio.editor.undo();
         }
@@ -6105,7 +7703,7 @@ mod tests {
         assert_eq!(app.raw_frames[0].bgra, vec![42; 256]);
         assert_eq!(app.editor.shapes.len(), 1);
         assert!(
-            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if text == "unsaved")
+            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if &**text == "unsaved")
         );
 
         app.open_selection_in_editor(&ctx);
@@ -6113,7 +7711,7 @@ mod tests {
         studio_key_frame(&mut app, &ctx, egui::Key::Tab, true);
         studio_key_frame(&mut app, &ctx, egui::Key::Enter, true);
         assert!(app.selection.is_none());
-        assert_eq!(*app.studio.base_bgra, vec![42; 256]);
+        assert_eq!(*app.studio.base_bgra, [42, 42, 42, 255].repeat(64));
         assert!(matches!(
             app.studio.editor.shapes[0],
             Shape::Number { at: (2, 2), .. }
@@ -6140,6 +7738,7 @@ mod tests {
             while app.studio.saving {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
+                app.collect_image_jobs(&ctx);
                 let _ = ctx.run(studio_raw_input(), |ctx| ui::show(app, ctx));
             }
         };
@@ -6275,7 +7874,7 @@ mod tests {
         studio_key_frame(&mut app, &ctx, egui::Key::Escape, true);
         assert!(!app.quitting());
         assert!(
-            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if text == "unfinished")
+            matches!(&app.studio.editor.shapes[0], Shape::Text { text, .. } if &**text == "unfinished")
         );
         assert!(matches!(app.editor.shapes[0], Shape::Pen { .. }));
         assert!(app.selection.is_some());
@@ -6305,7 +7904,7 @@ mod tests {
             while app.studio.saving {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
-                let _ = ctx.run(studio_raw_input(), |ctx| ui::show(app, ctx));
+                app.collect_image_jobs(&ctx);
             }
         };
         save(&mut app);
@@ -6345,6 +7944,7 @@ mod tests {
         while app.studio.saving {
             assert!(app.advance_quit(&ctx) && Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
+            app.collect_image_jobs(&ctx);
             let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
         }
         assert!(app.studio.error.is_some() && app.advance_quit(&ctx));
@@ -6352,8 +7952,7 @@ mod tests {
         assert!(!app.quitting() && app.studio.is_modified());
 
         let (tx, rx) = mpsc::channel();
-        app.capture_exports
-            .push(thread::spawn(move || rx.recv().unwrap()));
+        app.capture_exports.push(rx);
         app.request_quit(&ctx);
         app.collect_exports(&ctx);
         assert!(app.advance_quit(&ctx) && app.work_pending());
@@ -6414,6 +8013,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             let out = ctx.run(raw_input.clone(), |ctx| {
+                app.collect_image_jobs(ctx);
                 ui::show(&mut app, ctx);
             });
             let delay = out
@@ -6526,7 +8126,7 @@ mod tests {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while app.album.preview.as_ref().is_some_and(|p| p.loading) {
                         assert!(Instant::now() < deadline);
-                        app.album.poll(&ctx, &s);
+                        app.album.poll(&ctx, &s, true);
                         thread::yield_now();
                     }
                     render(&mut app, vec![]);
@@ -6795,7 +8395,7 @@ mod tests {
                         ctx,
                         px_to_ui: 1.0 / scale,
                     },
-                    |pt| to_local(&bounds, scale, pt),
+                    |pt| map_view(&bounds, egui::Pos2::ZERO, 1.0 / scale, pt),
                 );
             });
             let glyphs = out
@@ -6930,6 +8530,78 @@ mod tests {
                 modifiers: 6,
                 key: 0x53,
             }
+        );
+    }
+
+    #[test]
+    fn automatic_update_checks_are_opt_in_even_after_the_interval() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        assert!(!app.config.auto_check_updates);
+        for elapsed in [Duration::ZERO, UPDATE_CHECK_INTERVAL] {
+            let due = Instant::now() - elapsed;
+            app.next_update_check = due;
+            app.poll_updates(&ctx);
+            assert!(matches!(app.updater, Updater::Idle));
+            assert_eq!(app.next_update_check, due);
+        }
+    }
+
+    #[test]
+    fn hidden_studio_collects_copy_and_save_then_reloads_on_demand() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.config.save_dir = dir.path().to_string_lossy().into_owned();
+        let pixels = [220, 44, 60, 0, 75, 155, 20, 128].repeat(32);
+        app.studio.load_raw_bgra(None, pixels.clone(), [8, 8], &ctx);
+        app.settings = false;
+        app.restore_main_after_capture = true;
+        app.studio.copy_to_clipboard(true, app.config.lang, &ctx);
+        app.collect_image_jobs(&ctx);
+        assert_eq!(app.studio.pending_copies, 0);
+        assert!(app.album.active_notice().is_some());
+        app.restore_main_after_capture = false;
+        app.studio
+            .save_image(false, app.config.save_folder(), app.config.lang, &ctx);
+        app.studio.release_idle_memory();
+        let drain = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.studio.jobs() + app.album.jobs() != 0 {
+                assert!(Instant::now() < deadline);
+                app.collect_image_jobs(&ctx);
+                thread::yield_now();
+            }
+        };
+        drain(&mut app);
+        assert_eq!(app.album.entries.len(), 1);
+        assert!(!app.studio.has_image() && app.studio.texture.is_none());
+        app.settings = true;
+        app.page = Page::Editor;
+        app.studio.ensure_ready(&ctx);
+        drain(&mut app);
+        assert_eq!(*app.studio.base_bgra, pixels);
+        assert!(app.studio.texture.is_none());
+        app.studio.ensure_ready(&ctx);
+        assert!(app.studio.transparent && app.studio.texture.is_some());
+    }
+
+    #[test]
+    fn transparent_pin_preserves_pixels_and_uses_alpha_in_texture() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let pixels = [40, 60, 90, 0, 25, 100, 190, 128].repeat(2);
+        app.studio.load_raw_bgra(None, pixels.clone(), [2, 2], &ctx);
+        let snapshot = app.studio.snapshot().unwrap();
+        let bounds = snapshot.bounds;
+        app.prepare_pin(snapshot, bounds, 1.0, &ctx);
+        let pin = app.preparing_pins.pop_front().unwrap().join().unwrap();
+        assert!(pin.transparent);
+        assert_eq!(pin.frame.bgra, pixels);
+        assert_eq!(pin.image.pixels[0], Color32::TRANSPARENT);
+        assert_eq!(
+            pin.image.pixels[1],
+            Color32::from_rgba_unmultiplied(190, 100, 25, 128)
         );
     }
 
@@ -7611,6 +9283,7 @@ mod tests {
         send_cmd_key(&mut app, egui::Key::C, Some(egui::Event::Copy));
         assert!(!app.studio.editor.has_copied_shape());
         assert_eq!(app.studio.editor.shapes.len(), 3);
+        app.collect_image_jobs(&ctx);
         let _ = ctx.run(studio_raw_input(), |ctx| ui::show(&mut app, ctx));
         assert_eq!(app.album.active_notice(), Some("Copied to clipboard"));
 
@@ -7785,5 +9458,149 @@ mod tests {
         assert_eq!(pin.bgra[idx + 2], 25);
         assert_eq!(pin.bgra[idx + 1], 160);
         assert_eq!(pin.bgra[idx], 80);
+    }
+
+    #[test]
+    fn repeat_last_region_checks_monitor_layout_and_delayed_countdown_cancels() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let mon_1080 = Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let saved_sel = Region {
+            x: 200,
+            y: 150,
+            width: 500,
+            height: 320,
+        };
+        app.config.last_capture = Some(crate::config::LastCaptureRegion::new(
+            saved_sel,
+            vec![mon_1080],
+        ));
+
+        let send_screen = |app: &mut App, bounds: Region| {
+            app.pending = true;
+            app.generation = app.generation.wrapping_add(1);
+            let generation = app.generation;
+            let frame = Frame {
+                bounds,
+                bgra: vec![40u8; 16 * 16 * 4],
+            };
+            let image = egui::ColorImage::filled([16, 16], Color32::BLACK);
+            let desktop = FrozenDesktop {
+                screens: vec![CapturedScreen { frame, image }],
+                windows: Vec::new(),
+                timing: app.perf.capture(Instant::now(), false),
+            };
+            app.frame_sender.send((generation, Ok(desktop))).unwrap();
+            app.receive_captures(&ctx);
+        };
+
+        // Matching monitor layout applies the previous selection automatically
+        app.pending_repeat_region = app.config.last_capture.clone();
+        send_screen(&mut app, mon_1080);
+        assert_eq!(app.selection, Some(saved_sel));
+        assert!(app.overlay_banner.is_none());
+
+        // Changed monitor layout MUST NOT auto-apply the old selection and sets banner
+        app.cancel();
+        app.pending_repeat_region = app.config.last_capture.clone();
+        send_screen(
+            &mut app,
+            Region {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        );
+        assert!(app.selection.is_none());
+        assert!(app.overlay_banner.is_some());
+
+        // Delayed capture for 3, 5, and 10 seconds hides Studio and can be cancelled cleanly
+        for secs in [3u8, 5, 10] {
+            app.cancel();
+            app.settings = true;
+            app.start_delayed_capture(&ctx, secs, false);
+            assert!(!app.settings);
+            assert!(app.restore_main_after_capture);
+            let cd = app.countdown.as_ref().unwrap();
+            assert_eq!(cd.total_secs, secs);
+            assert_eq!(cd.remaining_secs(Instant::now()), secs);
+            // Pressing capture hotkey again (toggle_at) cancels countdown and restores Studio
+            app.toggle_at(&ctx, Instant::now());
+            assert!(app.countdown.is_none());
+            assert!(app.settings);
+            assert!(!app.pending);
+        }
+    }
+
+    #[test]
+    fn scroll_capture_flow_opens_review_and_loads_stitched_frame_into_editor() {
+        let ctx = egui::Context::default();
+        let mut app = stub_app();
+        let region = Region {
+            x: 50,
+            y: 50,
+            width: 160,
+            height: 120,
+        };
+
+        // Build two overlapping scrolled frames with distinct row textures
+        let make_row = |y: u32, x: u32| -> [u8; 4] {
+            [
+                ((y * 17 + x * 5) & 0xff) as u8,
+                (((y * 31) ^ (x * 11)) & 0xff) as u8,
+                ((y * 47 + x * 3) & 0xff) as u8,
+                255,
+            ]
+        };
+        let build_frame = |scroll_y: u32| -> Frame {
+            let mut bgra = Vec::with_capacity(160 * 120 * 4);
+            for y in 0..120u32 {
+                for x in 0..160u32 {
+                    bgra.extend_from_slice(&make_row(scroll_y + y, x));
+                }
+            }
+            Frame {
+                bounds: region,
+                bgra,
+            }
+        };
+
+        app.begin_scroll_live(region, build_frame(0), &ctx);
+        assert!(app.scroll_live.is_some());
+        {
+            let live = app.scroll_live.as_mut().unwrap();
+            let outcome = live
+                .session
+                .push_frame(crate::scroll_capture::ScrollFrame::from_frame(build_frame(70)));
+            assert_eq!(outcome, crate::scroll_capture::PushOutcome::Added);
+            assert_eq!(live.session.stitched_height(), 190);
+        }
+
+        // Finishing transitions to interactive review and opens Studio
+        app.finish_scroll_live(&ctx);
+        assert!(app.scroll_live.is_none());
+        assert!(app.scroll_review.is_some());
+        assert!(app.settings);
+
+        // User trims 5 extra duplicate rows in review and opens directly in Editor
+        app.scroll_review
+            .as_mut()
+            .unwrap()
+            .session
+            .set_seam_overlap(0, 55);
+        assert_eq!(
+            app.scroll_review.as_ref().unwrap().session.stitched_height(),
+            185
+        );
+        app.scroll_review_open_in_editor(&ctx);
+        assert!(app.scroll_review.is_none());
+        assert!(app.page == Page::Editor);
+        assert_eq!((app.studio.width, app.studio.height), (160, 185));
     }
 }

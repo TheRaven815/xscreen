@@ -63,7 +63,7 @@ impl Cache {
         let draft = editor
             .draft
             .as_ref()
-            .filter(|s| matches!(s, Shape::Blur { .. }));
+            .filter(|s| s.blur_kind().is_some_and(|kind| kind != BlurKind::Redact));
         if self
             .last
             .as_ref()
@@ -137,11 +137,7 @@ impl Source<'_> {
             *slot = None;
             return;
         };
-        let radius = match kind {
-            BlurKind::Soft => edit::BLUR_RADIUS,
-            BlurKind::Heavy => edit::HEAVY_BLUR_RADIUS,
-            BlurKind::Mosaic => 0,
-        };
+        let radius = kind.radius();
         let mut window = intersect(self.canvas, edit::expand(area, radius as i32)).unwrap();
         if kind == BlurKind::Mosaic {
             // Pixel blocks are aligned to the original monitor, not to the mask.
@@ -159,6 +155,9 @@ impl Source<'_> {
                 .iter()
                 .enumerate()
                 .filter_map(move |(i, s)| {
+                    if s.redaction().is_some() {
+                        return None;
+                    }
                     let mask = if matches!(s, Shape::Blur { .. }) {
                         Some(masks.next()?.as_ref()?)
                     } else {
@@ -177,6 +176,14 @@ impl Source<'_> {
         for (i, _, mask) in inputs() {
             mask.map_or(info.keys[i], |m| m.key).hash(&mut h);
         }
+        // Even a redaction added after the filter must hide its source pixels.
+        let redactions = info
+            .redactions
+            .iter()
+            .filter_map(|&(i, r)| intersect(window, r).map(|area| (info.keys[i], area)));
+        for (key, _) in redactions.clone() {
+            key.hash(&mut h);
+        }
         let key = h.finish();
         if slot.as_ref().is_some_and(|m| m.key == key) {
             return;
@@ -186,6 +193,12 @@ impl Source<'_> {
         let buf = &mut scratch.window;
         buf.resize(w * h * 4, 0);
         copy_rows(self.base, self.canvas, buf, window, window);
+        if self.opaque {
+            // Raw desktop frames may contain padding instead of an alpha channel.
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
         for (_, s, mask) in inputs() {
             if let Some(m) = mask {
                 if let Some(r) = intersect(window, m.area) {
@@ -194,6 +207,14 @@ impl Source<'_> {
             } else {
                 edit::bake(buf, window, std::slice::from_ref(s));
             }
+        }
+        for (_, area) in redactions {
+            let local = Region {
+                x: area.x - window.x,
+                y: area.y - window.y,
+                ..area
+            };
+            edit::redact(buf, w as i32, h as i32, local);
         }
         // A draft is never an input to another mask. Compact its source in
         // place before filtering, then stretch only the preview texture. A
@@ -334,6 +355,62 @@ mod tests {
             kind: BlurKind::Mosaic,
         });
         assert_eq!(check(&editor), 1);
+    }
+
+    #[test]
+    fn redaction_blocks_filter_leaks_in_both_orders_and_invalidates_cached_masks() {
+        let ctx = egui::Context::default();
+        let canvas = edit::norm_rect((0, 0), (48, 40));
+        let mut editor = edit::Editor::default();
+        let mut cache = Cache::default();
+        let mut source = [105, 50, 44, 80].repeat(48 * 40);
+        let mut other = source.clone();
+        for y in 10..30 {
+            for x in 13..27 {
+                let offset = (y * 48 + x) * 4;
+                source[offset..offset + 4].copy_from_slice(&[2, 7, 255, 0]);
+                other[offset..offset + 4].copy_from_slice(&[44, 255, 13, 255]);
+            }
+        }
+        editor.push(Shape::Blur {
+            a: (4, 2),
+            b: (38, 36),
+            kind: BlurKind::Heavy,
+        });
+        cache.sync(&ctx, canvas, &source, &editor, false);
+        let unmasked = cache.masks[0].as_ref().unwrap().pixels.clone();
+        editor.push(Shape::Blur {
+            a: (13, 10),
+            b: (27, 30),
+            kind: BlurKind::Redact,
+        });
+        editor.push(Shape::Line {
+            a: (0, 18),
+            b: (42, 18),
+            color: edit::Rgba::rgb(255, 0, 0),
+            width: 4.0,
+        });
+        editor.push(Shape::Blur {
+            a: (7, 5),
+            b: (43, 35),
+            kind: BlurKind::Mosaic,
+        });
+        cache.sync(&ctx, canvas, &source, &editor, false);
+        assert_ne!(cache.masks[0].as_ref().unwrap().pixels, unmasked);
+        let expected = edit::blur_patches(&source, 48, 40, (0, 0), 1, &editor.shapes);
+        assert_eq!(cache.masks.len(), 2);
+        for (cached, patch) in cache.masks.iter().zip(expected) {
+            assert_eq!(cached.as_ref().unwrap().pixels, patch.bgra);
+        }
+        edit::bake(&mut source, canvas, &editor.shapes);
+        edit::bake(&mut other, canvas, &editor.shapes);
+        assert_eq!(source, other, "hidden data affected the output");
+        for y in 10..30 {
+            for x in 13..27 {
+                let offset = (y * 48 + x) * 4;
+                assert_eq!(&source[offset..offset + 4], &[0, 0, 0, 255]);
+            }
+        }
     }
 
     #[test]

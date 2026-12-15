@@ -1,6 +1,7 @@
 use crate::{
     capture::Region,
     i18n::{Lang, Strings},
+    png_image,
 };
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc, thread};
@@ -15,7 +16,10 @@ use windows::{
             ProcessPowerThrottling, SetProcessInformation,
         },
         System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
             DataExchange::{
                 CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
                 IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -27,7 +31,12 @@ use windows::{
                 SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
             },
         },
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{Common::COMDLG_FILTERSPEC, *},
+            WindowsAndMessaging::*,
+        },
     },
     core::{Result, w},
 };
@@ -402,17 +411,30 @@ pub fn clipboard_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub fn copy_to_clipboard(frame: &crate::capture::Frame, png: bool) -> Result<()> {
-    let width = frame.bounds.width as usize;
-    let height = frame.bounds.height as usize;
-    if width == 0 || height == 0 || frame.bgra.len() < width * height * 4 {
-        return Ok(());
-    }
-    let png = png
-        .then(|| encode_png(width as u32, height as u32, &frame.bgra).ok())
-        .flatten();
-    let dib = dibv5_bytes(width, height, &frame.bgra);
-    write_clipboard(dib, png)
+/// Submit from the UI before rendering or encoding: preparation time must not
+/// reorder a copy, a subsequent copy from another surface, or a paste.
+pub fn queue_clipboard(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: std::sync::OnceLock<mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        thread::Builder::new()
+            .name("xscreen-clipboard".into())
+            .spawn(move || {
+                let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                for job in rx {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        tracing::error!("Clipboard job panicked");
+                    }
+                }
+                if initialized {
+                    unsafe { CoUninitialize() };
+                }
+            })
+            .expect("start clipboard worker");
+        tx
+    });
+    tx.send(Box::new(job)).expect("clipboard worker stopped");
 }
 
 /// Copy `frame` to the Windows clipboard using already-encoded PNG bytes when available,
@@ -427,68 +449,51 @@ pub fn copy_to_clipboard_with_png(
         return Ok(());
     }
     let dib = dibv5_bytes(width, height, &frame.bgra);
-    write_clipboard(dib, png)
+    set_clipboard(&dib, png.as_deref())
 }
 
 /// Read an image from the Windows clipboard (`PNG`, `CF_DIBV5`, or `CF_DIB`) as top-down BGRA.
 pub fn read_clipboard_bgra(
     lang: crate::i18n::Lang,
 ) -> std::result::Result<(Vec<u8>, [u32; 2]), String> {
-    let s = crate::i18n::Strings::new(lang);
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(read_clipboard_sta(lang));
-    });
-    rx.recv().map_err(|_| s.err_clipboard_busy().to_owned())?
-}
-
-fn read_clipboard_sta(lang: crate::i18n::Lang) -> std::result::Result<(Vec<u8>, [u32; 2]), String> {
-    let s = crate::i18n::Strings::new(lang);
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if hr.0 < 0 {
-            return Err(s.err_clipboard_busy().into());
-        }
-        let res = read_clipboard_inner(lang);
-        if hr.0 == 0 {
-            CoUninitialize();
-        }
-        res
-    }
-}
-
-unsafe fn read_clipboard_inner(
-    lang: crate::i18n::Lang,
-) -> std::result::Result<(Vec<u8>, [u32; 2]), String> {
-    let s = crate::i18n::Strings::new(lang);
-    if !open_clipboard() {
-        return Err(s.err_clipboard_busy().into());
-    }
-    let result = unsafe {
-        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
-        let from_png = if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
-            read_clipboard_bytes(png_fmt).and_then(|bytes| decode_png_bytes_to_bgra(&bytes))
-        } else {
-            None
+    let s = Strings::new(lang);
+    let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    let mut sequence = None;
+    let mut formats = [png, CF_DIBV5, CF_DIB].into_iter();
+    loop {
+        let (format, bytes) = {
+            let _guard =
+                ClipboardGuard::open(None).map_err(|_| s.err_clipboard_busy().to_owned())?;
+            // Retry another format only for the same clipboard contents. Don't
+            // copy a second, potentially huge DIB when the PNG is valid.
+            if sequence.is_some_and(|old| old != clipboard_sequence_number()) {
+                return Err(s.err_clipboard_busy().into());
+            }
+            let Some(format) =
+                formats.find(|&f| f != 0 && unsafe { IsClipboardFormatAvailable(f) }.is_ok())
+            else {
+                return Err(if sequence.is_some() {
+                    s.err_clipboard_unsupported()
+                } else {
+                    s.err_clipboard_no_image()
+                }
+                .into());
+            };
+            let bytes = unsafe { read_clipboard_bytes(format) };
+            sequence = Some(clipboard_sequence_number());
+            (format, bytes)
         };
-        if let Some(decoded) = from_png {
-            Ok(decoded)
-        } else if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
-            read_clipboard_bytes(CF_DIBV5)
-                .and_then(|bytes| parse_dib_to_bgra(&bytes))
-                .ok_or_else(|| s.err_clipboard_unsupported().to_owned())
-        } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
-            read_clipboard_bytes(CF_DIB)
-                .and_then(|bytes| parse_dib_to_bgra(&bytes))
-                .ok_or_else(|| s.err_clipboard_unsupported().to_owned())
-        } else {
-            Err(s.err_clipboard_no_image().to_owned())
+        if let Some(bytes) = bytes {
+            let decoded = if format == png {
+                png_image::decode_bytes(&bytes).ok()
+            } else {
+                parse_dib_to_bgra(&bytes)
+            };
+            if let Some(image) = decoded {
+                return Ok(image);
+            }
         }
-    };
-    unsafe {
-        let _ = CloseClipboard();
     }
-    result
 }
 
 unsafe fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
@@ -496,7 +501,7 @@ unsafe fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
         let handle = GetClipboardData(format).ok()?;
         let hmem = Foundation::HGLOBAL(handle.0);
         let len = GlobalSize(hmem);
-        if len == 0 || len > 256 * 1024 * 1024 {
+        if len == 0 || len > png_image::MAX_BYTES {
             return None;
         }
         let ptr = GlobalLock(hmem) as *const u8;
@@ -508,70 +513,6 @@ unsafe fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
         let _ = GlobalUnlock(hmem);
         Some(out)
     }
-}
-
-fn decode_png_bytes_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let buf_size = reader.output_buffer_size()?;
-    let w = reader.info().width;
-    let h = reader.info().height;
-    let pixels = u64::from(w) * u64::from(h);
-    if w == 0 || h == 0 || pixels > 40_000_000 || buf_size > 256 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; buf_size];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let out_len = pixels as usize * 4;
-    if info.color_type == png::ColorType::Rgba && info.buffer_size() >= out_len {
-        buf.truncate(out_len);
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        return Some((buf, [w, h]));
-    }
-    let raw = &buf[..info.buffer_size()];
-    let mut bgra = vec![0u8; out_len];
-    match info.color_type {
-        png::ColorType::Rgba => {
-            for (src, dst) in raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(bgra.as_chunks_mut::<4>().0)
-            {
-                *dst = [src[2], src[1], src[0], src[3]];
-            }
-        }
-        png::ColorType::Rgb => {
-            for (src, dst) in raw
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(bgra.as_chunks_mut::<4>().0)
-            {
-                *dst = [src[2], src[1], src[0], 255];
-            }
-        }
-        png::ColorType::Grayscale => {
-            for (&v, dst) in raw.iter().zip(bgra.as_chunks_mut::<4>().0) {
-                *dst = [v, v, v, 255];
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for (src, dst) in raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(bgra.as_chunks_mut::<4>().0)
-            {
-                *dst = [src[0], src[0], src[0], src[1]];
-            }
-        }
-        _ => return None,
-    }
-    Some((bgra, [w, h]))
 }
 
 fn parse_dib_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
@@ -609,6 +550,10 @@ fn parse_dib_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
     let mut bgra = vec![0u8; w * h * 4];
     match bpp {
         32 => {
+            // BI_RGB's high byte is padding; only trust an explicit BGRA alpha mask.
+            let alpha = header_size >= 56
+                && compression == BI_BITFIELDS.0
+                && bytes[52..56] == 0xff00_0000u32.to_le_bytes();
             let stride = w * 4;
             if data.len() < stride * h {
                 return None;
@@ -623,7 +568,7 @@ fn parse_dib_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
                     .iter()
                     .zip(dst.as_chunks_mut::<4>().0)
                 {
-                    *d = [s[0], s[1], s[2], 255];
+                    *d = [s[0], s[1], s[2], if alpha { s[3] } else { 255 }];
                 }
             }
         }
@@ -651,60 +596,56 @@ fn parse_dib_to_bgra(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
     Some((bgra, [w as u32, h as u32]))
 }
 
-/// Pano STA ister. Encode çağıran iş parçacığında değil, burada bir kez başlat.
-fn write_clipboard(dib: Vec<u8>, png: Option<Vec<u8>>) -> Result<()> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(write_clipboard_sta(&dib, png.as_deref()));
-    });
-    rx.recv().unwrap_or_else(|_| {
-        Err(windows::core::Error::from_hresult(
-            windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
-        ))
-    })
+// EmptyClipboard must have a window owner. Reuse our existing tray HWND.
+static CLIPBOARD_OWNER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+struct ClipboardGuard;
+
+impl ClipboardGuard {
+    fn open(owner: Option<HWND>) -> Result<Self> {
+        for _ in 0..4 {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
+                return Ok(Self);
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe { OpenClipboard(owner) }?;
+        Ok(Self)
+    }
 }
 
-fn write_clipboard_sta(dib: &[u8], png: Option<&[u8]>) -> Result<()> {
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if hr.0 < 0 {
-            return Err(windows::core::Error::from_hresult(hr));
-        }
-        let result = set_clipboard(dib, png);
-        if hr.0 == 0 {
-            CoUninitialize();
-        }
-        result
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
     }
 }
 
 fn set_clipboard(dib: &[u8], png: Option<&[u8]>) -> Result<()> {
+    let owner = CLIPBOARD_OWNER
+        .get()
+        .ok_or_else(|| windows::core::Error::from_hresult(E_HANDLE))?;
     unsafe {
         let dib_mem = moveable(dib)?;
-        let png_mem = png.map(moveable).transpose()?;
-        if !open_clipboard() {
+        let png_mem = png.map(moveable).transpose().inspect_err(|_| {
             let _ = Foundation::GlobalFree(Some(dib_mem));
-            if let Some(png_mem) = png_mem {
-                let _ = Foundation::GlobalFree(Some(png_mem));
-            }
-            return Err(windows::core::Error::from_win32());
+        })?;
+        let format = png_mem.map(|_| RegisterClipboardFormatW(w!("PNG")));
+        let _guard = ClipboardGuard::open(Some(HWND(*owner as *mut _)))
+            .and_then(|guard| {
+                EmptyClipboard()?;
+                SetClipboardData(CF_DIBV5, Some(HANDLE(dib_mem.0)))?;
+                Ok(guard)
+            })
+            .inspect_err(|_| {
+                let _ = Foundation::GlobalFree(Some(dib_mem));
+                if let Some(png_mem) = png_mem {
+                    let _ = Foundation::GlobalFree(Some(png_mem));
+                }
+            })?;
+        if let (Some(png_mem), Some(format)) = (png_mem, format)
+            && (format == 0 || SetClipboardData(format, Some(HANDLE(png_mem.0))).is_err())
+        {
+            let _ = Foundation::GlobalFree(Some(png_mem));
         }
-        let _ = EmptyClipboard();
-        if let Err(error) = SetClipboardData(CF_DIBV5, Some(HANDLE(dib_mem.0))) {
-            let _ = CloseClipboard();
-            let _ = Foundation::GlobalFree(Some(dib_mem));
-            if let Some(png_mem) = png_mem {
-                let _ = Foundation::GlobalFree(Some(png_mem));
-            }
-            return Err(error);
-        }
-        if let Some(png_mem) = png_mem {
-            let format = RegisterClipboardFormatW(w!("PNG"));
-            if format == 0 || SetClipboardData(format, Some(HANDLE(png_mem.0))).is_err() {
-                let _ = Foundation::GlobalFree(Some(png_mem));
-            }
-        }
-        let _ = CloseClipboard();
         Ok(())
     }
 }
@@ -721,16 +662,6 @@ fn moveable(bytes: &[u8]) -> Result<windows::Win32::Foundation::HGLOBAL> {
         let _ = GlobalUnlock(hmem);
         Ok(hmem)
     }
-}
-
-fn open_clipboard() -> bool {
-    for _ in 0..5 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    false
 }
 
 fn dibv5_bytes(width: usize, height: usize, bgra: &[u8]) -> Vec<u8> {
@@ -768,7 +699,7 @@ pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> std::io::Result<Vec<u
     encode_png_with_compression(width, height, bgra, png::Compression::Fast)
 }
 
-/// Encode opaque top-down BGRA as 24-bit RGB PNG with balanced compression for smaller disk files.
+/// Keep opaque captures compact while preserving alpha for imported images.
 pub fn encode_png_for_disk(width: u32, height: u32, bgra: &[u8]) -> std::io::Result<Vec<u8>> {
     encode_png_with_compression(width, height, bgra, png::Compression::Balanced)
 }
@@ -780,17 +711,24 @@ fn encode_png_with_compression(
     compression: png::Compression,
 ) -> std::io::Result<Vec<u8>> {
     let pixel_count = (width as usize) * (height as usize);
-    let src = &bgra[..bgra.len().min(pixel_count * 4)];
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    let src = bgra.get(..pixel_count.saturating_mul(4)).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid BGRA size")
+    })?;
+    let alpha = crate::album::has_alpha(src);
+    let mut rgb = Vec::with_capacity(pixel_count * if alpha { 4 } else { 3 });
     for px in src.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-    }
-    if rgb.len() < pixel_count * 3 {
-        rgb.resize(pixel_count * 3, 0);
+        if alpha {
+            rgb.push(px[3]);
+        }
     }
     let mut out = Vec::with_capacity(rgb.len() / 4);
     let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_color(if alpha {
+        png::ColorType::Rgba
+    } else {
+        png::ColorType::Rgb
+    });
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(compression);
     let mut writer = encoder
@@ -886,6 +824,51 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year as i32, month, day)
 }
 
+pub(crate) fn local_days(time: std::time::SystemTime) -> i64 {
+    let secs = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    (secs + i64::from(local_offset_secs())).div_euclid(86_400)
+}
+
+pub(crate) fn local_date(time: std::time::SystemTime) -> (i32, u32, u32) {
+    civil_from_days(local_days(time))
+}
+
+pub(crate) fn today_local_days() -> i64 {
+    local_days(std::time::SystemTime::now())
+}
+
+pub(crate) fn format_date_ymd(time: std::time::SystemTime) -> String {
+    let (y, m, d) = local_date(time);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Parses a `YYYY-MM-DD` date string into civil days since Unix epoch.
+pub(crate) fn parse_date_ymd_days(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let mut parts = s.split('-');
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some() || y_str.len() != 4 || m_str.len() != 2 || d_str.len() != 2 {
+        return None;
+    }
+    let y: i32 = y_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    let d: u32 = d_str.parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    // Roundtrip check rejects invalid dates like 2026-02-30.
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    Some(days)
+}
+
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe {
@@ -976,6 +959,183 @@ pub fn snap_edge(start: i32, length: u32, targets: &[i32]) -> i32 {
     start + if cost(start, a) <= cost(end, b) { a } else { b }
 }
 
+pub const COUNTDOWN_TITLE: &str = "xscreen · Countdown";
+pub const SCROLL_HUD_TITLE: &str = "xscreen · Scroll Capture";
+
+/// Position the floating scrolling-capture HUD outside `capture_region` (preferably above or below)
+/// without stealing focus from the scrolling target window.
+pub fn place_scroll_hud_window(
+    title: &str,
+    capture_region: Region,
+    work_area: Region,
+    width_px: i32,
+    height_px: i32,
+) -> Result<()> {
+    let hwnd = find_own_window(title)?;
+    let (x, y) = scroll_hud_position(capture_region, work_area, width_px, height_px);
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let want = (ex | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+            & !WS_EX_APPWINDOW.0;
+        if want != ex {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, want as i32);
+        }
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width_px,
+            height_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+    Ok(())
+}
+
+/// Computes a screen position for the scrolling capture HUD that avoids overlapping
+/// `capture_region` whenever space exists around it in `work_area`.
+pub(crate) fn scroll_hud_position(
+    capture_region: Region,
+    work_area: Region,
+    width_px: i32,
+    height_px: i32,
+) -> (i32, i32) {
+    let gap = 12;
+    let wa_right = work_area.x.saturating_add(work_area.width as i32);
+    let wa_bottom = work_area.y.saturating_add(work_area.height as i32);
+    let cap_right = capture_region.x.saturating_add(capture_region.width as i32);
+    let cap_bottom = capture_region.y.saturating_add(capture_region.height as i32);
+    let cap_cx = capture_region.x + capture_region.width as i32 / 2;
+
+    let clamp_x = |cx: i32| -> i32 {
+        let min_x = work_area.x + 8;
+        let max_x = (wa_right - width_px - 8).max(min_x);
+        (cx - width_px / 2).clamp(min_x, max_x)
+    };
+    let clamp_y = |y: i32| -> i32 {
+        let min_y = work_area.y + 8;
+        let max_y = (wa_bottom - height_px - 8).max(min_y);
+        y.clamp(min_y, max_y)
+    };
+
+    // Prefer above the capture region
+    if capture_region.y - height_px - gap >= work_area.y {
+        return (clamp_x(cap_cx), capture_region.y - height_px - gap);
+    }
+    // Otherwise below the capture region
+    if cap_bottom + gap + height_px <= wa_bottom {
+        return (clamp_x(cap_cx), cap_bottom + gap);
+    }
+    // Otherwise to the right of the capture region
+    if cap_right + gap + width_px <= wa_right {
+        return (cap_right + gap, clamp_y(capture_region.y));
+    }
+    // Otherwise to the left of the capture region
+    if capture_region.x - gap - width_px >= work_area.x {
+        return (capture_region.x - gap - width_px, clamp_y(capture_region.y));
+    }
+    // Fallback: top-center of work area
+    (clamp_x(work_area.x + work_area.width as i32 / 2), work_area.y + 12)
+}
+
+pub fn hide_scroll_hud() -> Option<isize> {
+    let hwnd = find_own_window(SCROLL_HUD_TITLE).ok()?;
+    unsafe {
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    Some(hwnd.0 as isize)
+}
+
+/// Position the floating countdown pill at top-center of `work_area` without stealing focus
+/// from the menu or popup the user is preparing to capture.
+pub fn place_countdown_window(
+    title: &str,
+    work_area: Region,
+    width_px: i32,
+    height_px: i32,
+) -> Result<()> {
+    let hwnd = find_own_window(title)?;
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let want = (ex | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+            & !WS_EX_APPWINDOW.0;
+        if want != ex {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, want as i32);
+        }
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let x = work_area.x + (work_area.width as i32 - width_px) / 2;
+        let y = work_area.y + 18;
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width_px,
+            height_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+    Ok(())
+}
+
+pub fn hide_countdown() -> Option<isize> {
+    let hwnd = find_own_window(COUNTDOWN_TITLE).ok()?;
+    unsafe {
+        let disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    Some(hwnd.0 as isize)
+}
+
+pub fn wait_for_window_hidden(handle: Option<isize>, deadline: std::time::Instant) {
+    let Some(bits) = handle else {
+        return;
+    };
+    let hidden = || unsafe { !IsWindowVisible(HWND(bits as _)).as_bool() };
+    if hidden() && unsafe { DwmFlush() }.is_ok() && hidden() {
+        return;
+    }
+    thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+}
+
+pub fn escape_key_down() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    unsafe {
+        (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
 pub fn hide_studio() -> Option<isize> {
     let hwnd = find_main_window()?;
     unsafe {
@@ -1035,6 +1195,9 @@ pub const NOTICE: u32 = WM_APP + 3;
 pub const COPIED: u32 = WM_APP + 4;
 pub const SAVED: u32 = WM_APP + 5;
 pub const COPIED_AND_SAVED: u32 = WM_APP + 9;
+const SET_REPEAT_HOTKEY: u32 = WM_APP + 10;
+pub const NOTIFY_NO_LAST_REGION: u32 = WM_APP + 11;
+pub const NOTIFY_LAYOUT_CHANGED: u32 = WM_APP + 12;
 
 /// Called on an album worker. Unlike DeleteItem with undo flags, RecycleItem
 /// fails rather than silently deleting a file on a volume without a bin.
@@ -1068,6 +1231,124 @@ pub fn retry_export(message: &str) -> bool {
         ) == IDRETRY
     }
 }
+
+pub fn pick_open_project_path(
+    initial_dir: Option<&std::path::Path>,
+    filter_label: &str,
+) -> Option<PathBuf> {
+    let label_w: Vec<u16> = filter_label.encode_utf16().chain(Some(0)).collect();
+    let spec_w: Vec<u16> = "*.xscreen".encode_utf16().chain(Some(0)).collect();
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: windows::core::PCWSTR(label_w.as_ptr()),
+        pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+    }];
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return None;
+        }
+        let picked = (|| -> Result<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)?;
+            dialog.SetFileTypes(&filters)?;
+            dialog.SetDefaultExtension(w!("xscreen"))?;
+            if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+                let wide = windows::core::HSTRING::from(dir.as_os_str());
+                if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&wide, None) {
+                    let _ = dialog.SetFolder(&folder);
+                }
+            }
+            dialog.Show(find_main_window())?;
+            let item = dialog.GetResult()?;
+            let display = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = display.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(display.0.cast()));
+            path.ok_or_else(|| windows::core::Error::from(ERROR_INVALID_DATA))
+        })()
+        .ok();
+        CoUninitialize();
+        picked
+    }
+}
+
+pub fn pick_save_project_path(
+    initial_dir: Option<&std::path::Path>,
+    default_name: &str,
+    filter_label: &str,
+) -> Option<PathBuf> {
+    let label_w: Vec<u16> = filter_label.encode_utf16().chain(Some(0)).collect();
+    let spec_w: Vec<u16> = "*.xscreen".encode_utf16().chain(Some(0)).collect();
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: windows::core::PCWSTR(label_w.as_ptr()),
+        pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+    }];
+    let default_w: Vec<u16> = default_name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return None;
+        }
+        let picked = (|| -> Result<PathBuf> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
+            dialog.SetFileTypes(&filters)?;
+            dialog.SetDefaultExtension(w!("xscreen"))?;
+            dialog.SetFileName(windows::core::PCWSTR(default_w.as_ptr()))?;
+            if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+                let wide = windows::core::HSTRING::from(dir.as_os_str());
+                if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&wide, None) {
+                    let _ = dialog.SetFolder(&folder);
+                }
+            }
+            dialog.Show(find_main_window())?;
+            let item = dialog.GetResult()?;
+            let display = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = display.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(display.0.cast()));
+            path.map(crate::project::ensure_project_extension)
+                .ok_or_else(|| windows::core::Error::from(ERROR_INVALID_DATA))
+        })()
+        .ok();
+        CoUninitialize();
+        picked
+    }
+}
+pub fn pick_folder_path(
+    initial_dir: Option<&std::path::Path>,
+    title: &str,
+) -> Option<PathBuf> {
+    let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return None;
+        }
+        let picked = (|| -> Result<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            dialog.SetTitle(windows::core::PCWSTR(title_w.as_ptr()))?;
+            if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+                let wide = windows::core::HSTRING::from(dir.as_os_str());
+                if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&wide, None) {
+                    let _ = dialog.SetFolder(&folder);
+                }
+            }
+            dialog.Show(find_main_window())?;
+            let item = dialog.GetResult()?;
+            let display = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = display.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(display.0.cast()));
+            path.ok_or_else(|| windows::core::Error::from(ERROR_INVALID_DATA))
+        })()
+        .ok();
+        CoUninitialize();
+        picked
+    }
+}
+
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
 const TRAY_DISPLAY_NAME: &str = "XScreen";
@@ -1692,6 +1973,11 @@ const EXIT: u32 = 12;
 const FOLDER: u32 = 14;
 const ALBUM: u32 = 15;
 const EDITOR: u32 = 16;
+const REPEAT_LAST: u32 = 17;
+const DELAY_3: u32 = 18;
+const DELAY_5: u32 = 19;
+const DELAY_10: u32 = 20;
+const SCROLL_CAPTURE: u32 = 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
@@ -1710,6 +1996,13 @@ impl Default for Hotkey {
 
 impl Hotkey {
     pub const MOD_MASK: u32 = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
+
+    pub const fn default_repeat() -> Self {
+        Self {
+            modifiers: MOD_SHIFT.0,
+            key: VK_SNAPSHOT.0 as u32,
+        }
+    }
 
     pub fn is_valid_key(vk: u32) -> bool {
         if !(0x08..=0xFE).contains(&vk) {
@@ -1939,6 +2232,9 @@ pub fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
 pub enum Event {
     Activate,
     Toggle(std::time::Instant),
+    RepeatCapture(std::time::Instant),
+    DelayedCapture(u8),
+    ScrollCapture,
     Cancel,
     Settings,
     Album,
@@ -1946,6 +2242,7 @@ pub enum Event {
     CaptureSaved,
     Quit,
     Hotkey(Option<Hotkey>),
+    RepeatHotkey(Option<Hotkey>),
     Error(String),
 }
 
@@ -1959,6 +2256,8 @@ struct State {
     context: egui::Context,
     hotkey: Option<Hotkey>,
     hotkey_id: i32,
+    repeat_hotkey: Option<Hotkey>,
+    repeat_hotkey_id: i32,
     hotkey_paused: bool,
     icon: HICON,
     taskbar_created: u32,
@@ -1994,10 +2293,47 @@ impl State {
         Ok(())
     }
 
+    unsafe fn register_repeat(&mut self, hwnd: HWND, hotkey: Option<Hotkey>) -> Result<()> {
+        let Some(hotkey) = hotkey else {
+            if !self.hotkey_paused && self.repeat_hotkey.is_some() {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), self.repeat_hotkey_id);
+                }
+            }
+            self.repeat_hotkey = None;
+            self.send(Event::RepeatHotkey(None));
+            return Ok(());
+        };
+        if !hotkey.is_valid() || self.hotkey == Some(hotkey) {
+            return Err(windows::core::Error::from(ERROR_INVALID_PARAMETER));
+        }
+        let next_id = if self.repeat_hotkey_id == 3 { 4 } else { 3 };
+        unsafe {
+            RegisterHotKey(
+                Some(hwnd),
+                next_id,
+                HOT_KEY_MODIFIERS(hotkey.modifiers | MOD_NOREPEAT.0),
+                hotkey.key,
+            )?;
+            if !self.hotkey_paused && self.repeat_hotkey.is_some() {
+                let _ = UnregisterHotKey(Some(hwnd), self.repeat_hotkey_id);
+            }
+        }
+        self.repeat_hotkey_id = next_id;
+        self.repeat_hotkey = Some(hotkey);
+        self.send(Event::RepeatHotkey(self.repeat_hotkey));
+        Ok(())
+    }
+
     unsafe fn pause_hotkey(&mut self, hwnd: HWND) {
-        if !self.hotkey_paused && self.hotkey.is_some() {
+        if !self.hotkey_paused {
             unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), self.hotkey_id);
+                if self.hotkey.is_some() {
+                    let _ = UnregisterHotKey(Some(hwnd), self.hotkey_id);
+                }
+                if self.repeat_hotkey.is_some() {
+                    let _ = UnregisterHotKey(Some(hwnd), self.repeat_hotkey_id);
+                }
             }
             self.hotkey_paused = true;
         }
@@ -2021,6 +2357,21 @@ impl State {
             if !ok {
                 self.hotkey = None;
                 self.send(Event::Hotkey(None));
+            }
+        }
+        if let Some(hotkey) = self.repeat_hotkey {
+            let ok = unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    self.repeat_hotkey_id,
+                    HOT_KEY_MODIFIERS(hotkey.modifiers | MOD_NOREPEAT.0),
+                    hotkey.key,
+                )
+                .is_ok()
+            };
+            if !ok {
+                self.repeat_hotkey = None;
+                self.send(Event::RepeatHotkey(None));
             }
         }
     }
@@ -2087,6 +2438,8 @@ impl Native {
                     context,
                     hotkey: None,
                     hotkey_id: 0,
+                    repeat_hotkey: None,
+                    repeat_hotkey_id: 0,
                     hotkey_paused: false,
                     icon,
                     taskbar_created,
@@ -2123,6 +2476,11 @@ impl Native {
                     state.send(Event::Hotkey(None));
                     StartupHotkey::None
                 };
+                if let Some(repeat_hk) = config.repeat_hotkey
+                    && state.register_repeat(hwnd, Some(repeat_hk)).is_err()
+                {
+                    state.send(Event::RepeatHotkey(None));
+                }
                 let s = Strings::new(config.lang);
                 if let Some(message) = startup_notification(
                     launch_mode,
@@ -2146,6 +2504,9 @@ impl Native {
                 if !state.hotkey_paused && state.hotkey.is_some() {
                     let _ = UnregisterHotKey(Some(hwnd), state.hotkey_id);
                 }
+                if !state.hotkey_paused && state.repeat_hotkey.is_some() {
+                    let _ = UnregisterHotKey(Some(hwnd), state.repeat_hotkey_id);
+                }
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -2156,6 +2517,7 @@ impl Native {
             }
         });
         let hwnd = result.recv().map_err(|error| error.to_string())??;
+        let _ = CLIPBOARD_OWNER.set(hwnd);
         Ok(Self {
             hwnd: HWND(hwnd as *mut _),
             thread: Some(thread),
@@ -2169,6 +2531,18 @@ impl Native {
                 SET_HOTKEY,
                 WPARAM(hotkey.modifiers as usize),
                 LPARAM(hotkey.key as isize),
+            );
+        }
+    }
+
+    pub fn set_repeat_hotkey(&self, hotkey: Option<Hotkey>) {
+        let (mods, key) = hotkey.map_or((0usize, 0isize), |h| (h.modifiers as usize, h.key as isize));
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                SET_REPEAT_HOTKEY,
+                WPARAM(mods),
+                LPARAM(key),
             );
         }
     }
@@ -2240,13 +2614,23 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_COMMAND => match wparam.0 as u32 & 0xffff {
                 CAPTURE => state.send(Event::Toggle(std::time::Instant::now())),
+                REPEAT_LAST => state.send(Event::RepeatCapture(std::time::Instant::now())),
+                DELAY_3 => state.send(Event::DelayedCapture(3)),
+                DELAY_5 => state.send(Event::DelayedCapture(5)),
+                DELAY_10 => state.send(Event::DelayedCapture(10)),
                 SETTINGS => state.send(Event::Settings),
                 ALBUM => state.send(Event::Album),
                 EDITOR => state.send(Event::Editor),
                 EXIT => state.send(Event::Quit),
                 _ => {}
             },
-            WM_HOTKEY => state.send(Event::Toggle(std::time::Instant::now())),
+            WM_HOTKEY => {
+                if wparam.0 as i32 == state.repeat_hotkey_id && state.repeat_hotkey.is_some() {
+                    state.send(Event::RepeatCapture(std::time::Instant::now()));
+                } else {
+                    state.send(Event::Toggle(std::time::Instant::now()));
+                }
+            }
             WM_DISPLAYCHANGE => state.send(Event::Cancel),
             PAUSE_HOTKEY => {
                 if wparam.0 != 0 {
@@ -2272,7 +2656,42 @@ unsafe extern "system" fn window_proc(
                         "Shortcut is in use by Windows or another app. Previous shortcut kept."
                     };
                     state.send(Event::Error(msg.into()));
+                } else {
+                    state.resume_hotkey(hwnd);
                 }
+            }
+            SET_REPEAT_HOTKEY => {
+                let target = if lparam.0 == 0 {
+                    None
+                } else {
+                    Some(Hotkey {
+                        modifiers: wparam.0 as u32,
+                        key: lparam.0 as u32,
+                    })
+                };
+                if !state.hotkey_paused && state.repeat_hotkey == target {
+                    state.send(Event::RepeatHotkey(state.repeat_hotkey));
+                } else if let Err(error) = state.register_repeat(hwnd, target) {
+                    tracing::error!(%error, "repeat hotkey register failed");
+                    state.resume_hotkey(hwnd);
+                    let lang = crate::config::Config::load().lang;
+                    let msg = if lang == Lang::Tr {
+                        "Tekrar yakalama kısayolu kullanımda veya ana kısayolla çakışıyor. Önceki kısayol korundu."
+                    } else {
+                        "Repeat shortcut is in use or matches the main shortcut. Previous shortcut kept."
+                    };
+                    state.send(Event::Error(msg.into()));
+                } else {
+                    state.resume_hotkey(hwnd);
+                }
+            }
+            NOTIFY_NO_LAST_REGION => {
+                let s = Strings::new(crate::config::Config::load().lang);
+                notify(hwnd, s.no_last_region());
+            }
+            NOTIFY_LAYOUT_CHANGED => {
+                let s = Strings::new(crate::config::Config::load().lang);
+                notify(hwnd, s.layout_changed_no_repeat());
             }
             SET_THEME => set_app_theme(wparam.0 != 0),
             ACTIVATE => state.send(Event::Activate),
@@ -2436,6 +2855,35 @@ unsafe fn menu(hwnd: HWND, state: &State) {
         };
         let capture_label = tray_capture_label(s.tray_capture(), state.hotkey);
         add(CAPTURE, &capture_label, MF_STRING);
+        let repeat_label = tray_capture_label(s.repeat_last_region(), state.repeat_hotkey);
+        let repeat_flags = if cfg.last_capture.is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        add(REPEAT_LAST, &repeat_label, repeat_flags);
+        if let Ok(delay_menu) = CreatePopupMenu() {
+            configure_popup_menu(delay_menu);
+            for (id, secs) in [(DELAY_3, 3u8), (DELAY_5, 5), (DELAY_10, 10)] {
+                let label = s.delay_seconds(secs);
+                let title: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                let _ = AppendMenuW(
+                    delay_menu,
+                    MF_STRING,
+                    id as usize,
+                    windows::core::PCWSTR(title.as_ptr()),
+                );
+            }
+            let delay_title: Vec<u16> = s.delayed_capture().encode_utf16().chain(Some(0)).collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                delay_menu.0 as usize,
+                windows::core::PCWSTR(delay_title.as_ptr()),
+            );
+        }
+        add(SCROLL_CAPTURE, s.scroll_capture(), MF_STRING);
+        add(0, "", MF_SEPARATOR);
         add(ALBUM, s.tray_studio(), MF_STRING);
         add(FOLDER, s.tray_folder(), MF_STRING);
         add(0, "", MF_SEPARATOR);
@@ -2458,6 +2906,11 @@ unsafe fn menu(hwnd: HWND, state: &State) {
         let _ = DestroyMenu(menu);
         match selected {
             CAPTURE => state.send(Event::Toggle(std::time::Instant::now())),
+            REPEAT_LAST => state.send(Event::RepeatCapture(std::time::Instant::now())),
+            DELAY_3 => state.send(Event::DelayedCapture(3)),
+            DELAY_5 => state.send(Event::DelayedCapture(5)),
+            DELAY_10 => state.send(Event::DelayedCapture(10)),
+            SCROLL_CAPTURE => state.send(Event::ScrollCapture),
             ALBUM => state.send(Event::Album),
             FOLDER => reveal_folder(hwnd, &cfg.save_folder().unwrap_or_default()),
             SETTINGS => state.send(Event::Settings),
@@ -2614,13 +3067,46 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_serializes_large_then_small_copy_before_paste() {
+        // Only the final sink is in memory: no Win32 clipboard writes or reads.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        for (edge, gate) in [(1024, Some(wait)), (1, None)] {
+            let slot = slot.clone();
+            let tx = tx.clone();
+            queue_clipboard(move || {
+                if let Some(gate) = gate {
+                    gate.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                let pixels = vec![255; edge * edge * 4];
+                *slot.lock().unwrap() = dibv5_bytes(edge, edge, &pixels);
+                tx.send((thread::current().id(), edge)).unwrap();
+            });
+        }
+        queue_clipboard(move || {
+            let (_, size) = parse_dib_to_bgra(&slot.lock().unwrap()).unwrap();
+            tx.send((thread::current().id(), size[0] as usize)).unwrap();
+        });
+        release.send(()).unwrap();
+        let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let (worker, first) = next();
+        assert_eq!(first, 1024);
+        assert_ne!(worker, thread::current().id());
+        assert_eq!(next(), (worker, 1));
+        assert_eq!(next(), (worker, 1));
+    }
+
+    #[test]
     fn encode_png_and_dib_roundtrip_keep_pixels() {
         let bgra = [
             10u8, 20, 250, 255, 30, 240, 40, 255, 220, 50, 60, 255, 0, 0, 0, 255,
         ];
         let bytes = encode_png(2, 2, &bgra).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
-        let (decoded_png, sz) = decode_png_bytes_to_bgra(&bytes).unwrap();
+        assert_eq!(bytes[25], png::ColorType::Rgb as u8);
+        let (decoded_png, sz) = png_image::decode_bytes(&bytes).unwrap();
         assert_eq!(sz, [2, 2]);
         assert_eq!(decoded_png, bgra);
 
@@ -2628,6 +3114,24 @@ mod tests {
         let (decoded_dib, sz2) = parse_dib_to_bgra(&dib).unwrap();
         assert_eq!(sz2, [2, 2]);
         assert_eq!(decoded_dib, bgra);
+    }
+
+    #[test]
+    fn transparent_png_and_dibv5_roundtrip_without_exposing_hidden_rgb() {
+        let bgra = [
+            47, 15, 202, 0, 50, 45, 244, 128, 10, 20, 30, 255, 0, 0, 0, 0,
+        ];
+        for bytes in [encode_png(2, 2, &bgra), encode_png_for_disk(2, 2, &bgra)] {
+            let bytes = bytes.unwrap();
+            assert_eq!(bytes[25], png::ColorType::Rgba as u8);
+            assert_eq!(png_image::decode_bytes(&bytes).unwrap().0, bgra);
+        }
+        let mut dib = dibv5_bytes(2, 2, &bgra);
+        assert_eq!(parse_dib_to_bgra(&dib).unwrap().0, bgra);
+        dib[52..56].fill(0);
+        assert!(!crate::album::has_alpha(
+            &parse_dib_to_bgra(&dib).unwrap().0
+        ));
     }
 
     #[test]
@@ -2873,5 +3377,34 @@ mod tests {
             assert_ne!(info.dwStyle.0 & MNS_NOCHECK.0, 0);
             let _ = DestroyMenu(menu);
         }
+    }
+
+    #[test]
+    fn scroll_hud_position_avoids_overlapping_capture_region() {
+        let work = Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let cap = Region {
+            x: 400,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let (hx, hy) = scroll_hud_position(cap, work, 430, 68);
+        assert!(hy + 68 <= cap.y, "HUD should sit above capture region when room exists");
+        assert!(hx >= work.x && hx + 430 <= work.x + work.width as i32);
+
+        // When region touches top edge, HUD should fall below capture region
+        let cap_top = Region {
+            x: 400,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let (_, hy2) = scroll_hud_position(cap_top, work, 430, 68);
+        assert!(hy2 >= cap_top.y + cap_top.height as i32);
     }
 }

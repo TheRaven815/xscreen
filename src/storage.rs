@@ -23,8 +23,12 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn new_png(dir: &Path, stamp: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    new_png_with_limit(dir, stamp, bytes, 1024)
+}
+
+fn new_png_with_limit(dir: &Path, stamp: &str, bytes: &[u8], attempts: u32) -> io::Result<PathBuf> {
     let mut file = stage(dir, bytes)?;
-    for n in 1..=u32::MAX {
+    for n in 1..=attempts {
         let path = if n == 1 {
             dir.join(format!("{stamp}.png"))
         } else {
@@ -38,13 +42,27 @@ pub fn new_png(dir: &Path, stamp: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "No available PNG filename",
+        format!("No available PNG filename after {attempts} attempts"),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausting_names_preserves_existing_files_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["shot.png", "shot_2.png"] {
+            std::fs::write(dir.path().join(name), b"original").unwrap();
+        }
+        let err = new_png_with_limit(dir.path(), "shot", b"new", 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        for name in ["shot.png", "shot_2.png"] {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"original");
+        }
+    }
 
     #[test]
     fn concurrent_saves_never_replace_an_existing_capture() {

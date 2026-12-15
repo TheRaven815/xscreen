@@ -374,7 +374,10 @@ impl Strings {
         self.pick("Step Number (N)", "Adım Numarası (N)")
     }
     pub fn tool_blur(&self) -> &'static str {
-        self.pick("Blur / Mosaic (B)", "Bulanıklaştır / Mozaik (B)")
+        self.pick(
+            "Blur / Mosaic / Redact (B)",
+            "Bulanıklaştır / Mozaik / Karart (B)",
+        )
     }
     pub fn tool_crop(&self) -> &'static str {
         self.pick("Crop (C)", "Kırp (C)")
@@ -387,6 +390,15 @@ impl Strings {
     }
     pub fn blur_heavy(&self) -> &'static str {
         self.pick("Heavy blur", "Yoğun bulanıklık")
+    }
+    pub fn blur_redact(&self) -> &'static str {
+        self.pick("Redact", "Karart")
+    }
+    pub fn redact_tip(&self) -> &'static str {
+        self.pick(
+            "Drag to cover an area with solid black. The exported image contains only black pixels there.",
+            "Gizlemek istediğiniz alanı sürükleyerek seçin. Çıktıda bu alan tamamen siyah olur.",
+        )
     }
     pub fn prop_stroke(&self) -> &'static str {
         self.pick("Size", "Boyut")
@@ -405,9 +417,6 @@ impl Strings {
     }
     pub fn prop_duplicate(&self) -> &'static str {
         self.pick("Duplicate", "Çoğalt")
-    }
-    pub fn prop_front(&self) -> &'static str {
-        self.pick("To front", "Öne getir")
     }
     pub fn prop_delete_item(&self) -> &'static str {
         self.pick("Delete (Del)", "Sil (Del)")
@@ -550,6 +559,18 @@ impl Strings {
     }
     pub fn sec_updates(&self) -> &'static str {
         self.pick("Updates", "Güncellemeler")
+    }
+    pub fn auto_check_updates(&self) -> &'static str {
+        self.pick(
+            "Check for updates automatically",
+            "Güncellemeleri otomatik denetle",
+        )
+    }
+    pub fn auto_check_updates_desc(&self) -> &'static str {
+        self.pick(
+            "Check GitHub at startup and every 6 hours. Downloads are manual.",
+            "Açılışta ve 6 saatte bir GitHub’ı denetler. İndirmeyi siz başlatırsınız.",
+        )
     }
     pub fn update_installed(&self, version: &str) -> String {
         format!("{} v{version}", self.pick("Installed:", "Yüklü sürüm:"))
@@ -780,8 +801,8 @@ impl Strings {
     }
     pub fn desc_save_original(&self) -> &'static str {
         self.pick(
-            "Saves the original capture before annotations and blur are applied. Off by default.",
-            "Çizimler ve bulanıklaştırma uygulanmadan önceki görüntüyü kaydeder. Varsayılan olarak kapalıdır.",
+            "Saves a separate copy with blurred and redacted areas visible. Off by default.",
+            "Bulanıklaştırılan ve karartılan alanların açıkça göründüğü ayrı bir kopya kaydeder. Varsayılan olarak kapalıdır.",
         )
     }
 
@@ -893,7 +914,9 @@ impl Strings {
             CaptureToolItem::Marker => self.pick("Highlighter", "Fosforlu Kalem"),
             CaptureToolItem::Text => self.pick("Text", "Metin"),
             CaptureToolItem::Number => self.pick("Step Number", "Adım Numarası"),
-            CaptureToolItem::Blur => self.pick("Blur / Mosaic", "Bulanıklaştır"),
+            CaptureToolItem::Blur => {
+                self.pick("Blur / Mosaic / Redact", "Bulanıklaştır / Mozaik / Karart")
+            }
             CaptureToolItem::Color => self.pick("Color", "Renk"),
             CaptureToolItem::Undo => self.pick("Undo", "Geri Al"),
             CaptureToolItem::Redo => self.pick("Redo", "İleri Al"),
@@ -953,6 +976,534 @@ impl Strings {
         self.pick(
             "Shortcuts are in use. Pick another from the tray Settings menu.",
             "Kısayollar kullanımda. Tepsideki Ayarlar menüsünden başka bir kısayol seçebilirsin.",
+        )
+    }
+
+    // Multi-selection, alignment, grouping, layers, locking (42)
+    pub fn multi_selected(&self, count: usize) -> String {
+        match self.lang {
+            Lang::En => format!("{count} selected"),
+            Lang::Tr => format!("{count} seçili"),
+        }
+    }
+    pub fn prop_lock(&self) -> &'static str {
+        self.pick("Lock", "Kilitle")
+    }
+    pub fn prop_unlock(&self) -> &'static str {
+        self.pick("Unlock", "Kilidi aç")
+    }
+    pub fn prop_lock_tip(&self) -> &'static str {
+        self.pick("Lock selected (Ctrl+L)", "Seçileni kilitle (Ctrl+L)")
+    }
+    pub fn prop_unlock_tip(&self) -> &'static str {
+        self.pick("Unlock selected (Ctrl+L)", "Seçilenin kilidini aç (Ctrl+L)")
+    }
+    pub fn prop_locked_badge(&self) -> &'static str {
+        self.pick("Locked", "Kilitli")
+    }
+    pub fn prop_group(&self) -> &'static str {
+        self.pick("Group", "Grupla")
+    }
+    pub fn prop_group_tip(&self) -> &'static str {
+        self.pick("Group selected items (Ctrl+G)", "Seçili öğeleri grupla (Ctrl+G)")
+    }
+    pub fn prop_ungroup(&self) -> &'static str {
+        self.pick("Ungroup", "Grubu çöz")
+    }
+    pub fn prop_ungroup_tip(&self) -> &'static str {
+        self.pick("Ungroup selected items (Ctrl+Shift+G)", "Seçili grubu çöz (Ctrl+Shift+G)")
+    }
+    pub fn prop_align(&self) -> &'static str {
+        self.pick("Align", "Hizala")
+    }
+    pub fn prop_align_tip(&self) -> &'static str {
+        self.pick("Align or distribute selected items", "Seçili öğeleri hizala veya dağıt")
+    }
+    pub fn align_left(&self) -> &'static str {
+        self.pick("Align left", "Sola hizala")
+    }
+    pub fn align_center_h(&self) -> &'static str {
+        self.pick("Align horizontal center", "Yatay ortala")
+    }
+    pub fn align_right(&self) -> &'static str {
+        self.pick("Align right", "Sağa hizala")
+    }
+    pub fn align_top(&self) -> &'static str {
+        self.pick("Align top", "Üste hizala")
+    }
+    pub fn align_center_v(&self) -> &'static str {
+        self.pick("Align vertical center", "Dikey ortala")
+    }
+    pub fn align_bottom(&self) -> &'static str {
+        self.pick("Align bottom", "Alta hizala")
+    }
+    pub fn distribute_h(&self) -> &'static str {
+        self.pick("Distribute horizontally", "Yatay eşit dağıt")
+    }
+    pub fn distribute_v(&self) -> &'static str {
+        self.pick("Distribute vertically", "Dikey eşit dağıt")
+    }
+    pub fn prop_layers(&self) -> &'static str {
+        self.pick("Order", "Sıra")
+    }
+    pub fn prop_layers_tip(&self) -> &'static str {
+        self.pick("Layer order (Ctrl+[ / Ctrl+])", "Katman sırası (Ctrl+[ / Ctrl+])")
+    }
+    pub fn layer_front(&self) -> &'static str {
+        self.pick("Bring to front", "En öne getir")
+    }
+    pub fn layer_forward(&self) -> &'static str {
+        self.pick("Bring forward", "Bir öne getir")
+    }
+    pub fn layer_backward(&self) -> &'static str {
+        self.pick("Send backward", "Bir arkaya gönder")
+    }
+    pub fn layer_back(&self) -> &'static str {
+        self.pick("Send to back", "En arkaya gönder")
+    }
+
+    // Editable projects & optional recovery (40)
+    pub fn project_menu(&self) -> &'static str {
+        self.pick("Project", "Proje")
+    }
+    pub fn project_menu_tip(&self) -> &'static str {
+        self.pick(
+            "Open or save editable .xscreen project",
+            "Düzenlenebilir .xscreen projesi aç veya kaydet",
+        )
+    }
+    pub fn project_open(&self) -> &'static str {
+        self.pick("Open project…", "Proje aç…")
+    }
+    pub fn project_save(&self) -> &'static str {
+        self.pick("Save project", "Projeyi kaydet")
+    }
+    pub fn project_save_as(&self) -> &'static str {
+        self.pick("Save project as…", "Projeyi farklı kaydet…")
+    }
+    pub fn project_file_filter(&self) -> &'static str {
+        self.pick("xscreen Project (*.xscreen)", "xscreen Projesi (*.xscreen)")
+    }
+    pub fn project_raw_hint(&self) -> &'static str {
+        self.pick(
+            ".xscreen keeps editable layers & raw image. Export PNG to share safely.",
+            ".xscreen düzenlenebilir katmanları ve ham görüntüyü saklar. Paylaşmak için PNG dışa aktarın.",
+        )
+    }
+    pub fn project_badge(&self) -> &'static str {
+        self.pick("Editable project (.xscreen)", "Düzenlenebilir proje (.xscreen)")
+    }
+    pub fn project_raw_badge(&self) -> &'static str {
+        self.pick(
+            "Project (.xscreen) · contains raw image",
+            "Proje (.xscreen) · ham görüntü içerir",
+        )
+    }
+    pub fn project_saved_notice(&self) -> &'static str {
+        self.pick("Project saved (.xscreen)", "Proje kaydedildi (.xscreen)")
+    }
+    pub fn project_saved_raw_notice(&self) -> &'static str {
+        self.pick(
+            "Project saved (.xscreen) with raw image — export PNG before sharing",
+            "Proje ham görüntüyle kaydedildi (.xscreen) — paylaşmadan önce PNG dışa aktarın",
+        )
+    }
+    pub fn project_opened_notice(&self) -> &'static str {
+        self.pick("Editable project opened", "Düzenlenebilir proje açıldı")
+    }
+    pub fn project_recovered_notice(&self) -> &'static str {
+        self.pick("Unsaved project recovered", "Kaydedilmemiş proje kurtarıldı")
+    }
+    pub fn recovery_banner_text(&self) -> &'static str {
+        self.pick(
+            "An unsaved project from the previous session can be recovered.",
+            "Önceki oturumdan kaydedilmemiş bir proje kurtarılabilir.",
+        )
+    }
+    pub fn recovery_recover(&self) -> &'static str {
+        self.pick("Recover", "Kurtar")
+    }
+    pub fn crop_reset(&self) -> &'static str {
+        self.pick("Reset crop", "Kırpmayı sıfırla")
+    }
+    pub fn lbl_privacy_mode(&self) -> &'static str {
+        self.pick("Privacy mode", "Gizlilik modu")
+    }
+    pub fn desc_privacy_mode(&self) -> &'static str {
+        self.pick(
+            "Disables automatic crash recovery and saving unredacted originals to disk",
+            "Otomatik kurtarmayı ve karartılmamış orijinalleri diske kaydetmeyi kapatır",
+        )
+    }
+    pub fn lbl_auto_recovery(&self) -> &'static str {
+        self.pick("Optional crash recovery", "İsteğe bağlı kurtarma")
+    }
+    pub fn desc_auto_recovery(&self) -> &'static str {
+        self.pick(
+            "Periodically saves an editable local recovery copy while editing; deleted on save or exit (off in privacy mode)",
+            "Düzenlerken yerel bir kurtarma kopyası tutar; kaydetme veya çıkışta silinir (gizlilik modunda kapalıdır)",
+        )
+    }
+
+    // Repeat last region & delayed capture (41)
+    pub fn repeat_last_region(&self) -> &'static str {
+        self.pick("Repeat last region", "Son bölgeyi tekrar yakala")
+    }
+    pub fn repeat_last_region_tip(&self) -> &'static str {
+        self.pick(
+            "Re-capture the previously selected region on the same display layout",
+            "Aynı ekran düzeninde son seçilen bölgeyi yeniden yakala",
+        )
+    }
+    pub fn delayed_capture(&self) -> &'static str {
+        self.pick("Delayed capture", "Gecikmeli çekim")
+    }
+    pub fn delay_seconds(&self, secs: u8) -> String {
+        match self.lang {
+            Lang::En => format!("Delay {secs} s"),
+            Lang::Tr => format!("{secs} sn gecikmeli"),
+        }
+    }
+    pub fn delay_repeat_seconds(&self, secs: u8) -> String {
+        match self.lang {
+            Lang::En => format!("Repeat last region ({secs} s)"),
+            Lang::Tr => format!("Son bölgeyi tekrarla ({secs} sn)"),
+        }
+    }
+    pub fn capture_options_tip(&self) -> &'static str {
+        self.pick(
+            "Repeat last region or delayed capture (3, 5, 10 s)",
+            "Son bölgeyi tekrar yakala veya gecikmeli çekim (3, 5, 10 sn)",
+        )
+    }
+    pub fn countdown_title(&self, secs: u8) -> String {
+        match self.lang {
+            Lang::En => format!("Capturing in {secs} s…"),
+            Lang::Tr => format!("{secs} sn içinde yakalanıyor…"),
+        }
+    }
+    pub fn countdown_cancel_hint(&self) -> &'static str {
+        self.pick("Esc to cancel", "İptal için Esc")
+    }
+    pub fn no_last_region(&self) -> &'static str {
+        self.pick(
+            "No previous capture region yet. Select a region first.",
+            "Henüz önceki bir yakalama bölgesi yok. Önce bir bölge seçin.",
+        )
+    }
+    pub fn layout_changed_no_repeat(&self) -> &'static str {
+        self.pick(
+            "Display layout changed — previous region was not applied automatically.",
+            "Monitör düzeni değişti — önceki bölge otomatik uygulanmadı.",
+        )
+    }
+    pub fn lbl_repeat_hotkey(&self) -> &'static str {
+        self.pick("Repeat last region shortcut", "Son bölgeyi tekrar yakalama kısayolu")
+    }
+    pub fn hotkey_clear(&self) -> &'static str {
+        self.pick("Clear", "Temizle")
+    }
+
+    // ── Item 44: Album favorites, tags, date filter, multi-select & batch ops ──
+    pub fn favorites_only(&self) -> &'static str {
+        self.pick("Favorites", "Favoriler")
+    }
+    pub fn star_toggle_tip(&self, starred: bool) -> &'static str {
+        if starred {
+            self.pick("Remove from favorites", "Favorilerden çıkar")
+        } else {
+            self.pick("Add to favorites", "Favorilere ekle")
+        }
+    }
+    pub fn date_all(&self) -> &'static str {
+        self.pick("Any date", "Tüm tarihler")
+    }
+    pub fn date_today(&self) -> &'static str {
+        self.pick("Today", "Bugün")
+    }
+    pub fn date_last_7(&self) -> &'static str {
+        self.pick("Last 7 days", "Son 7 gün")
+    }
+    pub fn date_last_30(&self) -> &'static str {
+        self.pick("Last 30 days", "Son 30 gün")
+    }
+    pub fn date_custom(&self) -> &'static str {
+        self.pick("Custom range…", "Özel aralık…")
+    }
+    pub fn date_from_hint(&self) -> &'static str {
+        self.pick("From YYYY-MM-DD", "Başlangıç YYYY-AA-GG")
+    }
+    pub fn date_to_hint(&self) -> &'static str {
+        self.pick("To YYYY-MM-DD", "Bitiş YYYY-AA-GG")
+    }
+    pub fn date_invalid(&self) -> &'static str {
+        self.pick("Invalid date range (use YYYY-MM-DD)", "Geçersiz tarih aralığı (YYYY-AA-GG)")
+    }
+    pub fn all_tags_label(&self) -> &'static str {
+        self.pick("All tags", "Tüm etiketler")
+    }
+    pub fn tag_add_hint(&self) -> &'static str {
+        self.pick("Add tags (comma-separated)…", "Etiket ekle (virgülle)…")
+    }
+    pub fn tag_add_btn(&self) -> &'static str {
+        self.pick("Tag", "Etiketle")
+    }
+    pub fn clear_filters(&self) -> &'static str {
+        self.pick("Reset filters", "Filtreleri sıfırla")
+    }
+    pub fn album_selected_count(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("{n} selected"),
+            Lang::Tr => format!("{n} seçili"),
+        }
+    }
+    pub fn select_all_label(&self) -> &'static str {
+        self.pick("Select all", "Tümünü seç")
+    }
+    pub fn clear_selection_label(&self) -> &'static str {
+        self.pick("Clear", "Temizle")
+    }
+    pub fn batch_star(&self) -> &'static str {
+        self.pick("Star", "Yıldızla")
+    }
+    pub fn batch_unstar(&self) -> &'static str {
+        self.pick("Unstar", "Yıldızı kaldır")
+    }
+    pub fn batch_rename(&self) -> &'static str {
+        self.pick("Rename…", "Yeniden adlandır…")
+    }
+    pub fn batch_move(&self) -> &'static str {
+        self.pick("Move…", "Taşı…")
+    }
+    pub fn batch_delete(&self) -> &'static str {
+        self.pick("Delete…", "Sil…")
+    }
+    pub fn batch_rename_title(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Batch rename ({n} items)"),
+            Lang::Tr => format!("Toplu yeniden adlandırma ({n} öğe)"),
+        }
+    }
+    pub fn batch_rename_pattern(&self) -> &'static str {
+        self.pick("Pattern", "Şablon")
+    }
+    pub fn batch_rename_pattern_hint(&self) -> &'static str {
+        self.pick(
+            "Tokens: {name}, {n}, {n:02}, {n:03}, {date}",
+            "Değişkenler: {name}, {n}, {n:02}, {n:03}, {date}",
+        )
+    }
+    pub fn batch_rename_start(&self) -> &'static str {
+        self.pick("Start #", "Başlangıç #")
+    }
+    pub fn batch_rename_find(&self) -> &'static str {
+        self.pick("Find", "Bul")
+    }
+    pub fn batch_rename_replace(&self) -> &'static str {
+        self.pick("Replace", "Değiştir")
+    }
+    pub fn batch_move_title(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Batch move ({n} items)"),
+            Lang::Tr => format!("Toplu taşıma ({n} öğe)"),
+        }
+    }
+    pub fn batch_move_dest(&self) -> &'static str {
+        self.pick("Target folder", "Hedef klasör")
+    }
+    pub fn batch_move_browse(&self) -> &'static str {
+        self.pick("Choose folder…", "Klasör seç…")
+    }
+    pub fn batch_move_skip_conflicts(&self) -> &'static str {
+        self.pick("Skip conflicting files", "Çakışan dosyaları atla")
+    }
+    pub fn batch_delete_title(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Move {n} items to Recycle Bin?"),
+            Lang::Tr => format!("{n} öğe Geri Dönüşüm Kutusu'na taşınsın mı?"),
+        }
+    }
+    pub fn batch_col_source(&self) -> &'static str {
+        self.pick("Current name", "Mevcut ad")
+    }
+    pub fn batch_col_target(&self) -> &'static str {
+        self.pick("Target name", "Hedef ad")
+    }
+    pub fn batch_col_status(&self) -> &'static str {
+        self.pick("Status", "Durum")
+    }
+    pub fn batch_status_ready(&self) -> &'static str {
+        self.pick("Ready", "Hazır")
+    }
+    pub fn batch_status_unchanged(&self) -> &'static str {
+        self.pick("Unchanged", "Değişmedi")
+    }
+    pub fn batch_status_same_folder(&self) -> &'static str {
+        self.pick("Same folder", "Aynı klasör")
+    }
+    pub fn batch_status_conflict_exists(&self) -> &'static str {
+        self.pick("Conflict: file exists", "Çakışma: dosya var")
+    }
+    pub fn batch_status_conflict_dup(&self) -> &'static str {
+        self.pick("Conflict: duplicate name", "Çakışma: yinelenen ad")
+    }
+    pub fn batch_status_invalid(&self) -> &'static str {
+        self.pick("Invalid name", "Geçersiz ad")
+    }
+    pub fn batch_summary(&self, ready: usize, conflicts: usize) -> String {
+        match self.lang {
+            Lang::En => format!("{ready} ready · {conflicts} conflicts"),
+            Lang::Tr => format!("{ready} hazır · {conflicts} çakışma"),
+        }
+    }
+    pub fn batch_resolve_conflicts_hint(&self) -> &'static str {
+        self.pick(
+            "Resolve all conflicts before applying changes.",
+            "Uygulamadan önce tüm çakışmaları giderin.",
+        )
+    }
+    pub fn batch_apply(&self) -> &'static str {
+        self.pick("Apply", "Uygula")
+    }
+    pub fn batch_renamed_notice(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Renamed {n} files"),
+            Lang::Tr => format!("{n} dosya yeniden adlandırıldı"),
+        }
+    }
+    pub fn batch_moved_notice(&self, moved: usize, skipped: usize) -> String {
+        match self.lang {
+            Lang::En if skipped > 0 => format!("Moved {moved} files ({skipped} skipped)"),
+            Lang::En => format!("Moved {moved} files"),
+            Lang::Tr if skipped > 0 => format!("{moved} dosya taşındı ({skipped} atlandı)"),
+            Lang::Tr => format!("{moved} dosya taşındı"),
+        }
+    }
+    pub fn batch_deleted_notice(&self, n: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Moved {n} files to Recycle Bin"),
+            Lang::Tr => format!("{n} dosya Geri Dönüşüm Kutusu'na taşındı"),
+        }
+    }
+    pub fn select_card_tip(&self) -> &'static str {
+        self.pick("Select item (Ctrl/Shift for multi-select)", "Öğeyi seç (çoklu seçim için Ctrl/Shift)")
+    }
+
+    // ── Item 45: Scrolling / Long page capture ──
+    pub fn scroll_capture(&self) -> &'static str {
+        self.pick("Long page capture", "Uzun sayfa yakalama")
+    }
+    pub fn scroll_select_banner(&self) -> &'static str {
+        self.pick(
+            "Long capture: drag to select the scrollable area, then release to begin scrolling.",
+            "Uzun sayfa yakalama: kaydırılacak alanı sürükleyip bırakın.",
+        )
+    }
+    pub fn scroll_hud_status(&self, frames: usize, w: u32, h: u32, used_mb: f32, limit_mb: f32) -> String {
+        match self.lang {
+            Lang::En => format!("{frames} frames · {w}×{h} px · {used_mb:.0}/{limit_mb:.0} MB"),
+            Lang::Tr => format!("{frames} kare · {w}×{h} px · {used_mb:.0}/{limit_mb:.0} MB"),
+        }
+    }
+    pub fn scroll_hud_hint(&self) -> &'static str {
+        self.pick(
+            "Scroll the page slowly — frames stitch automatically.",
+            "Sayfayı yavaşça kaydırın — kareler otomatik eklenir.",
+        )
+    }
+    pub fn scroll_auto_label(&self) -> &'static str {
+        self.pick("Auto", "Otomatik")
+    }
+    pub fn scroll_add_frame(&self) -> &'static str {
+        self.pick("Add frame", "Kare ekle")
+    }
+    pub fn scroll_finish(&self) -> &'static str {
+        self.pick("Finish & review", "Bitir ve incele")
+    }
+    pub fn scroll_limit_memory(&self) -> &'static str {
+        self.pick(
+            "Capture memory limit reached — finish and review or split-save.",
+            "Yakalama bellek sınırına ulaşıldı — bitirip inceleyin veya bölerek kaydedin.",
+        )
+    }
+    pub fn scroll_limit_output(&self) -> &'static str {
+        self.pick(
+            "Maximum stitched output size reached.",
+            "Azami birleştirilmiş çıktı boyutuna ulaşıldı.",
+        )
+    }
+    pub fn scroll_limit_frames(&self) -> &'static str {
+        self.pick(
+            "Maximum frame count reached.",
+            "Azami kare sayısına ulaşıldı.",
+        )
+    }
+    pub fn scroll_review_title(&self) -> &'static str {
+        self.pick("Long Capture Review", "Uzun Sayfa Önizleme")
+    }
+    pub fn scroll_sticky_header(&self) -> &'static str {
+        self.pick("Sticky header trim (px)", "Sabit üst çubuk kırpma (px)")
+    }
+    pub fn scroll_sticky_footer(&self) -> &'static str {
+        self.pick("Sticky footer trim (px)", "Sabit alt çubuk kırpma (px)")
+    }
+    pub fn scroll_seam_section(&self) -> &'static str {
+        self.pick("Seam & duplicate rows", "Ek yeri ve yinelenen satırlar")
+    }
+    pub fn scroll_seam_label(&self, index: usize, total: usize, confidence: f32) -> String {
+        let pct = (confidence * 100.0).round() as u32;
+        match self.lang {
+            Lang::En => format!("Seam {index}/{total} (match {pct}%)"),
+            Lang::Tr => format!("Ek yeri {index}/{total} (eşleşme %{pct})"),
+        }
+    }
+    pub fn scroll_overlap_px(&self) -> &'static str {
+        self.pick("Overlap trim (px)", "Örtüşme düzeltmesi (px)")
+    }
+    pub fn scroll_reset_auto(&self) -> &'static str {
+        self.pick("Reset auto", "Otomatiğe dön")
+    }
+    pub fn scroll_drop_frame(&self, frame_num: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Remove frame #{frame_num}"),
+            Lang::Tr => format!("#{frame_num}. kareyi kaldır"),
+        }
+    }
+    pub fn scroll_exceeds_album_limit(&self, parts: usize) -> String {
+        match self.lang {
+            Lang::En => format!(
+                "This image exceeds the album/editor limit (40 MP or 16,384 px height). Save as {parts} split PNG files so every part opens cleanly in the album."
+            ),
+            Lang::Tr => format!(
+                "Bu görüntü albüm/editör sınırını (40 MP veya 16.384 px yükseklik) aşıyor. Her parçanın albümde sorunsuz açılması için {parts} parça hâlinde kaydetmeniz önerilir."
+            ),
+        }
+    }
+    pub fn scroll_save_split(&self, parts: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Save as {parts} split PNGs"),
+            Lang::Tr => format!("Bölerek kaydet ({parts} parça)"),
+        }
+    }
+    pub fn scroll_open_editor(&self) -> &'static str {
+        self.pick("Open in Editor", "Editörde aç")
+    }
+    pub fn scroll_save_single(&self) -> &'static str {
+        self.pick("Save PNG", "PNG kaydet")
+    }
+    pub fn scroll_saved_split_notice(&self, parts: usize) -> String {
+        match self.lang {
+            Lang::En => format!("Saved {parts} split PNG files to album"),
+            Lang::Tr => format!("{parts} parça PNG albüme kaydedildi"),
+        }
+    }
+    pub fn scroll_discard(&self) -> &'static str {
+        self.pick("Discard", "Vazgeç")
+    }
+    pub fn scroll_low_confidence_hint(&self) -> &'static str {
+        self.pick(
+            "Low match confidence — check seam preview for duplicated or missing lines.",
+            "Düşük eşleşme güveni — yinelenen veya eksik satırlar için ek yerini kontrol edin.",
         )
     }
 }

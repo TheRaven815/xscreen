@@ -270,7 +270,7 @@ pub fn upload(ctx: &egui::Context, bytes: usize, atlas: Duration) {
     }
 }
 
-fn memory() -> usize {
+fn process_memory() -> PROCESS_MEMORY_COUNTERS {
     let mut counters = PROCESS_MEMORY_COUNTERS::default();
     unsafe {
         let _ = GetProcessMemoryInfo(
@@ -279,7 +279,16 @@ fn memory() -> usize {
             size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         );
     }
-    counters.WorkingSetSize
+    counters
+}
+
+fn memory() -> usize {
+    process_memory().WorkingSetSize
+}
+
+#[cfg(test)]
+pub fn peak_working_set() -> usize {
+    process_memory().PeakWorkingSetSize
 }
 
 fn cpu_time() -> Option<u64> {

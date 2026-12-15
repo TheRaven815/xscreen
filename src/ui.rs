@@ -229,7 +229,18 @@ pub(super) enum UiIcon {
     Redo,
     Check,
     Duplicate,
-    Front,
+    Lock,
+    Unlock,
+    Group,
+    Align,
+    Layers,
+    Project,
+    Timer,
+    ChevronDown,
+    Star,
+    StarFilled,
+    Tag,
+    Scroll,
 }
 
 pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
@@ -444,11 +455,117 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             painter.rect_stroke(a, 1.0 * s, stroke, egui::StrokeKind::Middle);
             painter.rect_stroke(b, 1.0 * s, stroke, egui::StrokeKind::Middle);
         }
-        UiIcon::Front => {
-            painter.line_segment([pt(0.0, 4.5), pt(0.0, -4.2)], stroke);
-            painter.line_segment([pt(-3.2, -1.0), pt(0.0, -4.4)], stroke);
-            painter.line_segment([pt(3.2, -1.0), pt(0.0, -4.4)], stroke);
-            painter.line_segment([pt(-4.5, -5.4), pt(4.5, -5.4)], stroke);
+        UiIcon::Lock => {
+            let body = Rect::from_min_max(pt(-4.4, -0.6), pt(4.4, 5.2));
+            painter.rect_stroke(body, 1.4 * s, stroke, egui::StrokeKind::Middle);
+            let shackle = [
+                pt(-2.5, -0.6),
+                pt(-2.5, -3.4),
+                pt(-1.3, -4.8),
+                pt(1.3, -4.8),
+                pt(2.5, -3.4),
+                pt(2.5, -0.6),
+            ];
+            painter.add(egui::Shape::line(shackle.to_vec(), stroke));
+        }
+        UiIcon::Unlock => {
+            let body = Rect::from_min_max(pt(-4.4, -0.6), pt(4.4, 5.2));
+            painter.rect_stroke(body, 1.4 * s, stroke, egui::StrokeKind::Middle);
+            let shackle = [
+                pt(-2.5, -0.6),
+                pt(-2.5, -3.4),
+                pt(-1.3, -4.8),
+                pt(1.4, -4.8),
+                pt(2.6, -3.5),
+            ];
+            painter.add(egui::Shape::line(shackle.to_vec(), stroke));
+        }
+        UiIcon::Group => {
+            let a = Rect::from_min_max(pt(-5.2, -5.2), pt(0.6, 0.6));
+            let b = Rect::from_min_max(pt(-0.6, -0.6), pt(5.2, 5.2));
+            painter.rect_stroke(a, 1.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(b, 1.0 * s, stroke, egui::StrokeKind::Middle);
+            for (x, y) in [(-5.8, -5.8), (5.8, -5.8), (-5.8, 5.8), (5.8, 5.8)] {
+                painter.circle_filled(pt(x, y), 1.1 * s, color);
+            }
+        }
+        UiIcon::Align => {
+            painter.line_segment([pt(-5.0, -5.2), pt(-5.0, 5.2)], stroke);
+            let top = Rect::from_min_max(pt(-2.6, -3.6), pt(4.8, -0.8));
+            let bot = Rect::from_min_max(pt(-2.6, 0.8), pt(2.2, 3.6));
+            painter.rect_stroke(top, 0.8 * s, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(bot, 0.8 * s, stroke, egui::StrokeKind::Middle);
+        }
+        UiIcon::Layers => {
+            let top = [pt(0.0, -5.2), pt(5.4, -2.0), pt(0.0, 1.2), pt(-5.4, -2.0), pt(0.0, -5.2)];
+            painter.add(egui::Shape::line(top.to_vec(), stroke));
+            let mid = [pt(-5.4, 1.2), pt(0.0, 4.2), pt(5.4, 1.2)];
+            painter.add(egui::Shape::line(mid.to_vec(), stroke));
+        }
+        UiIcon::Project => {
+            let page = [
+                pt(-4.4, -5.4),
+                pt(1.4, -5.4),
+                pt(4.4, -2.4),
+                pt(4.4, 5.4),
+                pt(-4.4, 5.4),
+                pt(-4.4, -5.4),
+            ];
+            painter.add(egui::Shape::line(page.to_vec(), stroke));
+            painter.line_segment([pt(1.4, -5.4), pt(1.4, -2.4)], stroke);
+            painter.line_segment([pt(1.4, -2.4), pt(4.4, -2.4)], stroke);
+            painter.line_segment([pt(-2.2, 0.6), pt(2.2, 0.6)], stroke);
+            painter.line_segment([pt(-2.2, 3.0), pt(1.4, 3.0)], stroke);
+        }
+        UiIcon::Timer => {
+            painter.circle_stroke(pt(0.0, 0.8), 4.6 * s, stroke);
+            painter.line_segment([pt(-1.8, -5.2), pt(1.8, -5.2)], stroke);
+            painter.line_segment([pt(0.0, 0.8), pt(0.0, -1.8)], stroke);
+            painter.line_segment([pt(0.0, 0.8), pt(2.4, 2.0)], stroke);
+        }
+        UiIcon::ChevronDown => {
+            let v = [pt(-3.6, -1.6), pt(0.0, 2.2), pt(3.6, -1.6)];
+            painter.add(egui::Shape::line(v.to_vec(), stroke));
+        }
+        UiIcon::Star | UiIcon::StarFilled => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let r = if i % 2 == 0 { 5.8 } else { 2.5 };
+                pts.push(pt(ang.cos() * r, ang.sin() * r));
+            }
+            if matches!(icon, UiIcon::StarFilled) {
+                painter.add(egui::Shape::convex_polygon(
+                    pts.clone(),
+                    color,
+                    Stroke::NONE,
+                ));
+                // Overlay stroke for crisp star tips
+                pts.push(pts[0]);
+                painter.add(egui::Shape::line(pts, Stroke::new(1.0 * s, color)));
+            } else {
+                pts.push(pts[0]);
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
+        UiIcon::Tag => {
+            let outline = [
+                pt(-5.0, -5.0),
+                pt(0.2, -5.0),
+                pt(5.2, 0.0),
+                pt(0.2, 5.0),
+                pt(-5.0, 0.0),
+                pt(-5.0, -5.0),
+            ];
+            painter.add(egui::Shape::line(outline.to_vec(), stroke));
+            painter.circle_filled(pt(-2.5, -2.5), 1.1 * s, color);
+        }
+        UiIcon::Scroll => {
+            let r = Rect::from_min_max(pt(-4.2, -5.4), pt(4.2, 5.4));
+            painter.rect_stroke(r, 1.5 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([pt(0.0, -3.4), pt(0.0, 3.4)], stroke);
+            let down = [pt(-2.2, 1.4), pt(0.0, 3.6), pt(2.2, 1.4)];
+            painter.add(egui::Shape::line(down.to_vec(), stroke));
         }
     }
 }
@@ -899,6 +1016,8 @@ pub(super) enum EditorDiscardAction {
     QuitCapture,
     ReturnToAlbum,
     OpenFile(PathBuf),
+    OpenProject(PathBuf),
+    RecoverProject,
     Paste,
     Capture,
     Pin(Vec<u8>, [u32; 2]),
@@ -907,6 +1026,7 @@ pub(super) enum EditorDiscardAction {
 fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Context) {
     match action {
         EditorDiscardAction::Quit => {
+            crate::project::clear_recovery();
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
         EditorDiscardAction::QuitCapture => {
@@ -920,6 +1040,18 @@ fn run_editor_action(app: &mut App, action: EditorDiscardAction, ctx: &egui::Con
         EditorDiscardAction::OpenFile(path) => {
             app.studio.open_file(path, ctx);
             app.page = Page::Editor;
+        }
+        EditorDiscardAction::OpenProject(path) => {
+            app.studio.open_project_file(path, ctx);
+            app.page = Page::Editor;
+        }
+        EditorDiscardAction::RecoverProject => {
+            if let Some(path) = crate::project::recovery_path() {
+                app.studio.open_recovery_file(path, ctx);
+                app.page = Page::Editor;
+            } else {
+                app.recovery_available = false;
+            }
         }
         EditorDiscardAction::Paste => {
             app.studio.paste_from_clipboard(app.config.lang, ctx);
@@ -943,6 +1075,7 @@ pub(super) fn request_editor_action(
     if app.editor_discard.is_some() {
         return;
     }
+    app.studio.editor.finish_drag();
     app.studio.editor.commit_text();
     app.studio.editor.commit();
     if app.studio.saving || app.studio.loading || app.studio.is_modified() {
@@ -1158,12 +1291,6 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     let s = Strings::new(app.config.lang);
     let confirmation_was_open = app.editor_discard.is_some();
 
-    let album_failed = app.album.poll(ctx, &s);
-    if album_failed && app.quitting() {
-        app.cancel_quit(ctx);
-        app.error = Some(s.exit_cancelled().into());
-        app.page = Page::Album;
-    }
     if app.page == Page::Album && app.album.entries.is_empty() && !app.album.loading {
         app.album.refresh(app.config.save_folder(), ctx, false);
     }
@@ -1171,30 +1298,6 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         app.studio.ensure_ready(ctx);
     }
 
-    let waiting_for_studio =
-        app.studio.saving || app.studio.loading || app.studio.pending_copies > 0;
-    let studio_out = app.studio.poll(ctx, &s);
-    if let Some(inv) = studio_out.invalidate_album_path {
-        app.album.invalidate_path(&inv);
-    }
-    if studio_out.refresh_album {
-        app.album.refresh_after_write(app.config.save_folder(), ctx);
-    }
-    if let Some(notice) = studio_out.notice {
-        app.album.set_notice(notice);
-    }
-    if app.quitting() {
-        if waiting_for_studio && app.studio.error.is_some() && !app.studio.is_modified() {
-            app.cancel_quit(ctx);
-            app.error = Some(s.exit_cancelled().into());
-        } else if !app.work_pending()
-            && !app.studio.is_modified()
-            && matches!(app.editor_discard, Some(EditorDiscardAction::Quit))
-        {
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return;
-        }
-    }
     // An in-flight save can finish with newer edits still on the canvas.
     // Only continue when the exact current document is safely on disk.
     if confirmation_was_open
@@ -1223,8 +1326,12 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         && app.page != Page::Editor
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if app.page == Page::Album && app.album.preview.is_some() {
+        if app.page == Page::Album && app.album.batch_modal.is_some() {
+            app.album.close_batch_modal();
+        } else if app.page == Page::Album && app.album.preview.is_some() {
             app.album.close_preview();
+        } else if app.page == Page::Album && app.album.selected_count() > 0 {
+            app.album.clear_selection();
         } else {
             app.cancel_hotkey_recording();
             app.settings = false;
@@ -1290,53 +1397,111 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                     });
             }
 
-            match app.page {
-                Page::Album => {
-                    egui::Frame::NONE
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .show(ui, |ui| gallery_view(app, ui, p, &s));
-                }
-                Page::Editor => {
-                    editor_view(app, ui, p, &s, native_paste);
-                }
-                Page::Settings => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(Margin {
-                                    left: 18,
-                                    right: 18,
-                                    top: 14,
-                                    bottom: 24,
-                                })
-                                .show(ui, |ui| {
-                                    let avail_w = ui.available_width();
-                                    let col_w = avail_w.min(660.0);
-                                    let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::TOP),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            if pad_x > 0.0 {
-                                                ui.add_space(pad_x);
-                                            }
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(col_w, 0.0),
-                                                egui::Layout::top_down(egui::Align::LEFT),
-                                                |ui| settings_view(app, ui, p, &s),
-                                            );
-                                        },
-                                    );
-                                });
+            if app.recovery_available && app.config.effective_auto_recovery() {
+                egui::Frame::NONE
+                    .fill(p.select)
+                    .stroke(Stroke::new(1.0_f32, p.accent))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(s.recovery_banner_text())
+                                    .size(LABEL_SIZE)
+                                    .color(p.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if compact_btn(
+                                        ui,
+                                        Some(UiIcon::Clear),
+                                        Some(s.discard()),
+                                        s.discard(),
+                                        true,
+                                        BtnKind::Subtle,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        crate::project::clear_recovery();
+                                        app.recovery_available = false;
+                                    }
+                                    if compact_btn(
+                                        ui,
+                                        Some(UiIcon::Project),
+                                        Some(s.recovery_recover()),
+                                        s.recovery_recover(),
+                                        true,
+                                        BtnKind::SolidAccent,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        request_editor_action(
+                                            app,
+                                            EditorDiscardAction::RecoverProject,
+                                            ctx,
+                                        );
+                                    }
+                                },
+                            );
                         });
+                    });
+            }
+
+            if app.scroll_review.is_some() {
+                render_scroll_review(app, ui, p, &s);
+            } else {
+                match app.page {
+                    Page::Album => {
+                        egui::Frame::NONE
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| gallery_view(app, ui, p, &s));
+                    }
+                    Page::Editor => {
+                        editor_view(app, ui, p, &s, native_paste);
+                    }
+                    Page::Settings => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .inner_margin(Margin {
+                                        left: 18,
+                                        right: 18,
+                                        top: 14,
+                                        bottom: 24,
+                                    })
+                                    .show(ui, |ui| {
+                                        let avail_w = ui.available_width();
+                                        let col_w = avail_w.min(660.0);
+                                        let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::TOP),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                if pad_x > 0.0 {
+                                                    ui.add_space(pad_x);
+                                                }
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(col_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| settings_view(app, ui, p, &s),
+                                                );
+                                            },
+                                        );
+                                    });
+                            });
+                    }
                 }
             }
         });
     render_editor_discard(app, ctx, p, &s, !confirmation_was_open);
     if app.page == Page::Album && app.editor_discard.is_none() {
         render_delete_dialog(app, ctx, p, &s);
+        render_album_batch_modal(app, ctx, p, &s);
     }
 }
 
@@ -1402,6 +1567,67 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                 // Right-aligned global actions first so center gets remaining space cleanly
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
+
+                    let cap_menu_btn = compact_btn(
+                        ui,
+                        Some(UiIcon::ChevronDown),
+                        None,
+                        s.capture_options_tip(),
+                        true,
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .on_hover_text(s.capture_options_tip());
+                    egui::Popup::menu(&cap_menu_btn)
+                        .id(egui::Id::new("capture_options_menu"))
+                        .frame(
+                            egui::Frame::new()
+                                .inner_margin(4)
+                                .corner_radius(RADIUS_MD_U8)
+                                .fill(p.bar)
+                                .stroke(Stroke::new(1.0_f32, p.line)),
+                        )
+                        .show(|ui| {
+                            ui.set_min_width(228.0);
+                            let repeat_sc = app.repeat_hotkey.map(|h| h.label());
+                            let has_last = app.config.last_capture.is_some();
+                            ui.add_enabled_ui(has_last, |ui| {
+                                if context_menu_action(
+                                    ui,
+                                    UiIcon::Capture,
+                                    s.repeat_last_region(),
+                                    repeat_sc.as_deref(),
+                                    p,
+                                ) {
+                                    app.repeat_last_capture(ui.ctx(), std::time::Instant::now());
+                                }
+                            });
+                            if context_menu_action(
+                                ui,
+                                UiIcon::Scroll,
+                                s.scroll_capture(),
+                                None,
+                                p,
+                            ) {
+                                app.start_scroll_capture_select(ui.ctx());
+                            }
+                            context_menu_separator(ui);
+                            for secs in [3u8, 5, 10] {
+                                let lbl = s.delay_seconds(secs);
+                                if context_menu_action(ui, UiIcon::Timer, &lbl, None, p) {
+                                    app.start_delayed_capture(ui.ctx(), secs, false);
+                                }
+                            }
+                            if has_last {
+                                context_menu_separator(ui);
+                                for secs in [3u8, 5, 10] {
+                                    let lbl = s.delay_repeat_seconds(secs);
+                                    if context_menu_action(ui, UiIcon::Timer, &lbl, None, p) {
+                                        app.start_delayed_capture(ui.ctx(), secs, true);
+                                    }
+                                }
+                            }
+                        });
 
                     let cap_tip = match &app.hotkey {
                         Some(hk) => format!("{} ({})", s.new_capture_tip(), hk.label()),
@@ -1741,6 +1967,23 @@ fn render_status_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings
                                     .color(p.muted),
                             );
                         }
+                        if app.studio.project_path.is_some() {
+                            let badge = if app.studio.has_hidden_raw_pixels() {
+                                s.project_raw_badge()
+                            } else {
+                                s.project_badge()
+                            };
+                            ui.label(
+                                RichText::new(badge)
+                                    .size(CAPTION_SIZE)
+                                    .color(if app.studio.has_hidden_raw_pixels() {
+                                        Color32::from_rgb(245, 158, 11)
+                                    } else {
+                                        p.accent_bright
+                                    }),
+                            )
+                            .on_hover_text(s.project_raw_hint());
+                        }
                     });
                 }
             });
@@ -1907,6 +2150,28 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         return;
     }
 
+    // Keyboard shortcut: Ctrl+A selects all visible/filtered album items when not typing.
+    if !preview_open
+        && app.album.batch_modal.is_none()
+        && app.album.deletion.is_none()
+        && !ui.ctx().wants_keyboard_input()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+    {
+        app.album.select_all_filtered();
+    }
+
+    // Compact filter bar: Favorites toggle, Date range, Tag filter, Select all
+    if !preview_open {
+        render_album_filter_bar(app, ui, p, s);
+        if app.album.selected_count() > 0 {
+            ui.add_space(6.0);
+            render_album_batch_bar(app, ui, p, s);
+        }
+        ui.add_space(6.0);
+    }
+
     let total = app.album.update_filter();
     if !preview_open && total == 0 {
         ui.add_space(48.0);
@@ -1921,15 +2186,15 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             if compact_btn(
                 ui,
                 Some(UiIcon::Clear),
-                Some(s.clear_search()),
-                s.clear_search(),
+                Some(s.clear_filters()),
+                s.clear_filters(),
                 true,
                 BtnKind::Subtle,
                 p,
             )
             .clicked()
             {
-                app.album.query.clear();
+                app.album.clear_filters();
             }
         });
         return;
@@ -1949,6 +2214,10 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let mut copy_path: Option<PathBuf> = None;
     let mut open_ext_path: Option<PathBuf> = None;
     let mut delete_path: Option<PathBuf> = None;
+    let mut star_toggle_path: Option<PathBuf> = None;
+    let mut select_toggle_path: Option<PathBuf> = None;
+    let mut select_range_path: Option<PathBuf> = None;
+    let any_selected = app.album.selected_count() > 0;
 
     ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
     egui::ScrollArea::vertical()
@@ -1974,11 +2243,23 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
                         // Hover quick actions at top-right of thumbnail
                         let pointer_in_tile = !preview_open && ui.rect_contains_pointer(rect);
+                        let is_selected = app.album.is_selected(&entry.path);
+                        let is_starred = app.album.is_starred(&entry.path);
                         let highlighted =
-                            !preview_open && (response.has_focus() || pointer_in_tile);
+                            !preview_open && (response.has_focus() || pointer_in_tile || is_selected);
 
-                        let border_col = if highlighted { p.accent_bright } else { p.line };
-                        ui.painter().rect_filled(rect, RADIUS_MD, p.bar);
+                        let border_col = if is_selected {
+                            p.accent_bright
+                        } else if highlighted {
+                            p.accent
+                        } else {
+                            p.line
+                        };
+                        ui.painter().rect_filled(
+                            rect,
+                            RADIUS_MD,
+                            if is_selected { p.select } else { p.bar },
+                        );
                         ui.painter().rect_filled(well_rect, RADIUS_SM, p.canvas);
 
                         match app.album.thumbnails.get(&entry.path) {
@@ -2057,6 +2338,143 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
                         // Hover quick action overlay bar (Edit, Copy, Open, Delete)
                         let mut quick_clicked = false;
+                        // Top-left selection checkbox and favorite star
+                        if !preview_open && (pointer_in_tile || is_selected || any_selected || is_starred) {
+                            let mut left_x = well_rect.left() + 5.0;
+                            if pointer_in_tile || is_selected || any_selected {
+                                let cb_rect = Rect::from_min_size(
+                                    egui::pos2(left_x, well_rect.top() + 5.0),
+                                    egui::vec2(18.0, 18.0),
+                                );
+                                let cb_resp = ui.interact(
+                                    cb_rect,
+                                    ui.make_persistent_id(("tile_sel", &entry.path)),
+                                    egui::Sense::click(),
+                                );
+                                let cb_fill = if is_selected {
+                                    p.accent
+                                } else {
+                                    Color32::from_rgba_unmultiplied(20, 22, 26, 200)
+                                };
+                                ui.painter().rect_filled(cb_rect, 4.0, cb_fill);
+                                ui.painter().rect_stroke(
+                                    cb_rect,
+                                    4.0,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if is_selected {
+                                            p.accent_bright
+                                        } else {
+                                            Color32::from_white_alpha(120)
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if is_selected {
+                                    draw_ui_icon(
+                                        ui.painter(),
+                                        cb_rect.shrink(3.5),
+                                        UiIcon::Check,
+                                        Color32::WHITE,
+                                    );
+                                }
+                                if cb_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(s.select_card_tip())
+                                    .clicked()
+                                {
+                                    quick_clicked = true;
+                                    if ui.input(|i| i.modifiers.shift) {
+                                        select_range_path = Some(entry.path.clone());
+                                    } else {
+                                        select_toggle_path = Some(entry.path.clone());
+                                    }
+                                }
+                                left_x += 22.0;
+                            }
+                            if pointer_in_tile || is_starred {
+                                let star_rect = Rect::from_min_size(
+                                    egui::pos2(left_x, well_rect.top() + 4.0),
+                                    egui::vec2(20.0, 20.0),
+                                );
+                                let star_resp = ui.interact(
+                                    star_rect,
+                                    ui.make_persistent_id(("tile_star", &entry.path)),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    star_rect,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(20, 22, 26, 205),
+                                );
+                                let star_col = if is_starred {
+                                    Color32::from_rgb(245, 190, 40)
+                                } else {
+                                    Color32::from_rgb(220, 224, 232)
+                                };
+                                draw_ui_icon(
+                                    ui.painter(),
+                                    star_rect.shrink(3.0),
+                                    if is_starred {
+                                        UiIcon::StarFilled
+                                    } else {
+                                        UiIcon::Star
+                                    },
+                                    star_col,
+                                );
+                                if star_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(s.star_toggle_tip(is_starred))
+                                    .clicked()
+                                {
+                                    quick_clicked = true;
+                                    star_toggle_path = Some(entry.path.clone());
+                                }
+                            }
+                        }
+
+                        // Compact tag badges along bottom-left of thumbnail well
+                        let tags = app.album.tags_for(&entry.path);
+                        if !tags.is_empty() {
+                            let mut tx = well_rect.left() + 5.0;
+                            let max_x = well_rect.right() - 5.0;
+                            let ty = well_rect.bottom() - 19.0;
+                            for (ti, tag) in tags.iter().enumerate() {
+                                let label = if ti == 2 && tags.len() > 3 {
+                                    format!("+{}", tags.len() - 2)
+                                } else {
+                                    format!("#{tag}")
+                                };
+                                let g = ui.painter().layout_no_wrap(
+                                    label,
+                                    egui::FontId::proportional(10.0),
+                                    Color32::from_rgb(236, 240, 248),
+                                );
+                                let pill_w = g.size().x + 8.0;
+                                if tx + pill_w > max_x {
+                                    break;
+                                }
+                                let pill = Rect::from_min_size(
+                                    egui::pos2(tx, ty),
+                                    egui::vec2(pill_w, 15.0),
+                                );
+                                ui.painter().rect_filled(
+                                    pill,
+                                    3.0,
+                                    Color32::from_rgba_unmultiplied(18, 22, 30, 215),
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(pill.left() + 4.0, pill.center().y - g.size().y * 0.5),
+                                    g,
+                                    Color32::from_rgb(236, 240, 248),
+                                );
+                                tx += pill_w + 3.0;
+                                if ti == 2 {
+                                    break;
+                                }
+                            }
+                        }
+
                         if pointer_in_tile {
                             let btn_sz = 22.0;
                             let strip_w = btn_sz * 4.0 + 7.0;
@@ -2144,7 +2562,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &entry.name)
                         });
 
-                        compact_context_menu(&response, 128.0, p, |ui| {
+                        compact_context_menu(&response, 156.0, p, |ui| {
                             let action = |ui: &mut egui::Ui, icon, text| {
                                 context_menu_action(ui, icon, text, None, p)
                             };
@@ -2159,6 +2577,21 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                             }
                             if action(ui, UiIcon::Open, s.open_external()) {
                                 open_ext_path = Some(entry.path.clone());
+                            }
+                            context_menu_separator(ui);
+                            if action(
+                                ui,
+                                if is_starred {
+                                    UiIcon::StarFilled
+                                } else {
+                                    UiIcon::Star
+                                },
+                                s.star_toggle_tip(is_starred),
+                            ) {
+                                star_toggle_path = Some(entry.path.clone());
+                            }
+                            if action(ui, UiIcon::Check, s.select_card_tip()) {
+                                select_toggle_path = Some(entry.path.clone());
                             }
                             context_menu_separator(ui);
                             if action(ui, UiIcon::Delete, s.delete()) {
@@ -2184,13 +2617,29 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                                 .on_hover_text(hover_tip)
                                 .clicked()
                         {
-                            preview_path = Some(entry.path.clone());
+                            let mods = ui.input(|i| i.modifiers);
+                            if mods.shift {
+                                select_range_path = Some(entry.path.clone());
+                            } else if mods.command || mods.ctrl {
+                                select_toggle_path = Some(entry.path.clone());
+                            } else {
+                                preview_path = Some(entry.path.clone());
+                            }
                         }
                     }
                 });
             }
         });
 
+    if let Some(path) = star_toggle_path {
+        app.album.toggle_star(&path);
+    }
+    if let Some(path) = select_toggle_path {
+        app.album.toggle_select(&path);
+    }
+    if let Some(path) = select_range_path {
+        app.album.select_range_to(&path);
+    }
     if let Some(path) = preview_path {
         app.album.open_preview(path, ui.ctx());
     }
@@ -2208,7 +2657,7 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         );
     }
     if let Some(path) = copy_path {
-        app.album.copy(path, app.config.copy_png, ui.ctx());
+        app.album.copy(path, app.config.copy_png, ui.ctx(), s);
     }
     if let Some(path) = open_ext_path {
         app.native.open_path(&path);
@@ -2219,6 +2668,1122 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     if let Some(path) = open_in_editor {
         app.album.close_preview();
         request_editor_action(app, EditorDiscardAction::OpenFile(path), ui.ctx());
+    }
+}
+
+fn render_album_filter_bar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    use crate::album::DateRangeFilter;
+    let starred_count = app.album.starred_count();
+    let all_tags = app.album.all_tags();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+
+        let fav_label = if starred_count > 0 {
+            format!("{} ({starred_count})", s.favorites_only())
+        } else {
+            s.favorites_only().to_owned()
+        };
+        if compact_btn(
+            ui,
+            Some(if app.album.only_starred {
+                UiIcon::StarFilled
+            } else {
+                UiIcon::Star
+            }),
+            Some(&fav_label),
+            s.favorites_only(),
+            true,
+            if app.album.only_starred {
+                BtnKind::ActiveTool
+            } else {
+                BtnKind::Subtle
+            },
+            p,
+        )
+        .clicked()
+        {
+            app.album.only_starred = !app.album.only_starred;
+        }
+
+        let date_label = match app.album.date_range {
+            DateRangeFilter::All => s.date_all(),
+            DateRangeFilter::Today => s.date_today(),
+            DateRangeFilter::Last7Days => s.date_last_7(),
+            DateRangeFilter::Last30Days => s.date_last_30(),
+            DateRangeFilter::Custom => s.date_custom(),
+        };
+        egui::ComboBox::from_id_salt("album_date_filter")
+            .selected_text(RichText::new(date_label).size(LABEL_SIZE))
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for (val, text) in [
+                    (DateRangeFilter::All, s.date_all()),
+                    (DateRangeFilter::Today, s.date_today()),
+                    (DateRangeFilter::Last7Days, s.date_last_7()),
+                    (DateRangeFilter::Last30Days, s.date_last_30()),
+                    (DateRangeFilter::Custom, s.date_custom()),
+                ] {
+                    ui.selectable_value(&mut app.album.date_range, val, text);
+                }
+            });
+
+        if app.album.date_range == DateRangeFilter::Custom {
+            ui.add_sized(
+                egui::vec2(104.0, 24.0),
+                egui::TextEdit::singleline(&mut app.album.custom_date_from)
+                    .hint_text(s.date_from_hint())
+                    .font(egui::FontId::monospace(CAPTION_SIZE)),
+            );
+            ui.label(RichText::new("–").color(p.muted));
+            ui.add_sized(
+                egui::vec2(104.0, 24.0),
+                egui::TextEdit::singleline(&mut app.album.custom_date_to)
+                    .hint_text(s.date_to_hint())
+                    .font(egui::FontId::monospace(CAPTION_SIZE)),
+            );
+            let (_, _, invalid) = app.album.custom_date_bounds();
+            if invalid {
+                ui.label(RichText::new(s.date_invalid()).size(CAPTION_SIZE).color(p.err));
+            }
+        }
+
+        if !all_tags.is_empty() || app.album.active_tag.is_some() {
+            let tag_selected_text = app
+                .album
+                .active_tag
+                .as_ref()
+                .map(|t| format!("#{t}"))
+                .unwrap_or_else(|| s.all_tags_label().to_owned());
+            egui::ComboBox::from_id_salt("album_tag_filter")
+                .selected_text(RichText::new(tag_selected_text).size(LABEL_SIZE))
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(app.album.active_tag.is_none(), s.all_tags_label())
+                        .clicked()
+                    {
+                        app.album.active_tag = None;
+                    }
+                    for (tag, count) in &all_tags {
+                        let active = app
+                            .album
+                            .active_tag
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(tag));
+                        if ui
+                            .selectable_label(active, format!("#{tag} ({count})"))
+                            .clicked()
+                        {
+                            app.album.active_tag = Some(tag.clone());
+                        }
+                    }
+                });
+        }
+
+        if app.album.has_active_filters()
+            && compact_btn(
+                ui,
+                Some(UiIcon::Clear),
+                Some(s.clear_filters()),
+                s.clear_filters(),
+                true,
+                BtnKind::Subtle,
+                p,
+            )
+            .clicked()
+        {
+            app.album.clear_filters();
+        }
+
+        if app.album.selected_count() == 0
+            && compact_btn(
+                ui,
+                Some(UiIcon::Check),
+                Some(s.select_all_label()),
+                s.select_all_label(),
+                !app.album.entries.is_empty(),
+                BtnKind::Subtle,
+                p,
+            )
+            .clicked()
+        {
+            app.album.select_all_filtered();
+        }
+    });
+}
+
+fn render_album_batch_bar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    let selected_paths: Vec<PathBuf> = app
+        .album
+        .selected_entries_ordered()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    let count = selected_paths.len();
+    let all_starred = !selected_paths.is_empty()
+        && selected_paths.iter().all(|path| app.album.is_starred(path));
+
+    egui::Frame::NONE
+        .fill(p.select)
+        .stroke(Stroke::new(1.0_f32, p.accent))
+        .corner_radius(CornerRadius::same(RADIUS_MD_U8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.label(
+                    RichText::new(s.album_selected_count(count))
+                        .size(LABEL_SIZE)
+                        .strong()
+                        .color(p.text),
+                );
+                if compact_btn(
+                    ui,
+                    None,
+                    Some(s.select_all_label()),
+                    s.select_all_label(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.select_all_filtered();
+                }
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Clear),
+                    Some(s.clear_selection_label()),
+                    s.clear_selection_label(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.clear_selection();
+                }
+                bar_divider(ui, 22.0, p);
+
+                if compact_btn(
+                    ui,
+                    Some(if all_starred {
+                        UiIcon::Star
+                    } else {
+                        UiIcon::StarFilled
+                    }),
+                    Some(if all_starred {
+                        s.batch_unstar()
+                    } else {
+                        s.batch_star()
+                    }),
+                    s.batch_star(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.set_star_many(&selected_paths, !all_starred);
+                }
+
+                let te = ui.add_sized(
+                    egui::vec2(148.0, 24.0),
+                    egui::TextEdit::singleline(&mut app.album.batch_tag_draft)
+                        .hint_text(s.tag_add_hint())
+                        .font(egui::FontId::proportional(CAPTION_SIZE)),
+                );
+                let add_tags = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || compact_btn(
+                        ui,
+                        Some(UiIcon::Tag),
+                        Some(s.tag_add_btn()),
+                        s.tag_add_btn(),
+                        !app.album.batch_tag_draft.trim().is_empty(),
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .clicked();
+                if add_tags && !app.album.batch_tag_draft.trim().is_empty() {
+                    let raw = std::mem::take(&mut app.album.batch_tag_draft);
+                    app.album.add_tags(&selected_paths, &raw);
+                }
+
+                bar_divider(ui, 22.0, p);
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Editor),
+                    Some(s.batch_rename()),
+                    s.batch_rename(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.open_batch_rename();
+                }
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Folder),
+                    Some(s.batch_move()),
+                    s.batch_move(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.open_batch_move();
+                }
+                if compact_btn(
+                    ui,
+                    Some(UiIcon::Delete),
+                    Some(s.batch_delete()),
+                    s.batch_delete(),
+                    true,
+                    BtnKind::Danger,
+                    p,
+                )
+                .clicked()
+                {
+                    app.album.open_batch_delete();
+                }
+            });
+        });
+}
+
+fn render_album_batch_modal(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
+    use crate::album::{BatchModal, BatchRowStatus};
+    let Some(modal_kind) = app.album.batch_modal.clone() else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let backdrop = if p.light {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 110)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 170)
+    };
+    egui::Area::new(egui::Id::new("album_batch_modal_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, backdrop);
+            if resp.clicked() && !app.album.batch_running() {
+                app.album.close_batch_modal();
+            }
+        });
+
+    let modal_w = (screen.width() - 48.0).clamp(360.0, 680.0);
+    let mut should_close = false;
+    let mut run_rename = false;
+    let mut run_move = false;
+    let mut run_delete = false;
+    let mut pick_folder = false;
+
+    egui::Area::new(egui::Id::new("album_batch_modal_card"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    match modal_kind {
+                        BatchModal::Rename(mut st) => {
+                            let plan = app.album.plan_batch_rename(&st);
+                            let ready = plan
+                                .iter()
+                                .filter(|r| r.status == BatchRowStatus::Ready)
+                                .count();
+                            let conflicts =
+                                plan.iter().filter(|r| r.status.is_conflict()).count();
+
+                            ui.label(
+                                RichText::new(s.batch_rename_title(plan.len()))
+                                    .size(SECTION_SIZE)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                ui.label(RichText::new(s.batch_rename_pattern()).size(LABEL_SIZE).color(p.muted));
+                                ui.add_sized(
+                                    egui::vec2(200.0, 24.0),
+                                    egui::TextEdit::singleline(&mut st.pattern)
+                                        .font(egui::FontId::monospace(LABEL_SIZE)),
+                                );
+                                ui.label(RichText::new(s.batch_rename_start()).size(LABEL_SIZE).color(p.muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut st.start_index)
+                                        .range(0..=99999)
+                                        .speed(1),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(s.batch_rename_pattern_hint())
+                                    .size(CAPTION_SIZE)
+                                    .color(p.muted),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                ui.label(RichText::new(s.batch_rename_find()).size(LABEL_SIZE).color(p.muted));
+                                ui.add_sized(
+                                    egui::vec2(140.0, 24.0),
+                                    egui::TextEdit::singleline(&mut st.find),
+                                );
+                                ui.label(RichText::new(s.batch_rename_replace()).size(LABEL_SIZE).color(p.muted));
+                                ui.add_sized(
+                                    egui::vec2(140.0, 24.0),
+                                    egui::TextEdit::singleline(&mut st.replace),
+                                );
+                            });
+
+                            ui.add_space(10.0);
+                            render_batch_preview_table(ui, &plan, p, s);
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new(s.batch_summary(ready, conflicts))
+                                    .size(LABEL_SIZE)
+                                    .color(if conflicts > 0 { p.err } else { p.muted }),
+                            );
+                            if conflicts > 0 {
+                                ui.label(
+                                    RichText::new(s.batch_resolve_conflicts_hint())
+                                        .size(CAPTION_SIZE)
+                                        .color(p.err),
+                                );
+                            }
+                            if let Some(err) = &st.error {
+                                ui.label(RichText::new(err).size(CAPTION_SIZE).color(p.err));
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let can_apply = !st.running && ready > 0 && conflicts == 0;
+                                    if compact_btn(
+                                        ui,
+                                        Some(UiIcon::Check),
+                                        Some(s.batch_apply()),
+                                        s.batch_apply(),
+                                        can_apply,
+                                        BtnKind::SolidAccent,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        run_rename = true;
+                                    }
+                                    if compact_btn(
+                                        ui,
+                                        None,
+                                        Some(s.cancel()),
+                                        s.cancel(),
+                                        !st.running,
+                                        BtnKind::Subtle,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        should_close = true;
+                                    }
+                                });
+                            });
+                            if let Some(BatchModal::Rename(cur)) = &mut app.album.batch_modal {
+                                cur.pattern = st.pattern;
+                                cur.start_index = st.start_index;
+                                cur.find = st.find;
+                                cur.replace = st.replace;
+                            }
+                        }
+                        BatchModal::Move(mut st) => {
+                            let target_path = PathBuf::from(st.target_dir.trim());
+                            let plan = if st.target_dir.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                app.album.plan_batch_move(&target_path)
+                            };
+                            let ready = plan
+                                .iter()
+                                .filter(|r| r.status == BatchRowStatus::Ready)
+                                .count();
+                            let conflicts =
+                                plan.iter().filter(|r| r.status.is_conflict()).count();
+
+                            ui.label(
+                                RichText::new(s.batch_move_title(app.album.selected_count()))
+                                    .size(SECTION_SIZE)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(s.batch_move_dest()).size(LABEL_SIZE).color(p.muted));
+                                let te_w = (modal_w - 230.0).max(160.0);
+                                ui.add_sized(
+                                    egui::vec2(te_w, 24.0),
+                                    egui::TextEdit::singleline(&mut st.target_dir)
+                                        .font(egui::FontId::monospace(CAPTION_SIZE)),
+                                );
+                                if compact_btn(
+                                    ui,
+                                    Some(UiIcon::Folder),
+                                    Some(s.batch_move_browse()),
+                                    s.batch_move_browse(),
+                                    !st.picking_folder && !st.running,
+                                    BtnKind::Subtle,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    pick_folder = true;
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut st.skip_conflicts, s.batch_move_skip_conflicts());
+                            ui.add_space(8.0);
+                            render_batch_preview_table(ui, &plan, p, s);
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new(s.batch_summary(ready, conflicts))
+                                    .size(LABEL_SIZE)
+                                    .color(if conflicts > 0 && !st.skip_conflicts {
+                                        p.err
+                                    } else {
+                                        p.muted
+                                    }),
+                            );
+                            if conflicts > 0 && !st.skip_conflicts {
+                                ui.label(
+                                    RichText::new(s.batch_resolve_conflicts_hint())
+                                        .size(CAPTION_SIZE)
+                                        .color(p.err),
+                                );
+                            }
+                            if let Some(err) = &st.error {
+                                ui.label(RichText::new(err).size(CAPTION_SIZE).color(p.err));
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let can_apply = !st.running
+                                        && !st.target_dir.trim().is_empty()
+                                        && ready > 0
+                                        && (conflicts == 0 || st.skip_conflicts);
+                                    if compact_btn(
+                                        ui,
+                                        Some(UiIcon::Check),
+                                        Some(s.batch_apply()),
+                                        s.batch_apply(),
+                                        can_apply,
+                                        BtnKind::SolidAccent,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        run_move = true;
+                                    }
+                                    if compact_btn(
+                                        ui,
+                                        None,
+                                        Some(s.cancel()),
+                                        s.cancel(),
+                                        !st.running,
+                                        BtnKind::Subtle,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        should_close = true;
+                                    }
+                                });
+                            });
+                            if let Some(BatchModal::Move(cur)) = &mut app.album.batch_modal {
+                                cur.target_dir = st.target_dir;
+                                cur.skip_conflicts = st.skip_conflicts;
+                            }
+                        }
+                        BatchModal::Delete(st) => {
+                            ui.label(
+                                RichText::new(s.batch_delete_title(st.paths.len()))
+                                    .size(SECTION_SIZE)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(8.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for path in &st.paths {
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        ui.label(RichText::new(name).size(CAPTION_SIZE).color(p.muted));
+                                    }
+                                });
+                            if let Some(err) = &st.error {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(err).size(CAPTION_SIZE).color(p.err));
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if compact_btn(
+                                        ui,
+                                        Some(UiIcon::Delete),
+                                        Some(s.delete()),
+                                        s.delete(),
+                                        !st.running,
+                                        BtnKind::Danger,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        run_delete = true;
+                                    }
+                                    if compact_btn(
+                                        ui,
+                                        None,
+                                        Some(s.cancel()),
+                                        s.cancel(),
+                                        !st.running,
+                                        BtnKind::Subtle,
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
+                                        should_close = true;
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+        });
+
+    if should_close {
+        app.album.close_batch_modal();
+    } else if pick_folder {
+        app.album.pick_batch_move_folder(ctx, s.batch_move_dest());
+    } else if run_rename {
+        app.album.execute_batch_rename(ctx);
+    } else if run_move {
+        app.album.execute_batch_move(ctx);
+    } else if run_delete {
+        app.album.execute_batch_delete(ctx);
+    }
+}
+
+fn render_batch_preview_table(
+    ui: &mut egui::Ui,
+    rows: &[crate::album::BatchPreviewRow],
+    p: Palette,
+    s: &Strings,
+) {
+    use crate::album::BatchRowStatus;
+    egui::Frame::NONE
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.line))
+        .corner_radius(CornerRadius::same(RADIUS_SM_U8))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let col_src = (avail_w * 0.34).max(90.0);
+            let col_dst = (avail_w * 0.36).max(90.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui(egui::vec2(col_src, 18.0), |ui| {
+                    ui.label(RichText::new(s.batch_col_source()).size(CAPTION_SIZE).strong().color(p.muted));
+                });
+                ui.allocate_ui(egui::vec2(col_dst, 18.0), |ui| {
+                    ui.label(RichText::new(s.batch_col_target()).size(CAPTION_SIZE).strong().color(p.muted));
+                });
+                ui.label(RichText::new(s.batch_col_status()).size(CAPTION_SIZE).strong().color(p.muted));
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(210.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for row in rows {
+                        let (status_text, status_col) = match &row.status {
+                            BatchRowStatus::Ready => (s.batch_status_ready().to_owned(), p.success),
+                            BatchRowStatus::Unchanged => {
+                                (s.batch_status_unchanged().to_owned(), p.muted)
+                            }
+                            BatchRowStatus::SameFolder => {
+                                (s.batch_status_same_folder().to_owned(), p.muted)
+                            }
+                            BatchRowStatus::ConflictExists => {
+                                (s.batch_status_conflict_exists().to_owned(), p.err)
+                            }
+                            BatchRowStatus::ConflictDuplicate => {
+                                (s.batch_status_conflict_dup().to_owned(), p.err)
+                            }
+                            BatchRowStatus::InvalidName(reason) => {
+                                (format!("{}: {reason}", s.batch_status_invalid()), p.err)
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(egui::vec2(col_src, 18.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.source_name)
+                                            .monospace()
+                                            .size(CAPTION_SIZE)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.allocate_ui(egui::vec2(col_dst, 18.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.target_name)
+                                            .monospace()
+                                            .size(CAPTION_SIZE)
+                                            .color(if row.status.is_conflict() {
+                                                p.err
+                                            } else {
+                                                p.text
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(status_text)
+                                        .size(CAPTION_SIZE)
+                                        .color(status_col),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
+fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    let ctx = ui.ctx().clone();
+    let Some(review) = &mut app.scroll_review else {
+        return;
+    };
+    review.ensure_preview_textures(&ctx);
+    review.ensure_seam_closeup(&ctx);
+
+    let width = review.session.width();
+    let total_h = review.session.stitched_height();
+    let total_mp = review.session.stitched_pixels() as f64 / 1_000_000.0;
+    let frames_count = review.session.frames.len();
+    let exceeds = review.session.exceeds_album_limit();
+    let split_ranges = review.session.recommended_split_ranges();
+    let split_parts = split_ranges.len();
+    let seams = review.session.seam_y_positions();
+    let exporting = review.exporting.is_some();
+
+    let mut do_open_editor = false;
+    let mut do_save_single = false;
+    let mut do_save_split = false;
+    let mut do_discard = false;
+
+    egui::SidePanel::right("scroll_review_controls")
+        .resizable(false)
+        .exact_width(316.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bar)
+                .stroke(Stroke::new(1.0_f32, p.line))
+                .inner_margin(Margin::same(14)),
+        )
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(s.scroll_review_title())
+                            .size(SECTION_SIZE)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{width} × {total_h} px · {total_mp:.1} MP · {frames_count}"
+                        ))
+                        .monospace()
+                        .size(CAPTION_SIZE)
+                        .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+
+                    if exceeds {
+                        egui::Frame::NONE
+                            .fill(p.err_soft)
+                            .stroke(Stroke::new(1.0_f32, p.err))
+                            .corner_radius(CornerRadius::same(RADIUS_MD_U8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(s.scroll_exceeds_album_limit(split_parts))
+                                        .size(CAPTION_SIZE)
+                                        .color(p.err),
+                                );
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    // Sticky header & footer trim controls
+                    let max_top = review.session.max_sticky_top();
+                    let mut top_val = review.session.sticky_top_px;
+                    ui.label(
+                        RichText::new(s.scroll_sticky_header())
+                            .size(LABEL_SIZE)
+                            .color(p.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut top_val, 0..=max_top.max(1)).suffix(" px"));
+                    });
+                    if top_val != review.session.sticky_top_px {
+                        review.session.set_sticky_top(top_val);
+                    }
+
+                    ui.add_space(6.0);
+                    let max_bot = review.session.max_sticky_bottom();
+                    let mut bot_val = review.session.sticky_bottom_px;
+                    ui.label(
+                        RichText::new(s.scroll_sticky_footer())
+                            .size(LABEL_SIZE)
+                            .color(p.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut bot_val, 0..=max_bot.max(1)).suffix(" px"));
+                    });
+                    if bot_val != review.session.sticky_bottom_px {
+                        review.session.set_sticky_bottom(bot_val);
+                    }
+
+                    // Seam & duplicate-row fine tuning
+                    if !review.session.joins.is_empty() {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(s.scroll_seam_section())
+                                .size(LABEL_SIZE)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                        let join_count = review.session.joins.len();
+                        let active = review.active_seam.min(join_count - 1);
+                        review.active_seam = active;
+                        let cur_join = review.session.joins[active];
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(active > 0, egui::Button::new("◀"))
+                                .clicked()
+                            {
+                                review.active_seam = active.saturating_sub(1);
+                            }
+                            ui.label(
+                                RichText::new(s.scroll_seam_label(
+                                    active + 1,
+                                    join_count,
+                                    cur_join.confidence,
+                                ))
+                                .size(CAPTION_SIZE)
+                                .color(if cur_join.confidence < 0.75 {
+                                    Color32::from_rgb(240, 175, 45)
+                                } else {
+                                    p.text
+                                }),
+                            );
+                            if ui
+                                .add_enabled(active + 1 < join_count, egui::Button::new("▶"))
+                                .clicked()
+                            {
+                                review.active_seam = (active + 1).min(join_count - 1);
+                            }
+                        });
+
+                        if cur_join.confidence < 0.75 {
+                            ui.label(
+                                RichText::new(s.scroll_low_confidence_hint())
+                                    .size(CAPTION_SIZE)
+                                    .color(Color32::from_rgb(240, 175, 45)),
+                            );
+                        }
+
+                        // Zoomed seam close-up strip
+                        review.ensure_seam_closeup(&ctx);
+                        if let Some((_, _, local_seam_y, tex)) = &review.seam_closeup {
+                            ui.add_space(4.0);
+                            let tex_sz = tex.size_vec2().max(egui::vec2(1.0, 1.0));
+                            let avail_w = ui.available_width().max(120.0);
+                            let draw_h = (tex_sz.y / tex_sz.x * avail_w).clamp(64.0, 150.0);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(avail_w, draw_h),
+                                egui::Sense::hover(),
+                            );
+                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
+                                .paint_at(ui, rect);
+                            let frac = (*local_seam_y as f32 / tex_sz.y.max(1.0)).clamp(0.0, 1.0);
+                            let sy = rect.top() + rect.height() * frac;
+                            ui.painter().line_segment(
+                                [egui::pos2(rect.left(), sy), egui::pos2(rect.right(), sy)],
+                                Stroke::new(1.5_f32, p.accent_bright),
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                3.0,
+                                Stroke::new(1.0_f32, p.line),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        let max_ov = review.session.max_overlap_px();
+                        let mut ov = cur_join.overlap_px;
+                        ui.label(
+                            RichText::new(s.scroll_overlap_px())
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                        ui.add(egui::Slider::new(&mut ov, 0..=max_ov.max(1)).suffix(" px"));
+                        ui.horizontal(|ui| {
+                            for (lbl, delta) in [("-10", -10i32), ("-1", -1), ("+1", 1), ("+10", 10)] {
+                                if ui.small_button(lbl).clicked() {
+                                    ov = (ov as i32 + delta).clamp(0, max_ov as i32) as u32;
+                                }
+                            }
+                            if ui.small_button(s.scroll_reset_auto()).clicked() {
+                                review.session.reset_seam_overlap(active);
+                                ov = review.session.joins[active].overlap_px;
+                            }
+                        });
+                        if ov != review.session.joins[active].overlap_px {
+                            review.session.set_seam_overlap(active, ov);
+                        }
+
+                        ui.add_space(6.0);
+                        let drop_label = s.scroll_drop_frame(active + 2);
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Delete),
+                            Some(&drop_label),
+                            &drop_label,
+                            !exporting && review.session.frames.len() > 1,
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            review.session.remove_frame(active + 1);
+                            review.active_seam =
+                                active.min(review.session.joins.len().saturating_sub(1));
+                        }
+                    }
+
+                    if let Some(err) = &review.error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).size(CAPTION_SIZE).color(p.err));
+                    }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    if exceeds {
+                        let split_lbl = s.scroll_save_split(split_parts);
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Save),
+                            Some(&split_lbl),
+                            &split_lbl,
+                            !exporting,
+                            BtnKind::SolidAccent,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            do_save_split = true;
+                        }
+                    } else {
+                        if compact_btn(
+                            ui,
+                            Some(UiIcon::Editor),
+                            Some(s.scroll_open_editor()),
+                            s.scroll_open_editor(),
+                            !exporting,
+                            BtnKind::SolidAccent,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            do_open_editor = true;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if compact_btn(
+                                ui,
+                                Some(UiIcon::Save),
+                                Some(s.scroll_save_single()),
+                                s.scroll_save_single(),
+                                !exporting,
+                                BtnKind::Subtle,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                do_save_single = true;
+                            }
+                            if split_parts > 1 {
+                                let split_lbl = s.scroll_save_split(split_parts);
+                                if compact_btn(
+                                    ui,
+                                    Some(UiIcon::SaveCopy),
+                                    Some(&split_lbl),
+                                    &split_lbl,
+                                    !exporting,
+                                    BtnKind::Subtle,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    do_save_split = true;
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    if compact_btn(
+                        ui,
+                        Some(UiIcon::Clear),
+                        Some(s.scroll_discard()),
+                        s.scroll_discard(),
+                        !exporting,
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        do_discard = true;
+                    }
+                });
+        });
+
+    // Main scrollable tiled stitched preview with clickable seam lines
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(Margin::same(14)))
+        .show_inside(ui, |ui| {
+            let avail_w = (ui.available_width() - 24.0).max(160.0);
+            let display_w = (width as f32).min(avail_w);
+            let scale = display_w / width.max(1) as f32;
+            egui::ScrollArea::vertical()
+                .id_salt("scroll_review_canvas")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let total_display_h = total_h as f32 * scale;
+                    let pad_x = ((ui.available_width() - display_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        if pad_x > 0.0 {
+                            ui.add_space(pad_x);
+                        }
+                        let (stage_rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(display_w, total_display_h.max(1.0)),
+                            egui::Sense::click(),
+                        );
+                        for (y0, y1, tex) in &review.tile_textures {
+                            let r = Rect::from_min_max(
+                                egui::pos2(stage_rect.left(), stage_rect.top() + *y0 as f32 * scale),
+                                egui::pos2(stage_rect.right(), stage_rect.top() + *y1 as f32 * scale),
+                            );
+                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), r.size()))
+                                .paint_at(ui, r);
+                        }
+                        // Draw seam lines and badges
+                        for (idx, &seam_y) in seams.iter().enumerate() {
+                            let y_screen = stage_rect.top() + seam_y as f32 * scale;
+                            let is_active = idx == review.active_seam;
+                            let low_conf = review
+                                .session
+                                .joins
+                                .get(idx)
+                                .is_some_and(|j| j.confidence < 0.75);
+                            let col = if is_active {
+                                p.accent_bright
+                            } else if low_conf {
+                                Color32::from_rgb(240, 175, 45)
+                            } else {
+                                Color32::from_rgba_unmultiplied(120, 180, 255, 190)
+                            };
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(stage_rect.left(), y_screen),
+                                    egui::pos2(stage_rect.right(), y_screen),
+                                ],
+                                Stroke::new(if is_active { 2.0_f32 } else { 1.0_f32 }, col),
+                            );
+                            let badge = Rect::from_min_size(
+                                egui::pos2(stage_rect.left() + 6.0, y_screen - 9.0),
+                                egui::vec2(28.0, 18.0),
+                            );
+                            ui.painter().rect_filled(badge, 4.0, col);
+                            ui.painter().text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("#{}", idx + 1),
+                                egui::FontId::proportional(10.0),
+                                Color32::BLACK,
+                            );
+                        }
+                        if resp.clicked()
+                            && let Some(pos) = resp.interact_pointer_pos()
+                            && !seams.is_empty()
+                        {
+                            let doc_y = ((pos.y - stage_rect.top()) / scale).max(0.0);
+                            if let Some((nearest, _)) = seams.iter().enumerate().min_by(|a, b| {
+                                ((*a.1 as f32 - doc_y).abs())
+                                    .total_cmp(&((*b.1 as f32 - doc_y).abs()))
+                            }) {
+                                review.active_seam = nearest;
+                            }
+                        }
+                    });
+                });
+        });
+
+    if do_discard {
+        app.scroll_review_discard();
+    } else if do_open_editor {
+        app.scroll_review_open_in_editor(&ctx);
+    } else if do_save_single {
+        app.scroll_review_save_single(&ctx);
+    } else if do_save_split {
+        app.scroll_review_save_split(&ctx);
     }
 }
 
@@ -2398,9 +3963,77 @@ fn render_album_preview(
                         {
                             *open_in_editor = Some(cur_path.clone());
                         }
+                        let pv_starred = app.album.is_starred(&cur_path);
+                        if compact_btn(
+                            ui,
+                            Some(if pv_starred {
+                                UiIcon::StarFilled
+                            } else {
+                                UiIcon::Star
+                            }),
+                            None,
+                            s.star_toggle_tip(pv_starred),
+                            true,
+                            if pv_starred {
+                                BtnKind::ActiveTool
+                            } else {
+                                BtnKind::Subtle
+                            },
+                            p,
+                        )
+                        .on_hover_text(s.star_toggle_tip(pv_starred))
+                        .clicked()
+                        {
+                            app.album.toggle_star(&cur_path);
+                        }
                     });
                 },
             );
+
+            // Compact inline tag editor row inside preview
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                let existing_tags: Vec<String> = app.album.tags_for(&cur_path).to_vec();
+                let mut remove_tag_name: Option<String> = None;
+                for tag in &existing_tags {
+                    let chip = egui::Button::new(
+                        RichText::new(format!("#{tag} ×"))
+                            .size(CAPTION_SIZE)
+                            .color(p.text),
+                    )
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(chip).clicked() {
+                        remove_tag_name = Some(tag.clone());
+                    }
+                }
+                if let Some(t) = remove_tag_name {
+                    app.album.remove_tag(std::slice::from_ref(&cur_path), &t);
+                }
+                let te = ui.add_sized(
+                    egui::vec2(170.0, 22.0),
+                    egui::TextEdit::singleline(&mut app.album.preview_tag_draft)
+                        .hint_text(s.tag_add_hint())
+                        .font(egui::FontId::proportional(CAPTION_SIZE)),
+                );
+                let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || compact_btn(
+                        ui,
+                        Some(UiIcon::Tag),
+                        Some(s.tag_add_btn()),
+                        s.tag_add_btn(),
+                        !app.album.preview_tag_draft.trim().is_empty(),
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .clicked();
+                if submit && !app.album.preview_tag_draft.trim().is_empty() {
+                    let raw = std::mem::take(&mut app.album.preview_tag_draft);
+                    app.album.add_tags(std::slice::from_ref(&cur_path), &raw);
+                }
+            });
 
             // Center image stage
             let stage_rect = Rect::from_min_max(
@@ -2420,7 +4053,7 @@ fn render_album_preview(
                 .and_then(|pv| {
                     if let Some(tex) = &pv.texture {
                         Some((tex.id(), tex.size_vec2()))
-                    } else if let Some(Some(Ok(thumb))) = Some(app.album.thumbnails.get(&pv.path)) {
+                    } else if let Some(Ok(thumb)) = app.album.thumbnails.get(&pv.path) {
                         let sz = pv
                             .size
                             .map(|[w, h]| egui::vec2(w as f32, h as f32))
@@ -2642,9 +4275,20 @@ fn render_album_preview(
 }
 
 fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native_paste: bool) {
-    let ctx = ui.ctx().clone();
+    editor_shortcuts(app, ui.ctx(), s, native_paste);
+    if app.studio.loading || !app.studio.has_image() {
+        editor_placeholder(app, ui, p, s);
+        return;
+    }
+    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    editor_toolbar(app, ui, p, s);
+    editor_properties(app, ui, p, s);
+    render_editor_canvas(app, ui, p, s);
+}
+
+fn editor_shortcuts(app: &mut App, ctx: &egui::Context, s: &Strings, native_paste: bool) {
     let text_editing = app.studio.editor.text_at.is_some();
-    if app.editor_discard.is_none() && text_editing && fresh_escape(&ctx) {
+    if app.editor_discard.is_none() && text_editing && fresh_escape(ctx) {
         app.studio.editor.commit_text();
     }
 
@@ -2652,32 +4296,41 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
     if app.editor_discard.is_none()
         && !app.studio.loading
         && !text_editing
-        && !egui::Popup::is_any_open(&ctx)
+        && !egui::Popup::is_any_open(ctx)
     {
-        if consume_paste_shortcut(&ctx, native_paste)
-            && !(app.studio.has_image() && app.studio.paste_copied_shape(&ctx))
+        if consume_paste_shortcut(ctx, native_paste)
+            && !(app.studio.has_image() && app.studio.paste_copied_shape(ctx))
         {
-            request_editor_action(app, EditorDiscardAction::Paste, &ctx);
+            request_editor_action(app, EditorDiscardAction::Paste, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            app.studio
+                .pick_and_open_project(app.config.save_folder(), app.config.lang, ctx);
         }
         if app.editor_discard.is_none() && !app.studio.loading && app.studio.has_image() {
             if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::S)
+            }) {
+                app.studio
+                    .save_project_or_pick(app.config.save_folder(), app.config.lang, ctx);
+            } else if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::S,
                 )
             }) {
                 app.studio
-                    .save_image(true, app.config.save_folder(), app.config.lang, &ctx);
+                    .save_image(true, app.config.save_folder(), app.config.lang, ctx);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
                 app.studio
-                    .save_image(false, app.config.save_folder(), app.config.lang, &ctx);
+                    .save_image(false, app.config.save_folder(), app.config.lang, ctx);
             }
-            if consume_copy_shortcut(&ctx) {
+            if consume_copy_shortcut(ctx) {
                 if app.studio.editor.selected.is_some() && app.studio.copy_selected_shape() {
                     app.album.set_notice(s.shape_copied_notice());
                 } else {
                     app.studio
-                        .copy_to_clipboard(app.config.copy_png, app.config.lang, &ctx);
+                        .copy_to_clipboard(app.config.copy_png, app.config.lang, ctx);
                 }
             }
             if ctx.input_mut(|i| {
@@ -2686,41 +4339,137 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                     egui::Key::Z,
                 ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
             }) {
-                app.studio.redo(&ctx);
+                app.studio.redo(ctx);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
-                app.studio.undo(&ctx);
+                app.studio.undo(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
-                app.pin_studio_image(&ctx);
+                app.pin_studio_image(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
-                && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
+                && app
+                    .studio
+                    .editor
+                    .duplicate_selected_in(app.studio.image_bounds())
             {
-                app.studio.sync_blurs(&ctx);
+                app.studio.sync_blurs(ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+                && !app.studio.crop_mode
+            {
+                app.studio.editor.select_all();
+            }
+            if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::G,
+                )
+            }) {
+                app.studio.editor.ungroup_selected();
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+                app.studio.editor.group_selected();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+                app.studio.editor.toggle_lock_selected();
+            }
+            let layer_order = if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::CloseBracket,
+                )
+            }) {
+                Some(edit::LayerOrder::Front)
+            } else if ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::CloseBracket))
+            {
+                Some(edit::LayerOrder::Forward)
+            } else if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::OpenBracket,
+                )
+            }) {
+                Some(edit::LayerOrder::Back)
+            } else if ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::OpenBracket))
+            {
+                Some(edit::LayerOrder::Backward)
+            } else {
+                None
+            };
+            if let Some(order) = layer_order
+                && app.studio.editor.reorder_selected(order)
+            {
+                app.studio.sync_blurs(ctx);
+            }
+            if !app.studio.crop_mode && app.studio.editor.selection_count() > 0 {
+                let mut nudge = (0i32, 0i32);
+                let step = if ctx.input(|i| i.modifiers.shift) {
+                    10
+                } else {
+                    1
+                };
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                }) {
+                    nudge.0 -= step;
+                }
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                }) {
+                    nudge.0 += step;
+                }
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+                }) {
+                    nudge.1 -= step;
+                }
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+                }) {
+                    nudge.1 += step;
+                }
+                if nudge != (0, 0) && app.studio.editor.nudge_selected(nudge.0, nudge.1) {
+                    app.studio.sync_blurs(ctx);
+                }
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
             }) && app.studio.editor.delete_selected()
             {
-                app.studio.sync_blurs(&ctx);
+                app.studio.sync_blurs(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 if app.studio.crop_mode && app.studio.crop_rect.is_some() {
-                    app.studio.apply_crop(&ctx);
-                } else if let Some(sel_idx) = app.studio.editor.selected
-                    && matches!(app.studio.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                    app.studio.apply_crop(ctx);
+                } else if app.studio.editor.selection_count() == 1
+                    && let Some(sel_idx) = app.studio.editor.selected
+                    && !app.studio.editor.is_locked(sel_idx)
+                    && matches!(
+                        app.studio.editor.shapes.get(sel_idx),
+                        Some(Shape::Text { .. })
+                    )
                 {
                     app.studio.editor.begin_edit_existing_text(sel_idx);
                 }
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+                && app.studio.editor.selection_count() == 1
                 && let Some(sel_idx) = app.studio.editor.selected
-                && matches!(app.studio.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
+                && !app.studio.editor.is_locked(sel_idx)
+                && matches!(
+                    app.studio.editor.shapes.get(sel_idx),
+                    Some(Shape::Text { .. })
+                )
             {
                 app.studio.editor.begin_edit_existing_text(sel_idx);
             }
-            if fresh_escape(&ctx) {
+            if fresh_escape(ctx) {
                 if app.studio.crop_mode {
                     app.studio.crop_mode = false;
                     app.studio.crop_rect = None;
@@ -2728,13 +4477,13 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                 } else if app.studio.editor.draft.is_some() {
                     app.studio.editor.cancel_draft();
                 } else if app.studio.is_modified() {
-                    request_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
+                    request_editor_action(app, EditorDiscardAction::ReturnToAlbum, ctx);
                 } else if app.studio.editor.selected.is_some() {
                     app.studio.editor.select_shape_index(None);
                 } else if app.studio.editor.tool != Tool::Select {
                     app.studio.editor.select_tool(Tool::Select);
                 } else {
-                    request_editor_action(app, EditorDiscardAction::ReturnToAlbum, &ctx);
+                    request_editor_action(app, EditorDiscardAction::ReturnToAlbum, ctx);
                 }
             }
 
@@ -2767,12 +4516,14 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                 app.studio.crop_mode = !app.studio.crop_mode;
                 app.studio.crop_rect = None;
             }
-        } else if !app.studio.loading && fresh_escape(&ctx) {
+        } else if !app.studio.loading && fresh_escape(ctx) {
             app.page = Page::Album;
-            app.album.refresh(app.config.save_folder(), &ctx, false);
+            app.album.refresh(app.config.save_folder(), ctx, false);
         }
     }
+}
 
+fn editor_placeholder(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     if app.studio.loading {
         ui.centered_and_justified(|ui| {
             ui.horizontal(|ui| {
@@ -2783,65 +4534,81 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
         });
         return;
     }
-
-    if !app.studio.has_image() {
-        ui.add_space((ui.available_height() * 0.28).max(28.0));
-        ui.vertical_centered(|ui| {
-            let (ic_r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-            draw_ui_icon(ui.painter(), ic_r, UiIcon::Editor, p.muted);
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(s.editor_empty_title())
-                    .size(15.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new(s.editor_empty_sub())
-                    .size(LABEL_SIZE)
-                    .color(p.muted),
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let row_w = compact_btn_width(ui, true, Some(s.browse_album()))
-                    + ui.spacing().item_spacing.x
-                    + compact_btn_width(ui, true, Some(s.paste_clipboard()));
-                ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
-                if compact_btn(
-                    ui,
-                    Some(UiIcon::Album),
-                    Some(s.browse_album()),
-                    s.browse_album(),
-                    true,
-                    BtnKind::SolidAccent,
-                    p,
-                )
-                .clicked()
-                {
-                    app.page = Page::Album;
-                }
-                if compact_btn(
-                    ui,
-                    Some(UiIcon::Paste),
-                    Some(s.paste_clipboard()),
-                    s.paste_clipboard(),
-                    true,
-                    BtnKind::Subtle,
-                    p,
-                )
-                .clicked()
-                {
-                    request_editor_action(app, EditorDiscardAction::Paste, &ctx);
-                }
-            });
+    ui.add_space((ui.available_height() * 0.28).max(28.0));
+    ui.vertical_centered(|ui| {
+        let (ic_r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+        draw_ui_icon(ui.painter(), ic_r, UiIcon::Editor, p.muted);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(s.editor_empty_title())
+                .size(15.0)
+                .strong()
+                .color(p.text),
+        );
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(s.editor_empty_sub())
+                .size(LABEL_SIZE)
+                .color(p.muted),
+        );
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let row_w = compact_btn_width(ui, true, Some(s.browse_album()))
+                + ui.spacing().item_spacing.x
+                + compact_btn_width(ui, true, Some(s.paste_clipboard()))
+                + ui.spacing().item_spacing.x
+                + compact_btn_width(ui, true, Some(s.project_open()));
+            ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+            if compact_btn(
+                ui,
+                Some(UiIcon::Album),
+                Some(s.browse_album()),
+                s.browse_album(),
+                true,
+                BtnKind::SolidAccent,
+                p,
+            )
+            .clicked()
+            {
+                app.page = Page::Album;
+            }
+            if compact_btn(
+                ui,
+                Some(UiIcon::Paste),
+                Some(s.paste_clipboard()),
+                s.paste_clipboard(),
+                true,
+                BtnKind::Subtle,
+                p,
+            )
+            .clicked()
+            {
+                request_editor_action(app, EditorDiscardAction::Paste, ui.ctx());
+            }
+            if compact_btn(
+                ui,
+                Some(UiIcon::Project),
+                Some(s.project_open()),
+                s.project_open(),
+                true,
+                BtnKind::Subtle,
+                p,
+            )
+            .clicked()
+            {
+                app.studio.pick_and_open_project(
+                    app.config.save_folder(),
+                    app.config.lang,
+                    ui.ctx(),
+                );
+            }
         });
-        return;
-    }
+    });
+}
 
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-    // ShareX-style Toolbar Row 1 (Tools & File Actions) — exact fixed height, never vertically stretched!
+fn editor_toolbar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    let ctx = ui.ctx().clone();
     let row1 = egui::Frame::NONE
         .fill(p.bar)
         .inner_margin(Margin::symmetric(10, 4))
@@ -2963,6 +4730,82 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                     {
                         request_editor_action(app, EditorDiscardAction::Paste, &ctx);
                     }
+                    let proj_btn = compact_btn(
+                        ui,
+                        Some(UiIcon::Project),
+                        None,
+                        s.project_menu(),
+                        !app.studio.loading,
+                        if app.studio.project_path.is_some() {
+                            BtnKind::ActiveTool
+                        } else {
+                            BtnKind::Subtle
+                        },
+                        p,
+                    )
+                    .on_hover_text(s.project_menu_tip());
+                    egui::Popup::menu(&proj_btn)
+                        .id(egui::Id::new("editor_project_menu"))
+                        .frame(
+                            egui::Frame::new()
+                                .inner_margin(4)
+                                .corner_radius(RADIUS_MD_U8)
+                                .fill(p.bar)
+                                .stroke(Stroke::new(1.0_f32, p.line)),
+                        )
+                        .show(|ui| {
+                            ui.set_min_width(230.0);
+                            if context_menu_action(
+                                ui,
+                                UiIcon::Open,
+                                s.project_open(),
+                                Some("Ctrl+O"),
+                                p,
+                            ) {
+                                app.studio.pick_and_open_project(
+                                    app.config.save_folder(),
+                                    app.config.lang,
+                                    &ctx,
+                                );
+                            }
+                            if has_img && !app.studio.saving {
+                                if context_menu_action(
+                                    ui,
+                                    UiIcon::Project,
+                                    s.project_save(),
+                                    Some("Ctrl+Alt+S"),
+                                    p,
+                                ) {
+                                    app.studio.save_project_or_pick(
+                                        app.config.save_folder(),
+                                        app.config.lang,
+                                        &ctx,
+                                    );
+                                }
+                                if context_menu_action(
+                                    ui,
+                                    UiIcon::SaveCopy,
+                                    s.project_save_as(),
+                                    None,
+                                    p,
+                                ) {
+                                    app.studio.pick_and_save_project(
+                                        app.config.save_folder(),
+                                        app.config.lang,
+                                        &ctx,
+                                    );
+                                }
+                            }
+                            context_menu_separator(ui);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(s.project_raw_hint())
+                                        .size(11.0)
+                                        .color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
 
                     // Right-aligned Discard / Pin / Copy / Save / Save Copy (collapses to icon-only below 960px so 680px fits cleanly)
                     let compact_row1 = ui.max_rect().width() < 960.0;
@@ -3047,7 +4890,11 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                             app.pin_studio_image(&ctx);
                         }
                         let is_dirty = app.studio.is_modified();
-                        let close_lbl = if is_dirty { s.discard() } else { s.close_image() };
+                        let close_lbl = if is_dirty {
+                            s.discard()
+                        } else {
+                            s.close_image()
+                        };
                         let close_tip = if is_dirty {
                             s.discard_tip()
                         } else {
@@ -3082,8 +4929,10 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
         ],
         Stroke::new(1.0_f32, p.line),
     );
+}
 
-    // ShareX-style Contextual Sub-Bar Row 2 (adapts to Crop, Selected Shape, or Active Tool) — exact fixed height!
+fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
+    let ctx = ui.ctx().clone();
     let row2 = egui::Frame::NONE
         .fill(lerp_color(p.bar, p.bg, 0.35))
         .inner_margin(Margin::symmetric(10, 3))
@@ -3126,6 +4975,20 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         } else {
                             ui.label(RichText::new(s.crop_hint()).size(LABEL_SIZE).color(p.muted));
                         }
+                        if app.studio.has_crop_root()
+                            && compact_btn(
+                                ui,
+                                Some(UiIcon::Refresh),
+                                Some(s.crop_reset()),
+                                s.crop_reset(),
+                                true,
+                                BtnKind::Subtle,
+                                p,
+                            )
+                            .clicked()
+                        {
+                            app.studio.reset_crop(&ctx);
+                        }
                         if compact_btn(
                             ui,
                             Some(UiIcon::Clear),
@@ -3144,28 +5007,60 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         return;
                     }
 
-                    let sel_shape = app
-                        .studio
-                        .editor
-                        .selected
-                        .and_then(|i| app.studio.editor.shapes.get(i).cloned());
+                    let sel_indices = app.studio.editor.selected_indices();
+                    let sel_count = sel_indices.len();
+                    let (any_locked, all_locked) = app.studio.editor.selection_locked_state();
+                    let sel_shape = if sel_count == 1 {
+                        app.studio.editor.shapes.get(sel_indices[0]).cloned()
+                    } else {
+                        None
+                    };
 
                     // Context indicator badge
-                    if let Some(sh) = &sel_shape {
-                        let ctx_text = if compact_row2 {
-                            sh.kind_name(s).to_owned()
-                        } else {
-                            format!("{} {}", s.prop_selected(), sh.kind_name(s))
-                        };
+                    if sel_count > 1 {
+                        let mut ctx_text = s.multi_selected(sel_count);
+                        if any_locked {
+                            ctx_text.push_str(" · ");
+                            ctx_text.push_str(s.prop_locked_badge());
+                        }
                         ui.label(
                             RichText::new(ctx_text)
                                 .size(LABEL_SIZE)
                                 .strong()
-                                .color(p.accent_bright),
+                                .color(if any_locked {
+                                    Color32::from_rgb(245, 158, 11)
+                                } else {
+                                    p.accent_bright
+                                }),
+                        );
+                    } else if let Some(sh) = &sel_shape {
+                        let mut ctx_text = if compact_row2 {
+                            sh.kind_name(s).to_owned()
+                        } else {
+                            format!("{} {}", s.prop_selected(), sh.kind_name(s))
+                        };
+                        if all_locked {
+                            ctx_text.push_str(" · ");
+                            ctx_text.push_str(s.prop_locked_badge());
+                        }
+                        ui.label(
+                            RichText::new(ctx_text)
+                                .size(LABEL_SIZE)
+                                .strong()
+                                .color(if all_locked {
+                                    Color32::from_rgb(245, 158, 11)
+                                } else {
+                                    p.accent_bright
+                                }),
                         );
                     } else {
+                        let label = if app.studio.editor.tool == Tool::Blur && compact_row2 {
+                            app.studio.editor.blur.label_i18n(s)
+                        } else {
+                            app.studio.editor.tool.label_i18n(s)
+                        };
                         ui.label(
-                            RichText::new(app.studio.editor.tool.label_i18n(s))
+                            RichText::new(label)
                                 .size(LABEL_SIZE)
                                 .strong()
                                 .color(p.text),
@@ -3175,22 +5070,33 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                     bar_divider(ui, 22.0, p);
 
                     // Determine which contextual controls apply
-                    let show_color = match &sel_shape {
-                        Some(sh) => sh.color().is_some(),
-                        None => !matches!(app.studio.editor.tool, Tool::Select | Tool::Blur),
+                    let show_color = if sel_count > 1 {
+                        !all_locked
+                            && sel_indices
+                                .iter()
+                                .any(|&i| app.studio.editor.shapes[i].color().is_some())
+                    } else {
+                        match &sel_shape {
+                            Some(sh) => !all_locked && sh.color().is_some(),
+                            None => !matches!(app.studio.editor.tool, Tool::Select | Tool::Blur),
+                        }
                     };
-                    let show_width = match &sel_shape {
-                        Some(sh) => sh.stroke_width().is_some(),
-                        None => matches!(
-                            app.studio.editor.tool,
-                            Tool::Arrow
-                                | Tool::Line
-                                | Tool::Rect
-                                | Tool::Ellipse
-                                | Tool::Triangle
-                                | Tool::Pen
-                                | Tool::Text
-                        ),
+                    let show_width = if sel_count > 1 {
+                        false
+                    } else {
+                        match &sel_shape {
+                            Some(sh) => !all_locked && sh.stroke_width().is_some(),
+                            None => matches!(
+                                app.studio.editor.tool,
+                                Tool::Arrow
+                                    | Tool::Line
+                                    | Tool::Rect
+                                    | Tool::Ellipse
+                                    | Tool::Triangle
+                                    | Tool::Pen
+                                    | Tool::Text
+                            ),
+                        }
                     };
                     let is_text_ctx = match &sel_shape {
                         Some(Shape::Text { .. }) => true,
@@ -3198,18 +5104,18 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         None => app.studio.editor.tool == Tool::Text,
                     };
                     let show_fill = match &sel_shape {
-                        Some(sh) => sh.filled().is_some(),
-                        None => app.studio.editor.tool.is_shape(),
+                        Some(sh) => !all_locked && sh.filled().is_some(),
+                        None => sel_count == 0 && app.studio.editor.tool.is_shape(),
                     };
                     let show_blur = match &sel_shape {
-                        Some(Shape::Blur { .. }) => true,
+                        Some(Shape::Blur { .. }) => !all_locked,
                         Some(_) => false,
-                        None => app.studio.editor.tool == Tool::Blur,
+                        None => sel_count == 0 && app.studio.editor.tool == Tool::Blur,
                     };
                     let show_number = match &sel_shape {
-                        Some(Shape::Number { .. }) => true,
+                        Some(Shape::Number { .. }) => !all_locked,
                         Some(_) => false,
-                        None => app.studio.editor.tool == Tool::Number,
+                        None => sel_count == 0 && app.studio.editor.tool == Tool::Number,
                     };
 
                     if show_color {
@@ -3336,9 +5242,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                             .as_ref()
                             .and_then(|sh| sh.blur_kind())
                             .unwrap_or(app.studio.editor.blur);
-                        for kind in [BlurKind::Soft, BlurKind::Mosaic, BlurKind::Heavy] {
+                        for kind in BlurKind::ALL {
                             let lbl = kind.label_i18n(s);
-                            if compact_btn(
+                            let response = compact_btn(
                                 ui,
                                 None,
                                 Some(lbl),
@@ -3350,13 +5256,13 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                                     BtnKind::Subtle
                                 },
                                 p,
-                            )
-                            .clicked()
-                                && cur_blur != kind
-                            {
-                                app.studio.editor.break_coalesce();
+                            );
+                            if response.clicked() && cur_blur != kind {
                                 app.studio.editor.select_blur(kind);
                                 app.studio.sync_blurs(&ctx);
+                            }
+                            if kind == BlurKind::Redact {
+                                response.on_hover_text(s.redact_tip());
                             }
                         }
                     }
@@ -3411,14 +5317,12 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                             .unwrap_or(app.studio.editor.next_number);
                         if status_chip(ui, "−", false, p).clicked() {
                             app.studio.editor.break_coalesce();
-                            app.studio.editor.apply_number(current_n.saturating_sub(1).max(1));
+                            app.studio
+                                .editor
+                                .apply_number(current_n.saturating_sub(1).max(1));
                         }
                         let mut val = current_n;
-                        let dv = ui.add(
-                            egui::DragValue::new(&mut val)
-                                .range(1..=999)
-                                .speed(0.2),
-                        );
+                        let dv = ui.add(egui::DragValue::new(&mut val).range(1..=999).speed(0.2));
                         if dv.changed() {
                             app.studio.editor.apply_number(val);
                         }
@@ -3427,7 +5331,9 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         }
                         if status_chip(ui, "+", false, p).clicked() {
                             app.studio.editor.break_coalesce();
-                            app.studio.editor.apply_number(current_n.saturating_add(1).min(999));
+                            app.studio
+                                .editor
+                                .apply_number(current_n.saturating_add(1).min(999));
                         }
                         if !editing_selected
                             && current_n != 1
@@ -3439,8 +5345,10 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         }
                     }
 
-                    // Explicit Edit text button when a Text annotation is selected
-                    if let Some(sel_idx) = app.studio.editor.selected
+                    // Explicit Edit text button when an unlocked single Text annotation is selected
+                    if sel_count == 1
+                        && !all_locked
+                        && let Some(sel_idx) = app.studio.editor.selected
                         && matches!(sel_shape, Some(Shape::Text { .. }))
                     {
                         bar_divider(ui, 22.0, p);
@@ -3460,8 +5368,10 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         }
                     }
 
-                    // Show rotation angle chip & quick 0° reset when selected shape is rotated
-                    if let Some(angle) = sel_shape.as_ref().and_then(|sh| sh.angle())
+                    // Show rotation angle chip & quick 0° reset when selected unlocked shape is rotated
+                    if sel_count == 1
+                        && !all_locked
+                        && let Some(angle) = sel_shape.as_ref().and_then(|sh| sh.angle())
                         && angle.abs() > 1e-3
                     {
                         bar_divider(ui, 22.0, p);
@@ -3474,7 +5384,7 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         }
                     }
 
-                    if sel_shape.is_none() && app.studio.editor.tool == Tool::Select {
+                    if sel_count == 0 && app.studio.editor.tool == Tool::Select {
                         ui.label(
                             RichText::new(s.prop_select_hint())
                                 .size(CAPTION_SIZE)
@@ -3482,16 +5392,21 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                         );
                     }
 
-                    // Right-side Selected Item quick actions (icon-only below 880px so 680px never clips)
-                    if sel_shape.is_some() {
+                    // Right-side Selected Item(s) quick actions
+                    if sel_count > 0 {
+                        let img_bounds = app.studio.image_bounds();
+                        let text_layout = edit::TextLayout {
+                            ctx: &ctx,
+                            px_to_ui: app.studio.zoom.max(0.05),
+                        };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if compact_btn(
                                 ui,
                                 Some(UiIcon::Delete),
-                                (!compact_row2).then_some(s.prop_delete_item()),
+                                (!compact_row2 && sel_count == 1).then_some(s.prop_delete_item()),
                                 s.prop_delete_item(),
-                                true,
+                                !all_locked,
                                 BtnKind::Danger,
                                 p,
                             )
@@ -3503,23 +5418,8 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                             }
                             if compact_btn(
                                 ui,
-                                Some(UiIcon::Front),
-                                (!compact_row2).then_some(s.prop_front()),
-                                s.prop_front(),
-                                true,
-                                BtnKind::Subtle,
-                                p,
-                            )
-                            .on_hover_text(s.prop_front())
-                            .clicked()
-                                && app.studio.editor.bring_selected_to_front()
-                            {
-                                app.studio.sync_blurs(&ctx);
-                            }
-                            if compact_btn(
-                                ui,
                                 Some(UiIcon::Duplicate),
-                                (!compact_row2).then_some(s.prop_duplicate()),
+                                None,
                                 s.prop_duplicate(),
                                 true,
                                 BtnKind::Subtle,
@@ -3527,9 +5427,166 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
                             )
                             .on_hover_text(s.prop_duplicate())
                             .clicked()
-                                && app.studio.editor.duplicate_selected_in(app.studio.image_bounds())
+                                && app.studio.editor.duplicate_selected_in(img_bounds)
                             {
                                 app.studio.sync_blurs(&ctx);
+                            }
+
+                            // Layer Order popup button
+                            let layers_btn = compact_btn(
+                                ui,
+                                Some(UiIcon::Layers),
+                                None,
+                                s.prop_layers(),
+                                app.studio.editor.shapes.len() > 1,
+                                BtnKind::Subtle,
+                                p,
+                            )
+                            .on_hover_text(s.prop_layers_tip());
+                            egui::Popup::menu(&layers_btn)
+                                .id(egui::Id::new("editor_layers_menu"))
+                                .frame(
+                                    egui::Frame::new()
+                                        .inner_margin(4)
+                                        .corner_radius(RADIUS_MD_U8)
+                                        .fill(p.bar)
+                                        .stroke(Stroke::new(1.0_f32, p.line)),
+                                )
+                                .show(|ui| {
+                                    ui.set_min_width(210.0);
+                                    for (label, sc, order) in [
+                                        (s.layer_front(), "Ctrl+Shift+]", edit::LayerOrder::Front),
+                                        (s.layer_forward(), "Ctrl+]", edit::LayerOrder::Forward),
+                                        (s.layer_backward(), "Ctrl+[", edit::LayerOrder::Backward),
+                                        (s.layer_back(), "Ctrl+Shift+[", edit::LayerOrder::Back),
+                                    ] {
+                                        if context_menu_action(
+                                            ui,
+                                            UiIcon::Layers,
+                                            label,
+                                            Some(sc),
+                                            p,
+                                        ) && app.studio.editor.reorder_selected(order)
+                                        {
+                                            app.studio.sync_blurs(&ctx);
+                                        }
+                                    }
+                                });
+
+                            // Align popup button
+                            let align_btn = compact_btn(
+                                ui,
+                                Some(UiIcon::Align),
+                                None,
+                                s.prop_align(),
+                                !all_locked && (sel_count >= 2 || img_bounds.is_some()),
+                                BtnKind::Subtle,
+                                p,
+                            )
+                            .on_hover_text(s.prop_align_tip());
+                            egui::Popup::menu(&align_btn)
+                                .id(egui::Id::new("editor_align_menu"))
+                                .frame(
+                                    egui::Frame::new()
+                                        .inner_margin(4)
+                                        .corner_radius(RADIUS_MD_U8)
+                                        .fill(p.bar)
+                                        .stroke(Stroke::new(1.0_f32, p.line)),
+                                )
+                                .show(|ui| {
+                                    ui.set_min_width(192.0);
+                                    for (label, mode) in [
+                                        (s.align_left(), edit::AlignMode::Left),
+                                        (s.align_center_h(), edit::AlignMode::CenterH),
+                                        (s.align_right(), edit::AlignMode::Right),
+                                        (s.align_top(), edit::AlignMode::Top),
+                                        (s.align_center_v(), edit::AlignMode::CenterV),
+                                        (s.align_bottom(), edit::AlignMode::Bottom),
+                                    ] {
+                                        if context_menu_action(ui, UiIcon::Align, label, None, p)
+                                            && app.studio.editor.align_selected(
+                                                mode,
+                                                Some(text_layout),
+                                                img_bounds,
+                                            )
+                                        {
+                                            app.studio.sync_blurs(&ctx);
+                                        }
+                                    }
+                                    if sel_count >= 3 {
+                                        context_menu_separator(ui);
+                                        for (label, mode) in [
+                                            (s.distribute_h(), edit::AlignMode::DistributeH),
+                                            (s.distribute_v(), edit::AlignMode::DistributeV),
+                                        ] {
+                                            if context_menu_action(ui, UiIcon::Align, label, None, p)
+                                                && app.studio.editor.align_selected(
+                                                    mode,
+                                                    Some(text_layout),
+                                                    img_bounds,
+                                                )
+                                            {
+                                                app.studio.sync_blurs(&ctx);
+                                            }
+                                        }
+                                    }
+                                });
+
+                            // Group / Ungroup button
+                            if app.studio.editor.can_group_selected() {
+                                if compact_btn(
+                                    ui,
+                                    Some(UiIcon::Group),
+                                    (!compact_row2).then_some(s.prop_group()),
+                                    s.prop_group(),
+                                    true,
+                                    BtnKind::Subtle,
+                                    p,
+                                )
+                                .on_hover_text(s.prop_group_tip())
+                                .clicked()
+                                {
+                                    app.studio.editor.group_selected();
+                                }
+                            } else if app.studio.editor.can_ungroup_selected()
+                                && compact_btn(
+                                    ui,
+                                    Some(UiIcon::Group),
+                                    (!compact_row2).then_some(s.prop_ungroup()),
+                                    s.prop_ungroup(),
+                                    true,
+                                    BtnKind::ActiveTool,
+                                    p,
+                                )
+                                .on_hover_text(s.prop_ungroup_tip())
+                                .clicked()
+                            {
+                                app.studio.editor.ungroup_selected();
+                            }
+
+                            // Lock / Unlock button
+                            let (lock_icon, lock_lbl, lock_tip) = if all_locked {
+                                (UiIcon::Lock, s.prop_unlock(), s.prop_unlock_tip())
+                            } else {
+                                (UiIcon::Unlock, s.prop_lock(), s.prop_lock_tip())
+                            };
+                            if compact_btn(
+                                ui,
+                                Some(lock_icon),
+                                (!compact_row2).then_some(lock_lbl),
+                                lock_lbl,
+                                true,
+                                if all_locked {
+                                    BtnKind::ActiveTool
+                                } else {
+                                    BtnKind::Subtle
+                                },
+                                p,
+                            )
+                            .on_hover_text(lock_tip)
+                            .clicked()
+                            {
+                                app.studio.editor.toggle_lock_selected();
                             }
                         });
                     }
@@ -3543,9 +5600,13 @@ fn editor_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings, native
         ],
         Stroke::new(1.0_f32, p.line),
     );
+}
 
-    // Interactive Zoomable & Pannable Canvas
-    render_editor_canvas(app, ui, p, s);
+#[derive(Clone, Copy)]
+struct CanvasView {
+    canvas: Rect,
+    image: Rect,
+    transform: super::DocumentView,
 }
 
 fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
@@ -3553,6 +5614,87 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     let avail = ui.available_size().max(egui::vec2(64.0, 64.0));
     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
+    let view = editor_navigation(app, ui, canvas_rect);
+    let handle = editor_pointer(app, ui, &canvas_resp, view);
+    if !app.studio.crop_mode
+        && app.studio.editor.text_at.is_none()
+        && app.studio.editor.selection_count() > 0
+    {
+        let img_bounds = app.studio.image_bounds();
+        let text_layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: view.transform.px_to_ui,
+        };
+        let (_, all_locked) = app.studio.editor.selection_locked_state();
+        let can_group = app.studio.editor.can_group_selected();
+        let can_ungroup = app.studio.editor.can_ungroup_selected();
+        let sel_count = app.studio.editor.selection_count();
+        compact_context_menu(&canvas_resp, 224.0, p, |ui| {
+            let (lock_icon, lock_lbl) = if all_locked {
+                (UiIcon::Unlock, s.prop_unlock())
+            } else {
+                (UiIcon::Lock, s.prop_lock())
+            };
+            if context_menu_action(ui, lock_icon, lock_lbl, Some("Ctrl+L"), p) {
+                app.studio.editor.toggle_lock_selected();
+            }
+            if can_group && context_menu_action(ui, UiIcon::Group, s.prop_group(), Some("Ctrl+G"), p)
+            {
+                app.studio.editor.group_selected();
+            }
+            if can_ungroup
+                && context_menu_action(ui, UiIcon::Group, s.prop_ungroup(), Some("Ctrl+Shift+G"), p)
+            {
+                app.studio.editor.ungroup_selected();
+            }
+            if !all_locked && sel_count >= 2 {
+                context_menu_separator(ui);
+                for (lbl, mode) in [
+                    (s.align_left(), edit::AlignMode::Left),
+                    (s.align_center_h(), edit::AlignMode::CenterH),
+                    (s.align_right(), edit::AlignMode::Right),
+                    (s.align_top(), edit::AlignMode::Top),
+                    (s.align_center_v(), edit::AlignMode::CenterV),
+                    (s.align_bottom(), edit::AlignMode::Bottom),
+                ] {
+                    if context_menu_action(ui, UiIcon::Align, lbl, None, p) {
+                        app.studio
+                            .editor
+                            .align_selected(mode, Some(text_layout), img_bounds);
+                    }
+                }
+            }
+            if app.studio.editor.shapes.len() > 1 {
+                context_menu_separator(ui);
+                for (lbl, sc, order) in [
+                    (s.layer_front(), "Ctrl+Shift+]", edit::LayerOrder::Front),
+                    (s.layer_forward(), "Ctrl+]", edit::LayerOrder::Forward),
+                    (s.layer_backward(), "Ctrl+[", edit::LayerOrder::Backward),
+                    (s.layer_back(), "Ctrl+Shift+[", edit::LayerOrder::Back),
+                ] {
+                    if context_menu_action(ui, UiIcon::Layers, lbl, Some(sc), p) {
+                        app.studio.editor.reorder_selected(order);
+                    }
+                }
+            }
+            context_menu_separator(ui);
+            if context_menu_action(ui, UiIcon::Duplicate, s.prop_duplicate(), Some("Ctrl+D"), p) {
+                app.studio.editor.duplicate_selected_in(img_bounds);
+            }
+            if !all_locked
+                && context_menu_action(ui, UiIcon::Delete, s.prop_delete_item(), Some("Del"), p)
+            {
+                app.studio.editor.delete_selected();
+            }
+        });
+    }
+    app.studio.sync_blurs(&ctx);
+    paint_editor_canvas(app, ui, p, view, handle);
+    editor_live_text(app, &ctx, p, s, view);
+}
+
+fn editor_navigation(app: &mut App, ui: &egui::Ui, canvas_rect: Rect) -> CanvasView {
+    let ctx = ui.ctx();
     let iw = app.studio.width as f32;
     let ih = app.studio.height as f32;
     let pad = 28.0;
@@ -3565,8 +5707,9 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         app.studio.pan = Vec2::ZERO;
     }
 
-    let blocked = app.editor_discard.is_some() || egui::Popup::is_any_open(&ctx);
-    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let blocked = app.editor_discard.is_some() || egui::Popup::is_any_open(ctx);
+
+    let pointer_pos = ui.input(editor_pointer_pos);
     let in_canvas = pointer_pos.is_some_and(|pos| canvas_rect.contains(pos)) && !blocked;
 
     // Zoom with Scroll wheel around pointer
@@ -3600,16 +5743,39 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     }
 
     let zoom = app.studio.zoom;
-    app.studio.sync_zoom_filter(&ctx);
+    app.studio.sync_zoom_filter(ctx);
     let img_size = egui::vec2(iw * zoom, ih * zoom);
     let img_rect = Rect::from_center_size(canvas_rect.center() + app.studio.pan, img_size);
 
-    let to_img = |pos: Pos2| -> (i32, i32) {
-        (
-            ((pos.x - img_rect.min.x) / zoom).round() as i32,
-            ((pos.y - img_rect.min.y) / zoom).round() as i32,
-        )
-    };
+    CanvasView {
+        canvas: canvas_rect,
+        image: img_rect,
+        transform: super::DocumentView {
+            origin: img_rect.min,
+            offset: (0, 0),
+            px_to_ui: zoom,
+        },
+    }
+}
+
+fn editor_pointer_pos(input: &egui::InputState) -> Option<Pos2> {
+    edit::primary_event(input, true)
+        .map(|e| e.0)
+        .or(input.pointer.interact_pos())
+}
+
+fn editor_pointer(
+    app: &mut App,
+    ui: &egui::Ui,
+    canvas_resp: &egui::Response,
+    view: CanvasView,
+) -> Option<edit::ShapeHandle> {
+    let ctx = ui.ctx();
+    let zoom = view.transform.px_to_ui;
+    let img_rect = view.image;
+    let pointer_pos = ui.input(editor_pointer_pos);
+    let release = ui.input(|i| edit::primary_event(i, false));
+    let to_img = |pos| view.transform.document(pos);
     let to_img_clamped = |pos: Pos2| -> (i32, i32) {
         let (x, y) = to_img(pos);
         (
@@ -3617,13 +5783,6 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             y.clamp(0, app.studio.height as i32),
         )
     };
-    let to_screen = |pt: (i32, i32)| -> Pos2 {
-        Pos2::new(
-            img_rect.min.x + pt.0 as f32 * zoom,
-            img_rect.min.y + pt.1 as f32 * zoom,
-        )
-    };
-
     app.studio.cursor_img_pos = pointer_pos.filter(|p| img_rect.contains(*p)).map(to_img);
 
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
@@ -3634,22 +5793,26 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         i.pointer
             .button_double_clicked(egui::PointerButton::Primary)
     });
-    let shift = ui.input(|i| i.modifiers.shift);
+    let shift = release.map_or_else(|| ui.input(|i| i.modifiers.shift), |e| e.1);
 
     let handle_tol_px = (7.5 / zoom).ceil().max(4.0) as i32;
     let hit_tol_px = (6.5 / zoom).max(3.0);
     let text_layout = edit::TextLayout {
-        ctx: &ctx,
+        ctx,
         px_to_ui: zoom,
     };
 
     let mut hovered_shape_handle = None;
 
     // Handle interaction when not panning
-    if in_canvas
-        && !panning
-        && !space_down
-        && let Some(pos) = pointer_pos
+
+    if app.editor_discard.is_none()
+        && !egui::Popup::is_any_open(ctx)
+        && let Some(pos) = pointer_pos.filter(|p| view.canvas.contains(*p))
+        && !ui.input(|i| {
+            i.pointer.button_down(egui::PointerButton::Middle)
+                || (i.key_down(egui::Key::Space) && app.studio.editor.text_at.is_none())
+        })
     {
         let pt = to_img(pos);
         let pt_clamped = to_img_clamped(pos);
@@ -3693,29 +5856,43 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             }
         } else {
             // Right-click anywhere on an annotation immediately selects it and switches to Select!
-            let hovered_shape = if secondary_clicked || (app.studio.editor.tool == Tool::Select && app.studio.shape_drag.is_none()) {
-                app.studio.editor.shapes.hit(pt, hit_tol_px, text_layout)
-            } else { None };
-            if secondary_clicked && let Some(hit_idx) = hovered_shape
+            let hovered_shape = if secondary_clicked
+                || (app.studio.editor.tool == Tool::Select && app.studio.shape_drag.is_none())
             {
+                app.studio.editor.shapes.hit(pt, hit_tol_px, text_layout)
+            } else {
+                None
+            };
+            if secondary_clicked && let Some(hit_idx) = hovered_shape {
                 app.studio.editor.commit_text();
                 app.studio.editor.select_tool(Tool::Select);
-                app.studio.editor.select_shape_index(Some(hit_idx));
+                if !app.studio.editor.is_selected(hit_idx) {
+                    app.studio.editor.select_shape_index(Some(hit_idx));
+                }
             }
 
-            hovered_shape_handle = app
-                .studio
-                .editor
-                .selected
-                .and_then(|idx| app.studio.editor.shapes.get(idx))
-                .and_then(|sh| edit::hit_shape_handle(sh, pt, handle_tol_px, text_layout));
-
+            hovered_shape_handle = if app.studio.editor.selection_count() == 1 {
+                app.studio
+                    .editor
+                    .selected
+                    .filter(|&idx| !app.studio.editor.is_locked(idx))
+                    .and_then(|idx| app.studio.editor.shapes.get(idx))
+                    .and_then(|sh| edit::hit_shape_handle(sh, pt, handle_tol_px, text_layout))
+            } else {
+                None
+            };
 
             // Cursor feedback
             if let Some(sh_h) = hovered_shape_handle {
                 ctx.set_cursor_icon(studio::cursor_for_shape_handle(sh_h));
             } else if app.studio.editor.tool == Tool::Select {
-                if hovered_shape.is_some() || app.studio.shape_drag.is_some() {
+                if let Some(h) = hovered_shape {
+                    ctx.set_cursor_icon(if app.studio.editor.is_locked(h) {
+                        egui::CursorIcon::Default
+                    } else {
+                        egui::CursorIcon::Move
+                    });
+                } else if app.studio.shape_drag.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Move);
                 } else {
                     ctx.set_cursor_icon(egui::CursorIcon::Default);
@@ -3741,82 +5918,18 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                     .is_some_and(|hit| hit.contains(pos));
 
             if primary_pressed && !over_text_input {
-                if let (Some(handle), Some(sel_idx)) =
-                    (hovered_shape_handle, app.studio.editor.selected)
-                {
-                    app.studio.editor.commit_text();
-                    if handle == edit::ShapeHandle::Rotate {
-                        if let Some(sh) = app.studio.editor.shapes.get(sel_idx)
-                            && let (Some(center), Some(start_angle)) = (sh.center_f32(), sh.angle())
-                        {
-                            let start_mouse_angle =
-                                (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0);
-                            app.studio.shape_drag = Some(ShapeDrag::Rotating {
-                                index: sel_idx,
-                                center,
-                                start_angle,
-                                start_mouse_angle,
-                                moved: false,
-                            });
-                        }
-                    } else {
-                        let origin = app.studio.editor.shapes[sel_idx].clone();
-                        app.studio.shape_drag = Some(ShapeDrag::Resizing {
-                            index: sel_idx,
-                            handle,
-                            start_mouse: pt,
-                            origin,
-                            moved: false,
-                        });
-                    }
+                app.studio.shape_drag = if let Some(handle) = hovered_shape_handle {
+                    ShapeDrag::handle(&mut app.studio.editor, handle, pt)
                 } else {
-                    match app.studio.editor.tool {
-                        Tool::Select => {
-                            app.studio.editor.commit_text();
-                            if let Some(idx) = hovered_shape {
-                                app.studio.editor.select_shape_index(Some(idx));
-                                app.studio.shape_drag = Some(ShapeDrag::Moving {
-                                    index: idx,
-                                    start_mouse: pt,
-                                    last_mouse: pt,
-                                    moved: false,
-                                });
-                            } else {
-                                app.studio.editor.select_shape_index(None);
-                            }
-                        }
-                        Tool::Text => {
-                            let had_open_text = app.studio.editor.text_at.is_some();
-                            app.studio.editor.commit_text();
-                            if let Some(idx) =
-                                edit::hit_text(&app.studio.editor.shapes, pt, text_layout)
-                            {
-                                app.studio.editor.select_shape_index(Some(idx));
-                                app.studio.shape_drag = Some(ShapeDrag::Moving {
-                                    index: idx,
-                                    start_mouse: pt,
-                                    last_mouse: pt,
-                                    moved: false,
-                                });
-                            } else if !had_open_text && img_rect.contains(pos) {
-                                app.studio.editor.begin_text_centered(pt_clamped, text_layout);
-                            }
-                        }
-                        Tool::Number => {
-                            app.studio.editor.commit_text();
-                            if img_rect.contains(pos) {
-                                app.studio.editor.place_number(pt_clamped);
-                            }
-                        }
-                        tool if tool.is_drag() => {
-                            app.studio.editor.commit_text();
-                            if img_rect.contains(pos) {
-                                app.studio.editor.begin(pt_clamped);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                    ShapeDrag::press(
+                        &mut app.studio.editor,
+                        pt,
+                        img_rect.contains(pos),
+                        hovered_shape,
+                        text_layout,
+                        shift,
+                    )
+                };
             }
 
             // Double-click fires on pointer release in egui — handle outside primary_pressed!
@@ -3824,7 +5937,9 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                 && !over_text_input
                 && app.studio.editor.text_at.is_none()
                 && let Some(idx) = edit::hit_text(&app.studio.editor.shapes, pt, text_layout)
+                && !app.studio.editor.is_locked(idx)
             {
+                app.studio.editor.finish_drag();
                 app.studio.shape_drag = None;
                 app.studio.editor.begin_edit_existing_text(idx);
             }
@@ -3834,175 +5949,109 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     // Ongoing drag updates
     if app.editor_discard.is_none()
         && (primary_down || primary_released)
-        && let Some(pos) = pointer_pos
+        && let Some(pos) = release
+            .map(|e| e.0)
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))
     {
         let pt = to_img(pos);
         let pt_clamped = to_img_clamped(pos);
 
         if let Some(cd) = app.studio.crop_drag.clone() {
-            let max_w = app.studio.width as i32;
-            let max_h = app.studio.height as i32;
-            match cd {
-                CropDrag::Creating { start } => {
-                    app.studio.crop_rect = Some(edit::norm_rect(start, pt_clamped));
-                }
-                CropDrag::Moving {
-                    start_mouse,
-                    origin,
-                } => {
-                    let dx = pt_clamped.0 - start_mouse.0;
-                    let dy = pt_clamped.1 - start_mouse.1;
-                    let nx = (origin.x + dx).clamp(0, (max_w - origin.width as i32).max(0));
-                    let ny = (origin.y + dy).clamp(0, (max_h - origin.height as i32).max(0));
-                    app.studio.crop_rect = Some(Region {
-                        x: nx,
-                        y: ny,
-                        width: origin.width,
-                        height: origin.height,
-                    });
-                }
-                CropDrag::Resizing {
-                    handle,
-                    start_mouse,
-                    origin,
-                } => {
-                    let dummy = Shape::Rect {
-                        a: (origin.x, origin.y),
-                        b: (
-                            origin.x + origin.width as i32,
-                            origin.y + origin.height as i32,
-                        ),
-                        color: Rgba::rgb(0, 0, 0),
-                        width: 1.0,
-                        filled: false,
-                        angle: 0.0,
-                    };
-                    if let Shape::Rect { a, b, .. } = edit::resize_shape_from_origin(
-                        &dummy,
-                        handle,
-                        start_mouse,
-                        pt_clamped,
-                        text_layout,
-                    ) {
-                        let ca = (a.0.clamp(0, max_w), a.1.clamp(0, max_h));
-                        let cb = (b.0.clamp(0, max_w), b.1.clamp(0, max_h));
-                        app.studio.crop_rect = Some(edit::norm_rect(ca, cb));
-                    }
-                }
-            }
+            update_crop(&mut app.studio, cd, pt_clamped, text_layout);
         } else if let Some(sd) = &mut app.studio.shape_drag {
-            match sd {
-                ShapeDrag::Moving {
-                    index,
-                    start_mouse,
-                    last_mouse,
-                    moved,
-                } => {
-                    if !*moved
-                        && (pt.0 - start_mouse.0)
-                            .abs()
-                            .max((pt.1 - start_mouse.1).abs())
-                            >= 3
-                    {
-                        app.studio.editor.record_snapshot();
-                        *moved = true;
-                    }
-                    if *moved {
-                        let dx = pt.0 - last_mouse.0;
-                        let dy = pt.1 - last_mouse.1;
-                        if (dx != 0 || dy != 0)
-                            && let Some(sh) = app.studio.editor.shapes.get_mut(*index)
-                        {
-                            edit::translate_shape(sh, dx, dy);
-                            *last_mouse = pt;
-                        }
-                    }
-                }
-                ShapeDrag::Resizing {
-                    index,
-                    handle,
-                    start_mouse,
-                    origin,
-                    moved,
-                } => {
-                    if pt != *start_mouse {
-                        if !*moved {
-                            app.studio.editor.record_snapshot();
-                            *moved = true;
-                        }
-                        let updated = edit::resize_shape_from_origin_opts(
-                            origin,
-                            *handle,
-                            *start_mouse,
-                            pt,
-                            text_layout,
-                            shift,
-                        );
-                        if let Shape::Number { size, .. } = updated {
-                            app.studio.editor.number_size = size;
-                        }
-                        if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
-                            *sh = updated;
-                        }
-                    }
-                }
-                ShapeDrag::Rotating {
-                    index,
-                    center,
-                    start_angle,
-                    start_mouse_angle,
-                    moved,
-                } => {
-                    let cur_angle = (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0);
-                    let mut next = *start_angle + (cur_angle - *start_mouse_angle);
-                    if shift {
-                        let step = std::f32::consts::PI / 12.0;
-                        next = (next / step).round() * step;
-                    }
-                    if (next - *start_angle).abs() > 1e-3 {
-                        if !*moved {
-                            app.studio.editor.record_snapshot();
-                            *moved = true;
-                        }
-                        if let Some(sh) = app.studio.editor.shapes.get_mut(*index) {
-                            sh.set_angle(next);
-                        }
-                    }
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                }
+            sd.update(&mut app.studio.editor, pt, text_layout, shift);
+            if matches!(sd, ShapeDrag::Rotating { .. }) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         } else if app.studio.editor.draft.is_some() {
-            app.studio.editor.extend_with_shift(pt_clamped, shift);
+            app.studio
+                .editor
+                .update_draft(pt_clamped, shift, primary_released);
         }
     }
 
     if app.editor_discard.is_none() && primary_released {
         app.studio.crop_drag = None;
         if let Some(finished) = app.studio.shape_drag.take() {
-            app.studio.editor.break_coalesce();
-            // Single-click (without drag) on existing text with Text tool opens it for editing!
-            if let ShapeDrag::Moving {
-                index,
-                moved: false,
-                ..
-            } = finished
-                && app.studio.editor.tool == Tool::Text
-                && app.studio.editor.text_at.is_none()
-                && matches!(
-                    app.studio.editor.shapes.get(index),
-                    Some(Shape::Text { .. })
-                )
-            {
-                app.studio.editor.begin_edit_existing_text(index);
-            }
+            finished.finish(&mut app.studio.editor, true);
         }
         if app.studio.editor.draft.is_some() {
             app.studio.editor.commit();
         }
     }
 
-    app.studio.sync_blurs(&ctx);
+    hovered_shape_handle
+}
 
+fn update_crop(
+    studio: &mut studio::ImageStudio,
+    cd: CropDrag,
+    pt_clamped: (i32, i32),
+    text_layout: edit::TextLayout<'_>,
+) {
+    let max_w = studio.width as i32;
+    let max_h = studio.height as i32;
+    match cd {
+        CropDrag::Creating { start } => {
+            studio.crop_rect = Some(edit::norm_rect(start, pt_clamped));
+        }
+        CropDrag::Moving {
+            start_mouse,
+            origin,
+        } => {
+            let dx = pt_clamped.0 - start_mouse.0;
+            let dy = pt_clamped.1 - start_mouse.1;
+            let nx = (origin.x + dx).clamp(0, (max_w - origin.width as i32).max(0));
+            let ny = (origin.y + dy).clamp(0, (max_h - origin.height as i32).max(0));
+            studio.crop_rect = Some(Region {
+                x: nx,
+                y: ny,
+                width: origin.width,
+                height: origin.height,
+            });
+        }
+        CropDrag::Resizing {
+            handle,
+            start_mouse,
+            origin,
+        } => {
+            let dummy = Shape::Rect {
+                a: (origin.x, origin.y),
+                b: (
+                    origin.x + origin.width as i32,
+                    origin.y + origin.height as i32,
+                ),
+                color: Rgba::rgb(0, 0, 0),
+                width: 1.0,
+                filled: false,
+                angle: 0.0,
+            };
+            if let Shape::Rect { a, b, .. } =
+                edit::resize_shape_from_origin(&dummy, handle, start_mouse, pt_clamped, text_layout)
+            {
+                let ca = (a.0.clamp(0, max_w), a.1.clamp(0, max_h));
+                let cb = (b.0.clamp(0, max_w), b.1.clamp(0, max_h));
+                studio.crop_rect = Some(edit::norm_rect(ca, cb));
+            }
+        }
+    }
+}
+
+fn paint_editor_canvas(
+    app: &mut App,
+    ui: &egui::Ui,
+    p: Palette,
+    view: CanvasView,
+    hovered_shape_handle: Option<edit::ShapeHandle>,
+) {
+    let canvas_rect = view.canvas;
+    let img_rect = view.image;
+    let zoom = view.transform.px_to_ui;
+    let to_screen = |pt| view.transform.screen(pt);
+    let text_layout = edit::TextLayout {
+        ctx: ui.ctx(),
+        px_to_ui: zoom,
+    };
     // Paint workspace, checkerboard, base image, annotations, selection handles, and crop overlay
     let painter = ui.painter().with_clip_rect(canvas_rect);
     painter.rect_filled(canvas_rect, 0.0, p.canvas);
@@ -4052,6 +6101,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         zoom,
         &app.studio.editor,
         &app.studio.blurs,
+        app.studio.transparent.then_some(p.light),
     );
 
     // Draft blur outline
@@ -4064,29 +6114,35 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         studio::paint_dashed_rect(&painter, d_rect, p.accent_bright);
     }
 
-    // Selected shape dimmed ghost outside image bounds + crisp dashed frame & handles on top
-    if !app.studio.crop_mode
-        && app.studio.editor.text_at.is_none()
-        && let Some(sel_idx) = app.studio.editor.selected
-        && let Some(sel_shape) = app.studio.editor.shapes.get(sel_idx)
-    {
-        paint_selected_overflow_ghost(
+    // Selected shape(s) dimmed ghost outside image bounds + crisp dashed frame & handles on top
+    if !app.studio.crop_mode && app.studio.editor.text_at.is_none() {
+        let sel = app.studio.editor.selected_indices();
+        for &sel_idx in &sel {
+            if let Some(sel_shape) = app.studio.editor.shapes.get(sel_idx) {
+                paint_selected_overflow_ghost(
+                    &painter,
+                    canvas_rect,
+                    img_rect,
+                    &img_bounds,
+                    zoom,
+                    sel_shape,
+                );
+            }
+        }
+        let rotating_angle = if sel.len() == 1 {
+            let sel_idx = sel[0];
+            matches!(
+                app.studio.shape_drag,
+                Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
+            )
+            .then(|| app.studio.editor.shapes.get(sel_idx).and_then(Shape::angle))
+            .flatten()
+        } else {
+            None
+        };
+        studio::paint_editor_selection(
             &painter,
-            canvas_rect,
-            img_rect,
-            &img_bounds,
-            zoom,
-            sel_shape,
-        );
-        let rotating_angle = matches!(
-            app.studio.shape_drag,
-            Some(ShapeDrag::Rotating { index, .. }) if index == sel_idx
-        )
-        .then(|| sel_shape.angle())
-        .flatten();
-        studio::paint_shape_selection_ext(
-            &painter,
-            sel_shape,
+            &app.studio.editor,
             hovered_shape_handle,
             rotating_angle,
             p.accent_bright,
@@ -4143,7 +6199,10 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         studio::paint_crop_selection(&painter, cr, None, p.accent_bright, to_screen);
     }
 
-    // Floating Save / Copy feedback toast pill on Editor canvas so user immediately sees confirmation!
+    paint_editor_notice(app, &painter, canvas_rect, p);
+}
+
+fn paint_editor_notice(app: &App, painter: &egui::Painter, canvas_rect: Rect, p: Palette) {
     if let Some(notice) = app.album.active_notice() {
         let is_save = app.studio.recently_saved().is_some();
         let galley = painter.layout_no_wrap(
@@ -4187,7 +6246,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             egui::pos2(pill_rect.left() + 15.0, pill_rect.center().y),
             egui::vec2(13.0, 13.0),
         );
-        draw_ui_icon(&painter, ic_rect, UiIcon::Check, Color32::WHITE);
+        draw_ui_icon(painter, ic_rect, UiIcon::Check, Color32::WHITE);
         painter.galley(
             egui::pos2(
                 pill_rect.left() + 26.0,
@@ -4197,8 +6256,16 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
             Color32::WHITE,
         );
     }
+}
 
-    // Live Text input overlay on canvas
+fn editor_live_text(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings, view: CanvasView) {
+    let zoom = view.transform.px_to_ui;
+    let canvas_rect = view.canvas;
+    let to_screen = |pt| view.transform.screen(pt);
+    let text_layout = edit::TextLayout {
+        ctx,
+        px_to_ui: zoom,
+    };
     app.studio.editor.sync_text_origin(text_layout);
     if let Some(at) = app.studio.editor.text_at {
         let screen_pt = to_screen(at);
@@ -4222,7 +6289,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                 app.studio.editor.commit_text();
             } else {
                 let out = studio::live_text_input(
-                    &ctx,
+                    ctx,
                     egui::Id::new("studio_text_edit"),
                     screen_pt,
                     canvas_rect,
@@ -4261,7 +6328,7 @@ fn render_editor_canvas(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                 });
                 if app.studio.editor.text_at.is_some()
                     && !out.dragging
-                    && !egui::Popup::is_any_open(&ctx)
+                    && !egui::Popup::is_any_open(ctx)
                 {
                     out.response.request_focus();
                 }
@@ -4419,11 +6486,15 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
 
     // Section 2: Capture & Shortcut
     settings_group(ui, s.sec_capture(), p, |ui| {
+        let rec_capture =
+            app.recording_hotkey && app.recording_target == super::HotkeyTarget::Capture;
+        let rec_repeat =
+            app.recording_hotkey && app.recording_target == super::HotkeyTarget::Repeat;
         let active_hk = app
             .hotkey
             .map(|h| h.label())
             .unwrap_or_else(|| s.none().to_owned());
-        let hk_desc = if app.recording_hotkey {
+        let hk_desc = if rec_capture {
             s.hotkey_recording_hint().to_owned()
         } else {
             format!("{} {}", s.active_prefix(), active_hk)
@@ -4431,7 +6502,7 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         let mut recorder_rect = None;
         let mut cancel_rect = None;
         setting_row(ui, s.lbl_hotkey(), &hk_desc, p, |ui| {
-            if app.recording_hotkey {
+            if rec_capture {
                 let cancel_resp = compact_btn(
                     ui,
                     None,
@@ -4495,6 +6566,95 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 .on_hover_text(s.hotkey_record_tip());
                 if rec_resp.clicked() {
                     app.begin_hotkey_recording(ui.ctx());
+                }
+            }
+        });
+        row_sep(ui, p);
+        let active_repeat = app
+            .repeat_hotkey
+            .map(|h| h.label())
+            .unwrap_or_else(|| s.none().to_owned());
+        let repeat_desc = if rec_repeat {
+            s.hotkey_recording_hint().to_owned()
+        } else {
+            format!("{} {}", s.active_prefix(), active_repeat)
+        };
+        setting_row(ui, s.lbl_repeat_hotkey(), &repeat_desc, p, |ui| {
+            if rec_repeat {
+                let cancel_resp = compact_btn(
+                    ui,
+                    None,
+                    Some(s.cancel()),
+                    s.cancel(),
+                    true,
+                    BtnKind::Subtle,
+                    p,
+                );
+                cancel_rect = Some(cancel_resp.rect);
+                if cancel_resp.clicked() {
+                    app.cancel_hotkey_recording();
+                }
+                let text = if app.recording_modifiers != 0 {
+                    format!(
+                        "{}…",
+                        super::Hotkey::modifiers_label(app.recording_modifiers)
+                    )
+                } else {
+                    s.hotkey_press_keys().to_owned()
+                };
+                let rec_resp =
+                    hotkey_recorder_btn(ui, &text, true, true, s.lbl_repeat_hotkey(), p);
+                recorder_rect = Some(rec_resp.rect);
+                if rec_resp.clicked() {
+                    app.cancel_hotkey_recording();
+                }
+            } else {
+                if app.repeat_hotkey.is_some()
+                    && compact_btn(
+                        ui,
+                        None,
+                        Some(s.hotkey_clear()),
+                        s.hotkey_clear(),
+                        !app.applying_repeat,
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .clicked()
+                {
+                    app.apply_repeat_hotkey(None);
+                }
+                if app.repeat_hotkey != Some(super::Hotkey::default_repeat())
+                    && compact_btn(
+                        ui,
+                        None,
+                        Some(s.hotkey_reset()),
+                        s.hotkey_reset(),
+                        !app.applying_repeat,
+                        BtnKind::Subtle,
+                        p,
+                    )
+                    .clicked()
+                {
+                    app.apply_repeat_hotkey(Some(super::Hotkey::default_repeat()));
+                }
+                let text = if app.applying_repeat {
+                    s.applying().to_owned()
+                } else if let Some(hk) = app.repeat_hotkey {
+                    hk.label()
+                } else {
+                    s.hotkey_click_to_set().to_owned()
+                };
+                let rec_resp = hotkey_recorder_btn(
+                    ui,
+                    &text,
+                    false,
+                    !app.applying_repeat,
+                    s.lbl_repeat_hotkey(),
+                    p,
+                )
+                .on_hover_text(s.repeat_last_region_tip());
+                if rec_resp.clicked() {
+                    app.begin_repeat_hotkey_recording(ui.ctx());
                 }
             }
         });
@@ -4599,10 +6759,38 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
             }
         });
         row_sep(ui, p);
-        setting_row(ui, s.lbl_save_original(), s.desc_save_original(), p, |ui| {
-            if toggle_switch(ui, &mut app.config.save_original, s.lbl_save_original(), p).changed() {
+        setting_row(ui, s.lbl_privacy_mode(), s.desc_privacy_mode(), p, |ui| {
+            if toggle_switch(ui, &mut app.config.privacy_mode, s.lbl_privacy_mode(), p).changed() {
+                if app.config.privacy_mode {
+                    crate::project::clear_recovery();
+                    app.recovery_available = false;
+                }
                 app.persist();
             }
+        });
+        row_sep(ui, p);
+        setting_row(ui, s.lbl_auto_recovery(), s.desc_auto_recovery(), p, |ui| {
+            let mut effective = app.config.effective_auto_recovery();
+            ui.add_enabled_ui(!app.config.privacy_mode, |ui| {
+                if toggle_switch(ui, &mut effective, s.lbl_auto_recovery(), p).changed() {
+                    app.config.auto_recovery = effective;
+                    if !effective {
+                        crate::project::clear_recovery();
+                        app.recovery_available = false;
+                    }
+                    app.persist();
+                }
+            });
+        });
+        row_sep(ui, p);
+        setting_row(ui, s.lbl_save_original(), s.desc_save_original(), p, |ui| {
+            let mut effective = app.config.effective_save_original();
+            ui.add_enabled_ui(!app.config.privacy_mode, |ui| {
+                if toggle_switch(ui, &mut effective, s.lbl_save_original(), p).changed() {
+                    app.config.save_original = effective;
+                    app.persist();
+                }
+            });
         });
     });
 
@@ -4638,6 +6826,15 @@ fn update_ui_tag(app: &App) -> u8 {
 
 fn updates_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     use crate::update::{CURRENT_VERSION, RELEASES};
+
+    let label = s.auto_check_updates();
+    setting_row(ui, label, s.auto_check_updates_desc(), p, |ui| {
+        if toggle_switch(ui, &mut app.config.auto_check_updates, label, p).changed() {
+            app.persist();
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+    });
+    row_sep(ui, p);
 
     let busy = matches!(
         app.updater,

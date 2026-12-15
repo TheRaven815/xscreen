@@ -17,10 +17,12 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum ShapeDrag {
     Moving {
-        index: usize,
+        indices: Vec<usize>,
+        primary: usize,
         start_mouse: (i32, i32),
         last_mouse: (i32, i32),
         moved: bool,
+        narrow_on_release: bool,
     },
     Resizing {
         index: usize,
@@ -32,10 +34,236 @@ pub enum ShapeDrag {
     Rotating {
         index: usize,
         center: (f32, f32),
-        start_angle: f32,
+        origin: Shape,
         start_mouse_angle: f32,
         moved: bool,
     },
+}
+
+impl ShapeDrag {
+    pub fn handle(editor: &mut Editor, handle: ShapeHandle, pt: (i32, i32)) -> Option<Self> {
+        editor.commit_text();
+        if editor.selection_count() > 1 {
+            return None;
+        }
+        let index = editor.selected?;
+        if editor.is_locked(index) {
+            return None;
+        }
+        let shape = editor.shapes.get(index)?;
+        if handle == ShapeHandle::Rotate {
+            let center = shape.center_f32()?;
+            shape.angle()?;
+            Some(Self::Rotating {
+                index,
+                center,
+                origin: shape.clone(),
+                start_mouse_angle: (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0),
+                moved: false,
+            })
+        } else {
+            Some(Self::Resizing {
+                index,
+                handle,
+                start_mouse: pt,
+                origin: shape.clone(),
+                moved: false,
+            })
+        }
+    }
+
+    /// Selection can extend outside the image; only create annotations inside it.
+    pub fn press(
+        editor: &mut Editor,
+        pt: (i32, i32),
+        inside: bool,
+        hovered: Option<usize>,
+        layout: edit::TextLayout<'_>,
+        shift: bool,
+    ) -> Option<Self> {
+        let typing = editor.text_at.is_some();
+        editor.commit_text();
+        let (primary, narrow_on_release) = match editor.tool {
+            Tool::Select => {
+                if shift {
+                    let hit = hovered?;
+                    editor.toggle_select_shape_index(hit);
+                    if !editor.is_selected(hit) {
+                        return None;
+                    }
+                    (hit, false)
+                } else if let Some(hit) = hovered {
+                    if editor.is_selected(hit) && editor.selection_count() > 1 {
+                        // Keep multi-selection intact for dragging; narrow only if released without drag.
+                        let in_same_group = editor.shapes.group_id(hit).is_some()
+                            && editor
+                                .selected_indices()
+                                .iter()
+                                .all(|&i| editor.shapes.group_id(i) == editor.shapes.group_id(hit));
+                        (hit, !in_same_group)
+                    } else {
+                        editor.select_shape_index(Some(hit));
+                        (hit, false)
+                    }
+                } else {
+                    editor.clear_selection();
+                    return None;
+                }
+            }
+            Tool::Text => {
+                let Some(index) = edit::hit_text(&editor.shapes, pt, layout) else {
+                    if !typing && inside {
+                        editor.begin_text_centered(pt, layout);
+                    }
+                    return None;
+                };
+                editor.select_shape_index(Some(index));
+                (index, false)
+            }
+            tool => {
+                if inside && tool == Tool::Number {
+                    editor.place_number(pt);
+                } else if inside && tool.is_drag() {
+                    editor.begin(pt);
+                }
+                return None;
+            }
+        };
+        let movable = editor.unlocked_selected_indices();
+        if movable.is_empty() {
+            return None;
+        }
+        Some(Self::Moving {
+            indices: movable,
+            primary,
+            start_mouse: pt,
+            last_mouse: pt,
+            moved: false,
+            narrow_on_release,
+        })
+    }
+
+    pub fn finish(self, editor: &mut Editor, editing: bool) {
+        editor.finish_drag();
+        editor.break_coalesce();
+        if let Self::Moving {
+            primary,
+            moved: false,
+            narrow_on_release,
+            ..
+        } = self
+        {
+            if narrow_on_release {
+                editor.select_shape_index(Some(primary));
+            } else if editing
+                && editor.tool == Tool::Text
+                && editor.text_at.is_none()
+                && !editor.is_locked(primary)
+                && matches!(editor.shapes.get(primary), Some(Shape::Text { .. }))
+            {
+                editor.begin_edit_existing_text(primary);
+            }
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        editor: &mut Editor,
+        pt: (i32, i32),
+        layout: edit::TextLayout<'_>,
+        shift: bool,
+    ) {
+        let (index, moved, updated) = match self {
+            Self::Moving {
+                indices,
+                start_mouse,
+                last_mouse,
+                moved,
+                ..
+            } => {
+                if !*moved {
+                    let dx = pt.0.abs_diff(start_mouse.0);
+                    let dy = pt.1.abs_diff(start_mouse.1);
+                    if dx.max(dy) < 3 {
+                        return;
+                    }
+                    editor.begin_drag_many(indices.clone());
+                    *moved = true;
+                }
+                if pt != *last_mouse {
+                    let dx = pt.0 - last_mouse.0;
+                    let dy = pt.1 - last_mouse.1;
+                    for &idx in indices.iter() {
+                        if let Some(sh) = editor.shapes.get_mut(idx) {
+                            edit::translate_shape(sh, dx, dy);
+                        }
+                    }
+                    *last_mouse = pt;
+                }
+                return;
+            }
+            Self::Resizing {
+                index,
+                handle,
+                start_mouse,
+                origin,
+                moved,
+            } => {
+                let next = if pt == *start_mouse {
+                    origin.clone()
+                } else {
+                    edit::resize_shape_from_origin_opts(
+                        origin,
+                        *handle,
+                        *start_mouse,
+                        pt,
+                        layout,
+                        shift,
+                    )
+                };
+                (*index, moved, next)
+            }
+            Self::Rotating {
+                index,
+                center,
+                origin,
+                start_mouse_angle,
+                moved,
+            } => {
+                let Some(start) = origin.angle() else { return };
+                let current = (pt.1 as f32 - center.1).atan2(pt.0 as f32 - center.0);
+                let delta = current - *start_mouse_angle;
+                let mut next = origin.clone();
+                // Preserve the exact initial angle, including unsnapped rotations.
+                let distance = |angle: f32| {
+                    let turn = angle.abs().rem_euclid(std::f32::consts::TAU);
+                    turn.min(std::f32::consts::TAU - turn)
+                };
+                if distance(delta) > 1e-3 {
+                    let mut angle = start + delta;
+                    if shift {
+                        let step = std::f32::consts::PI / 12.0;
+                        angle = (angle / step).round() * step;
+                    }
+                    if distance(angle - start) > 1e-3 {
+                        next.set_angle(angle);
+                    }
+                }
+                (*index, moved, next)
+            }
+        };
+        if editor.shapes.get(index).is_none_or(|sh| *sh == updated) {
+            return;
+        }
+        if !*moved {
+            editor.begin_drag(index);
+            *moved = true;
+        }
+        if let Shape::Number { size, .. } = updated {
+            editor.number_size = size;
+        }
+        editor.shapes[index] = updated;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +294,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn from_editor(source: Source, bounds: Region, editor: &mut Editor) -> Self {
+        editor.commit_text();
+        editor.commit();
+        Self {
+            source,
+            bounds,
+            shapes: editor.shapes.clone(),
+        }
+    }
+
     pub fn render(self) -> Frame {
         let bounds = self.bounds;
         let mut frame = match self.source {
@@ -94,14 +332,14 @@ struct CropRoot {
     height: u32,
 }
 
-struct CanvasBackup {
-    region: Region,
-    shapes: edit::Shapes,
-    next_number: u32,
-}
-
 enum StudioMsg {
     Loaded(u64, Option<PathBuf>, Result<(Vec<u8>, [u32; 2]), String>),
+    ProjectLoaded {
+        generation: u64,
+        path: Option<PathBuf>,
+        is_recovery: bool,
+        result: Result<crate::project::ProjectDocument, String>,
+    },
     OriginSaved(u64, Result<PathBuf, String>),
     Saved {
         generation: u64,
@@ -110,11 +348,26 @@ enum StudioMsg {
         is_copy: bool,
         result: Result<(), String>,
     },
+    ProjectSaved {
+        generation: u64,
+        signature: u64,
+        path: PathBuf,
+        has_raw: bool,
+        result: Result<(), String>,
+    },
+    RecoveryWritten(u64),
+    PickedOpenProject(Option<PathBuf>),
+    PickedSaveProject {
+        generation: u64,
+        path: Option<PathBuf>,
+        lang: Lang,
+    },
     Copied(Result<(), String>),
 }
 
 pub struct ImageStudio {
     pub source_path: Option<PathBuf>,
+    pub project_path: Option<PathBuf>,
     pub from_capture: bool,
     pub base_bgra: Arc<Vec<u8>>,
     pub width: u32,
@@ -129,9 +382,6 @@ pub struct ImageStudio {
     pub crop_rect: Option<Region>,
     pub crop_drag: Option<CropDrag>,
     crop_root: Option<CropRoot>,
-    crop_undo: Vec<CanvasBackup>,
-    crop_redo: Vec<CanvasBackup>,
-    canvas_offset: (i32, i32),
     dormant_reload: bool,
     pub zoom: f32,
     pub fit_mode: bool,
@@ -147,6 +397,10 @@ pub struct ImageStudio {
     pub error: Option<String>,
     pub cursor_img_pos: Option<(i32, i32)>,
     saved_sig: u64,
+    recovery_writing: bool,
+    recovery_saved_sig: u64,
+    recovery_dirty_since: Option<(u64, std::time::Instant)>,
+    dialog_open: bool,
     generation: u64,
     tx: mpsc::Sender<StudioMsg>,
     rx: mpsc::Receiver<StudioMsg>,
@@ -159,6 +413,7 @@ impl Default for ImageStudio {
         editor.tool = Tool::Select;
         Self {
             source_path: None,
+            project_path: None,
             from_capture: false,
             base_bgra: Default::default(),
             width: 0,
@@ -173,9 +428,6 @@ impl Default for ImageStudio {
             crop_rect: None,
             crop_drag: None,
             crop_root: None,
-            crop_undo: Vec::new(),
-            crop_redo: Vec::new(),
-            canvas_offset: (0, 0),
             dormant_reload: false,
             zoom: 1.0,
             fit_mode: true,
@@ -191,6 +443,10 @@ impl Default for ImageStudio {
             error: None,
             cursor_img_pos: None,
             saved_sig: 0,
+            recovery_writing: false,
+            recovery_saved_sig: 0,
+            recovery_dirty_since: None,
+            dialog_open: false,
             generation: 0,
             tx,
             rx,
@@ -202,6 +458,8 @@ pub struct StudioOutcome {
     pub notice: Option<String>,
     pub invalidate_album_path: Option<PathBuf>,
     pub refresh_album: bool,
+    pub picked_open_project: Option<PathBuf>,
+    pub recovered_project: bool,
 }
 
 impl ImageStudio {
@@ -223,6 +481,9 @@ impl ImageStudio {
     }
 
     pub fn discard_image(&mut self) {
+        if self.recovery_saved_sig != 0 {
+            crate::project::clear_recovery();
+        }
         let color = self.editor.color;
         let marker_color = self.editor.marker_color;
         let width = self.editor.width;
@@ -240,12 +501,27 @@ impl ImageStudio {
         self.editor.custom = custom;
     }
 
+    pub fn has_crop_root(&self) -> bool {
+        self.crop_root.is_some()
+    }
+
+    /// True if the open document has unredacted/uncropped raw pixels that a `.xscreen` project preserves.
+    pub fn has_hidden_raw_pixels(&self) -> bool {
+        self.crop_root.is_some()
+            || self
+                .editor
+                .shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Blur { .. }))
+    }
+
     fn state_signature(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.width.hash(&mut h);
         self.height.hash(&mut h);
-        self.canvas_offset.hash(&mut h);
+        self.editor.canvas.map(|r| (r.x, r.y)).hash(&mut h);
         self.editor.shapes.analysis().signature.hash(&mut h);
+        self.editor.shapes.meta_signature().hash(&mut h);
         h.finish()
     }
 
@@ -253,6 +529,8 @@ impl ImageStudio {
     /// Unsaved edits stay intact in `base_bgra`; unmodified disk-backed images also
     /// release `base_bgra` and reload seamlessly when the Editor is reopened.
     pub fn release_idle_memory(&mut self) {
+        self.editor.finish_drag();
+        self.shape_drag = None;
         self.texture = None;
         self.blurs = Default::default();
 
@@ -262,16 +540,13 @@ impl ImageStudio {
             && !self.saving
             && !self.loading
             && !self.origin_saving
-            && self.source_path.is_some()
+            && (self.source_path.is_some() || self.project_path.is_some())
         {
             self.base_bgra = Default::default();
             self.width = 0;
             self.height = 0;
             self.crop_root = None;
-            self.crop_undo.clear();
-            self.crop_undo.shrink_to_fit();
-            self.crop_redo.clear();
-            self.crop_redo.shrink_to_fit();
+            self.editor.clear_history();
             self.dormant_reload = true;
         }
     }
@@ -280,7 +555,11 @@ impl ImageStudio {
     pub fn ensure_ready(&mut self, ctx: &egui::Context) {
         if self.dormant_reload {
             self.dormant_reload = false;
-            if let Some(path) = self.source_path.clone()
+            if let Some(path) = self.project_path.clone()
+                && !self.loading
+            {
+                self.open_project_file(path, ctx);
+            } else if let Some(path) = self.source_path.clone()
                 && !self.loading
             {
                 self.open_file(path, ctx);
@@ -307,7 +586,7 @@ impl ImageStudio {
         std::thread::spawn(move || {
             let res = album::decode_bgra(&path);
             let _ = tx.send(StudioMsg::Loaded(seq, Some(path), res));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -322,10 +601,10 @@ impl ImageStudio {
         self.error = None;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        native::queue_clipboard(move || {
             let res = native::read_clipboard_bgra(lang);
             let _ = tx.send(StudioMsg::Loaded(seq, None, res));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -334,7 +613,7 @@ impl ImageStudio {
         &mut self,
         bgra: Vec<u8>,
         size: [u32; 2],
-        shapes: Vec<Shape>,
+        shapes: impl Into<edit::Shapes>,
         next_number: u32,
         config: &crate::config::Config,
         ctx: &egui::Context,
@@ -344,10 +623,11 @@ impl ImageStudio {
         self.from_capture = true;
         self.editor.shapes = shapes.into();
         self.editor.next_number = next_number;
+        self.editor.next_group_id = self.editor.shapes.max_group_id().saturating_add(1).max(1);
         self.editor.tool = Tool::Select;
         self.sync_blurs(ctx);
 
-        if !config.save_original {
+        if !config.effective_save_original() {
             return;
         }
         let seq = self.generation;
@@ -365,7 +645,7 @@ impl ImageStudio {
                 .and_then(|bytes| native::save_png(&bytes, save_folder.as_deref()))
                 .map_err(|e| s.err_save_file(&e));
             let _ = tx.send(StudioMsg::OriginSaved(seq, res));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -376,8 +656,15 @@ impl ImageStudio {
         size: [u32; 2],
         ctx: &egui::Context,
     ) {
+        self.replace_image(source_path, bgra, size);
+        self.rebuild_base_texture(ctx);
+    }
+
+    fn replace_image(&mut self, source_path: Option<PathBuf>, bgra: Vec<u8>, size: [u32; 2]) {
         self.dormant_reload = false;
+        self.texture = None;
         self.source_path = source_path.clone();
+        self.project_path = None;
         self.from_capture = false;
         self.width = size[0];
         self.height = size[1];
@@ -388,6 +675,12 @@ impl ImageStudio {
         let prev_width = self.editor.width;
         let prev_custom = self.editor.custom;
         let mut ed = Editor::default();
+        ed.canvas = Some(Region {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        });
         ed.tool = Tool::Arrow;
         ed.color = prev_color;
         ed.marker_color = prev_marker_color;
@@ -400,9 +693,6 @@ impl ImageStudio {
         self.crop_rect = None;
         self.crop_drag = None;
         self.crop_root = None;
-        self.crop_undo.clear();
-        self.crop_redo.clear();
-        self.canvas_offset = (0, 0);
         self.fit_mode = true;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
@@ -413,7 +703,6 @@ impl ImageStudio {
         self.pending_save = None;
         self.error = None;
         self.needs_initial_save = source_path.is_none();
-        self.rebuild_base_texture(ctx);
         self.saved_sig = self.state_signature();
     }
 
@@ -465,13 +754,35 @@ impl ImageStudio {
             notice: None,
             invalidate_album_path: None,
             refresh_album: false,
+            picked_open_project: None,
+            recovered_project: false,
         };
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 StudioMsg::Loaded(seq, path, res) if seq == self.generation => {
                     self.loading = false;
                     match res {
-                        Ok((bgra, size)) => self.load_raw_bgra(path, bgra, size, ctx),
+                        Ok((bgra, size)) => self.replace_image(path, bgra, size),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                StudioMsg::ProjectLoaded {
+                    generation,
+                    path,
+                    is_recovery,
+                    result,
+                } if generation == self.generation => {
+                    self.loading = false;
+                    match result {
+                        Ok(doc) => {
+                            self.apply_project_document(path, doc, is_recovery);
+                            if is_recovery {
+                                out.recovered_project = true;
+                                out.notice = Some(s.project_recovered_notice().to_owned());
+                            } else {
+                                out.notice = Some(s.project_opened_notice().to_owned());
+                            }
+                        }
                         Err(e) => self.error = Some(e),
                     }
                 }
@@ -509,6 +820,10 @@ impl ImageStudio {
                                 self.needs_initial_save = false;
                                 self.saved_sig = signature;
                                 self.last_saved_at = Some((std::time::Instant::now(), is_copy));
+                                if self.recovery_saved_sig != 0 {
+                                    crate::project::clear_recovery();
+                                    self.recovery_saved_sig = 0;
+                                }
                             }
                             out.invalidate_album_path = Some(path);
                             out.refresh_album = true;
@@ -520,6 +835,59 @@ impl ImageStudio {
                         }
                         Err(e) if current => self.error = Some(e),
                         Err(_) => {}
+                    }
+                }
+                StudioMsg::ProjectSaved {
+                    generation,
+                    signature,
+                    path,
+                    has_raw,
+                    result,
+                } => {
+                    let current = generation == self.generation;
+                    if current {
+                        self.saving = false;
+                    }
+                    match result {
+                        Ok(()) => {
+                            if current {
+                                self.project_path = Some(path);
+                                self.needs_initial_save = false;
+                                self.saved_sig = signature;
+                                self.last_saved_at = Some((std::time::Instant::now(), false));
+                                if self.recovery_saved_sig != 0 {
+                                    crate::project::clear_recovery();
+                                    self.recovery_saved_sig = 0;
+                                }
+                            }
+                            out.notice = Some(if has_raw {
+                                s.project_saved_raw_notice().to_owned()
+                            } else {
+                                s.project_saved_notice().to_owned()
+                            });
+                        }
+                        Err(e) if current => self.error = Some(e),
+                        Err(_) => {}
+                    }
+                }
+                StudioMsg::RecoveryWritten(sig) => {
+                    self.recovery_writing = false;
+                    self.recovery_saved_sig = sig;
+                }
+                StudioMsg::PickedOpenProject(path) => {
+                    self.dialog_open = false;
+                    out.picked_open_project = path;
+                }
+                StudioMsg::PickedSaveProject {
+                    generation,
+                    path,
+                    lang,
+                } => {
+                    self.dialog_open = false;
+                    if generation == self.generation
+                        && let Some(path) = path
+                    {
+                        self.save_project_to(path, lang, ctx);
                     }
                 }
                 StudioMsg::Copied(res) => {
@@ -536,11 +904,11 @@ impl ImageStudio {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.editor.can_undo() || !self.crop_undo.is_empty()
+        self.editor.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.editor.can_redo() || !self.crop_redo.is_empty()
+        self.editor.can_redo()
     }
 
     fn restore_crop_region(&mut self, region: Region) -> bool {
@@ -565,62 +933,41 @@ impl ImageStudio {
         self.base_bgra = bgra;
         self.width = region.width;
         self.height = region.height;
-        self.canvas_offset = (region.x, region.y);
         true
     }
 
     pub fn undo(&mut self, ctx: &egui::Context) {
-        self.editor.commit_text();
-        if self.editor.can_undo() {
-            self.editor.undo();
-            self.sync_blurs(ctx);
-        } else if let Some(prev) = self.crop_undo.pop() {
-            let cur_region = Region {
-                x: self.canvas_offset.0,
-                y: self.canvas_offset.1,
-                width: self.width,
-                height: self.height,
-            };
-            if self.restore_crop_region(prev.region) {
-                let cur = CanvasBackup {
-                    region: cur_region,
-                    shapes: std::mem::replace(&mut self.editor.shapes, prev.shapes),
-                    next_number: std::mem::replace(&mut self.editor.next_number, prev.next_number),
-                };
-                self.crop_redo.push(cur);
-                self.editor.selected = None;
-                self.rebuild_base_texture(ctx);
-                self.blurs = Default::default();
-                self.sync_blurs(ctx);
-            }
-        }
+        self.step_history(ctx, Editor::undo, Editor::redo);
     }
 
     pub fn redo(&mut self, ctx: &egui::Context) {
+        self.step_history(ctx, Editor::redo, Editor::undo);
+    }
+
+    fn step_history(
+        &mut self,
+        ctx: &egui::Context,
+        step: fn(&mut Editor),
+        revert: fn(&mut Editor),
+    ) {
+        self.shape_drag = None;
         self.editor.commit_text();
-        if self.editor.can_redo() {
-            self.editor.redo();
-            self.sync_blurs(ctx);
-        } else if let Some(next) = self.crop_redo.pop() {
-            let cur_region = Region {
-                x: self.canvas_offset.0,
-                y: self.canvas_offset.1,
-                width: self.width,
-                height: self.height,
-            };
-            if self.restore_crop_region(next.region) {
-                let cur = CanvasBackup {
-                    region: cur_region,
-                    shapes: std::mem::replace(&mut self.editor.shapes, next.shapes),
-                    next_number: std::mem::replace(&mut self.editor.next_number, next.next_number),
-                };
-                self.crop_undo.push(cur);
-                self.editor.selected = None;
-                self.rebuild_base_texture(ctx);
-                self.blurs = Default::default();
-                self.sync_blurs(ctx);
+        let before = self.editor.canvas;
+        step(&mut self.editor);
+        if self.editor.canvas != before
+            && let Some(region) = self.editor.canvas
+        {
+            if !self.restore_crop_region(region) {
+                // Never leave shapes in coordinates belonging to another image.
+                revert(&mut self.editor);
+                return;
             }
+            self.fit_mode = true;
+            self.pan = Vec2::ZERO;
+            self.rebuild_base_texture(ctx);
+            self.blurs = Default::default();
         }
+        self.sync_blurs(ctx);
     }
 
     pub fn apply_crop(&mut self, ctx: &egui::Context) -> bool {
@@ -644,13 +991,10 @@ impl ImageStudio {
         self.editor.commit_text();
         let x = crop.x.max(0);
         let y = crop.y.max(0);
-        let (ox, oy) = self.canvas_offset;
-        let prev_region = Region {
-            x: ox,
-            y: oy,
-            width: self.width,
-            height: self.height,
+        let Some(prev) = self.editor.canvas else {
+            return false;
         };
+        self.editor.record_snapshot();
         let old_bgra = std::mem::replace(&mut self.base_bgra, Arc::new(cropped_bgra));
         if self.crop_root.is_none() {
             self.crop_root = Some(CropRoot {
@@ -661,22 +1005,17 @@ impl ImageStudio {
         }
         self.width = nw;
         self.height = nh;
-        self.canvas_offset = (ox + x, oy + y);
-        let backup = CanvasBackup {
-            region: prev_region,
-            shapes: self.editor.shapes.clone(),
-            next_number: self.editor.next_number,
-        };
-        if self.crop_undo.len() >= 12 {
-            self.crop_undo.remove(0);
-        }
-        self.crop_undo.push(backup);
-        self.crop_redo.clear();
+        self.editor.canvas = Some(Region {
+            x: prev.x + x,
+            y: prev.y + y,
+            width: nw,
+            height: nh,
+        });
         for shape in self.editor.shapes.iter_mut() {
             edit::translate_shape(shape, -x, -y);
         }
         self.editor.translate_copied_shape(-x, -y);
-        self.editor.selected = None;
+        self.editor.clear_selection();
         self.pan = Vec2::ZERO;
         self.fit_mode = true;
         self.rebuild_base_texture(ctx);
@@ -687,13 +1026,11 @@ impl ImageStudio {
 
     pub fn snapshot(&mut self) -> Option<Snapshot> {
         let bounds = self.image_bounds()?;
-        self.editor.commit_text();
-        self.editor.commit();
-        Some(Snapshot {
+        Some(Snapshot::from_editor(
+            Source::Image(self.base_bgra.clone()),
             bounds,
-            source: Source::Image(self.base_bgra.clone()),
-            shapes: self.editor.shapes.clone(),
-        })
+            &mut self.editor,
+        ))
     }
 
     pub fn copy_selected_shape(&mut self) -> bool {
@@ -754,17 +1091,23 @@ impl ImageStudio {
         {
             let _ = (frame, copy_png, lang);
             let _ = self.tx.send(StudioMsg::Copied(Ok(())));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         #[cfg(not(test))]
         {
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             let err_msg = Strings::new(lang).err_copy_failed().to_owned();
-            std::thread::spawn(move || {
-                let res = native::copy_to_clipboard(&frame.render(), copy_png).map_err(|_| err_msg);
+            native::queue_clipboard(move || {
+                let frame = frame.render();
+                let png = if copy_png {
+                    native::encode_png(frame.bounds.width, frame.bounds.height, &frame.bgra).ok()
+                } else {
+                    None
+                };
+                let res = native::copy_to_clipboard_with_png(&frame, png).map_err(|_| err_msg);
                 let _ = tx.send(StudioMsg::Copied(res));
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
         }
     }
@@ -868,7 +1211,7 @@ impl ImageStudio {
                     });
                 }
             }
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -878,6 +1221,352 @@ impl ImageStudio {
             self.blurs
                 .sync(ctx, bounds, &self.base_bgra, &self.editor, false);
         }
+    }
+
+    /// Restore the uncropped root canvas if the document was cropped (undoable).
+    pub fn reset_crop(&mut self, ctx: &egui::Context) -> bool {
+        let Some(root) = &self.crop_root else {
+            return false;
+        };
+        let Some(prev) = self.editor.canvas else {
+            return false;
+        };
+        if prev.x == 0 && prev.y == 0 && prev.width == root.width && prev.height == root.height {
+            return false;
+        }
+        self.editor.commit_text();
+        self.editor.record_snapshot();
+        let full = Region {
+            x: 0,
+            y: 0,
+            width: root.width,
+            height: root.height,
+        };
+        self.base_bgra = root.bgra.clone();
+        self.width = root.width;
+        self.height = root.height;
+        self.editor.canvas = Some(full);
+        for shape in self.editor.shapes.iter_mut() {
+            edit::translate_shape(shape, prev.x, prev.y);
+        }
+        self.editor.translate_copied_shape(prev.x, prev.y);
+        self.editor.clear_selection();
+        self.crop_mode = false;
+        self.crop_rect = None;
+        self.crop_drag = None;
+        self.pan = Vec2::ZERO;
+        self.fit_mode = true;
+        self.rebuild_base_texture(ctx);
+        self.blurs = Default::default();
+        self.sync_blurs(ctx);
+        true
+    }
+
+    /// Capture an immutable editable project snapshot (uncropped root + active crop + all layers).
+    pub fn project_document(&mut self) -> Option<crate::project::ProjectDocument> {
+        if !self.has_image() {
+            return None;
+        }
+        self.editor.commit_text();
+        self.editor.commit();
+        let (root_bgra, root_size, crop) = if let Some(root) = &self.crop_root {
+            let crop = self.editor.canvas.filter(|c| {
+                c.x != 0 || c.y != 0 || c.width != root.width || c.height != root.height
+            });
+            (root.bgra.clone(), [root.width, root.height], crop)
+        } else {
+            (self.base_bgra.clone(), [self.width, self.height], None)
+        };
+        Some(crate::project::ProjectDocument {
+            root_bgra,
+            root_size,
+            crop,
+            shapes: self.editor.shapes.clone_snapshot(),
+            next_number: self.editor.next_number,
+            next_group_id: self.editor.next_group_id,
+        })
+    }
+
+    fn apply_project_document(
+        &mut self,
+        project_path: Option<PathBuf>,
+        doc: crate::project::ProjectDocument,
+        is_recovery: bool,
+    ) {
+        let [root_w, root_h] = doc.root_size;
+        let (base_bgra, size, canvas, crop_root) = if let Some(cr) = doc.crop
+            && (cr.x != 0 || cr.y != 0 || cr.width != root_w || cr.height != root_h)
+            && let Some((cropped, [cw, ch])) =
+                edit::crop_bgra(&doc.root_bgra, root_w, root_h, cr)
+        {
+            (
+                cropped,
+                [cw, ch],
+                Region {
+                    x: cr.x,
+                    y: cr.y,
+                    width: cw,
+                    height: ch,
+                },
+                Some(CropRoot {
+                    bgra: doc.root_bgra,
+                    width: root_w,
+                    height: root_h,
+                }),
+            )
+        } else {
+            (
+                Arc::unwrap_or_clone(doc.root_bgra),
+                [root_w, root_h],
+                Region {
+                    x: 0,
+                    y: 0,
+                    width: root_w,
+                    height: root_h,
+                },
+                None,
+            )
+        };
+        // Projects are kept strictly separate from shareable PNG `source_path`.
+        self.replace_image(None, base_bgra, size);
+        self.project_path = project_path;
+        self.crop_root = crop_root;
+        self.editor.canvas = Some(canvas);
+        self.editor.shapes = doc.shapes;
+        self.editor.next_number = doc.next_number;
+        self.editor.next_group_id = doc.next_group_id.max(1);
+        self.editor.tool = Tool::Select;
+        self.needs_initial_save = is_recovery || self.project_path.is_none();
+        self.saved_sig = self.state_signature();
+    }
+
+    #[cfg(test)]
+    pub fn load_project_document_sync(
+        &mut self,
+        project_path: Option<PathBuf>,
+        doc: crate::project::ProjectDocument,
+        is_recovery: bool,
+        ctx: &egui::Context,
+    ) {
+        self.apply_project_document(project_path, doc, is_recovery);
+        self.rebuild_base_texture(ctx);
+        self.sync_blurs(ctx);
+    }
+
+    pub fn open_project_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.open_project_impl(path, false, ctx);
+    }
+
+    pub fn open_recovery_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.open_project_impl(path, true, ctx);
+    }
+
+    fn open_project_impl(&mut self, path: PathBuf, is_recovery: bool, ctx: &egui::Context) {
+        self.dormant_reload = false;
+        self.generation = self.generation.wrapping_add(1);
+        let seq = self.generation;
+        self.loading = true;
+        self.origin_saving = false;
+        self.saving = false;
+        self.pending_save = None;
+        self.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::project::load_project_file(&path);
+            let _ = tx.send(StudioMsg::ProjectLoaded {
+                generation: seq,
+                path: (!is_recovery).then_some(path),
+                is_recovery,
+                result,
+            });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    pub fn save_project_to(&mut self, path: PathBuf, lang: Lang, ctx: &egui::Context) {
+        if self.saving {
+            return;
+        }
+        let Some(doc) = self.project_document() else {
+            return;
+        };
+        let path = crate::project::ensure_project_extension(path);
+        let signature = self.state_signature();
+        let has_raw = doc.has_hidden_raw_pixels();
+        self.saving = true;
+        self.error = None;
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let s = Strings::new(lang);
+            let result =
+                crate::project::save_project_file(&path, &doc).map_err(|e| s.err_save_file(&e));
+            let _ = tx.send(StudioMsg::ProjectSaved {
+                generation,
+                signature,
+                path,
+                has_raw,
+                result,
+            });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    pub fn pick_and_open_project(&mut self, initial_dir: Option<PathBuf>, lang: Lang, ctx: &egui::Context) {
+        if self.dialog_open || self.loading {
+            return;
+        }
+        self.dialog_open = true;
+        let filter = Strings::new(lang).project_file_filter().to_owned();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = native::pick_open_project_path(initial_dir.as_deref(), &filter);
+            let _ = tx.send(StudioMsg::PickedOpenProject(path));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    pub fn pick_and_save_project(
+        &mut self,
+        initial_dir: Option<PathBuf>,
+        lang: Lang,
+        ctx: &egui::Context,
+    ) {
+        if self.dialog_open || self.saving || !self.has_image() {
+            return;
+        }
+        self.dialog_open = true;
+        let generation = self.generation;
+        let filter = Strings::new(lang).project_file_filter().to_owned();
+        let default_name = self
+            .project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.source_path
+                    .as_deref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|n| n.to_str())
+                    .map(|stem| format!("{stem}.{}", crate::project::PROJECT_EXT))
+            })
+            .unwrap_or_else(|| format!("xscreen_project.{}", crate::project::PROJECT_EXT));
+        let start_dir = self
+            .project_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or(initial_dir);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = native::pick_save_project_path(start_dir.as_deref(), &default_name, &filter);
+            let _ = tx.send(StudioMsg::PickedSaveProject {
+                generation,
+                path,
+                lang,
+            });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    pub fn save_project_or_pick(
+        &mut self,
+        initial_dir: Option<PathBuf>,
+        lang: Lang,
+        ctx: &egui::Context,
+    ) {
+        if let Some(path) = self.project_path.clone() {
+            self.save_project_to(path, lang, ctx);
+        } else {
+            self.pick_and_save_project(initial_dir, lang, ctx);
+        }
+    }
+
+    /// Optional crash recovery: debounced background write when opted-in and not in privacy mode.
+    pub fn tick_recovery(&mut self, enabled: bool, ctx: &egui::Context) {
+        if !enabled {
+            self.recovery_dirty_since = None;
+            if self.recovery_saved_sig != 0 {
+                crate::project::clear_recovery();
+                self.recovery_saved_sig = 0;
+            }
+            return;
+        }
+        if !self.has_image() || !self.is_modified() {
+            self.recovery_dirty_since = None;
+            if self.recovery_saved_sig != 0 {
+                crate::project::clear_recovery();
+                self.recovery_saved_sig = 0;
+            }
+            return;
+        }
+        if self.loading
+            || self.saving
+            || self.recovery_writing
+            || self.editor.text_at.is_some()
+            || self.editor.draft.is_some()
+            || self.shape_drag.is_some()
+        {
+            return;
+        }
+        let sig = self.state_signature();
+        if sig == self.recovery_saved_sig {
+            self.recovery_dirty_since = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let debounce = std::time::Duration::from_millis(2500);
+        match self.recovery_dirty_since {
+            Some((prev_sig, since)) if prev_sig == sig => {
+                if now.saturating_duration_since(since) < debounce {
+                    ctx.request_repaint_after(debounce.saturating_sub(now.saturating_duration_since(since)));
+                    return;
+                }
+            }
+            _ => {
+                self.recovery_dirty_since = Some((sig, now));
+                ctx.request_repaint_after(debounce);
+                return;
+            }
+        }
+        let Some(path) = crate::project::recovery_path() else {
+            return;
+        };
+        let Some(doc) = self.project_document() else {
+            return;
+        };
+        self.recovery_writing = true;
+        self.recovery_dirty_since = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let written = crate::project::save_project_file(&path, &doc).is_ok();
+            let _ = tx.send(StudioMsg::RecoveryWritten(if written { sig } else { 0 }));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    /// Synchronous recovery helper for deterministic tests (never writes when `enabled == false`).
+    #[cfg(test)]
+    pub fn write_recovery_sync(
+        &mut self,
+        path: &std::path::Path,
+        enabled: bool,
+    ) -> std::io::Result<bool> {
+        if !enabled || !self.has_image() || !self.is_modified() {
+            crate::project::clear_recovery_at(path);
+            return Ok(false);
+        }
+        let Some(doc) = self.project_document() else {
+            return Ok(false);
+        };
+        crate::project::save_project_file(path, &doc)?;
+        Ok(true)
     }
 }
 
@@ -1232,6 +1921,113 @@ pub fn paint_shape_selection_ext(
             continue;
         }
         paint_circle_handle(painter, map_pt(pt), hovered_handle == Some(kind), accent);
+    }
+}
+
+fn paint_lock_badge(painter: &egui::Painter, anchor: Pos2) {
+    let badge = Rect::from_center_size(anchor, Vec2::splat(16.0));
+    let amber = Color32::from_rgb(245, 158, 11);
+    painter.rect_filled(badge, 4.0, Color32::from_rgba_unmultiplied(24, 24, 28, 225));
+    painter.rect_stroke(badge, 4.0, Stroke::new(1.0_f32, amber), egui::StrokeKind::Inside);
+    let c = badge.center();
+    // Padlock body
+    let body = Rect::from_center_size(c + egui::vec2(0.0, 2.0), egui::vec2(7.0, 5.2));
+    painter.rect_filled(body, 1.2, amber);
+    // Shackle arch
+    let arch = [
+        c + egui::vec2(-2.2, -0.5),
+        c + egui::vec2(-2.2, -3.0),
+        c + egui::vec2(-1.0, -4.2),
+        c + egui::vec2(1.0, -4.2),
+        c + egui::vec2(2.2, -3.0),
+        c + egui::vec2(2.2, -0.5),
+    ];
+    painter.add(egui::Shape::line(arch.to_vec(), Stroke::new(1.3_f32, amber)));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_editor_selection(
+    painter: &egui::Painter,
+    editor: &Editor,
+    hovered_handle: Option<ShapeHandle>,
+    rotating_angle: Option<f32>,
+    accent: Color32,
+    text_layout: edit::TextLayout<'_>,
+    map_pt: impl Fn((i32, i32)) -> Pos2,
+) {
+    let sel = editor.selected_indices();
+    if sel.is_empty() {
+        return;
+    }
+    let locked_color = Color32::from_rgb(245, 158, 11);
+    if sel.len() == 1 {
+        let idx = sel[0];
+        let Some(shape) = editor.shapes.get(idx) else {
+            return;
+        };
+        if editor.is_locked(idx) {
+            if let Some(r) = edit::shape_bounds(shape, text_layout) {
+                let min = map_pt((r.x, r.y)) - Vec2::splat(2.0);
+                let max =
+                    map_pt((r.x + r.width as i32, r.y + r.height as i32)) + Vec2::splat(2.0);
+                let rect = Rect::from_min_max(min, max);
+                paint_dashed_rect(painter, rect, locked_color);
+                paint_lock_badge(painter, rect.right_top() + egui::vec2(-2.0, 2.0));
+            }
+        } else {
+            paint_shape_selection_ext(
+                painter,
+                shape,
+                hovered_handle,
+                rotating_angle,
+                accent,
+                text_layout,
+                map_pt,
+            );
+        }
+        return;
+    }
+
+    // Multi-selection: draw subtle individual outlines + outer dashed bounding box.
+    let mut union: Option<Rect> = None;
+    let mut any_locked = false;
+    for &idx in &sel {
+        let Some(shape) = editor.shapes.get(idx) else {
+            continue;
+        };
+        let Some(r) = edit::shape_bounds(shape, text_layout) else {
+            continue;
+        };
+        let min = map_pt((r.x, r.y)) - Vec2::splat(1.5);
+        let max = map_pt((r.x + r.width as i32, r.y + r.height as i32)) + Vec2::splat(1.5);
+        let rect = Rect::from_min_max(min, max);
+        let locked = editor.is_locked(idx);
+        any_locked |= locked;
+        let col = if locked { locked_color } else { accent };
+        painter.rect_stroke(
+            rect,
+            1.5,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 170),
+            ),
+            egui::StrokeKind::Outside,
+        );
+        if locked {
+            paint_lock_badge(painter, rect.right_top() + egui::vec2(-2.0, 2.0));
+        }
+        union = Some(match union {
+            Some(u) => u.union(rect),
+            None => rect,
+        });
+    }
+    if let Some(outer) = union {
+        let outer = outer.expand(3.0);
+        paint_dashed_rect(
+            painter,
+            outer,
+            if any_locked { locked_color } else { accent },
+        );
     }
 }
 
@@ -1714,7 +2510,7 @@ mod tests {
         let mut studio = ImageStudio::default();
         studio.load_raw_bgra(None, vec![255; 64 * 64 * 4], [64, 64], &ctx);
         studio.editor.push(Shape::Pen {
-            points: (0..10000).map(|x| (x, 4)).collect(),
+            points: Arc::new((0..10000).map(|x| (x, 4)).collect()),
             color: Rgba::rgb(1, 2, 3),
             width: 2.0,
         });
@@ -2201,7 +2997,7 @@ mod tests {
             panic!("expected text shape");
         };
         assert_eq!(*at, (reopened_at.0 + 14, reopened_at.1 - 9));
-        assert_eq!(text, "Taşınabilir metin");
+        assert_eq!(&**text, "Taşınabilir metin");
     }
 
     fn wait_until_idle(studio: &mut ImageStudio, ctx: &egui::Context, s: &Strings) {
@@ -2262,6 +3058,38 @@ mod tests {
         assert!(studio.is_modified());
         studio.undo(&ctx);
         assert!(!studio.is_modified());
+    }
+
+    #[test]
+    fn redaction_is_opaque_in_saved_png_after_cropping_transparent_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        let mut pixels = [11, 29, 49, 93].repeat(16 * 16);
+        for row in pixels.as_chunks_mut::<64>().0.iter_mut().take(10) {
+            for px in row.as_chunks_mut::<4>().0.iter_mut().take(9) {
+                *px = [254, 121, 72, 0];
+            }
+        }
+        studio.load_raw_bgra(None, pixels, [16, 16], &ctx);
+        studio.editor.select_blur(edit::BlurKind::Redact);
+        studio.editor.begin((0, 0));
+        studio.editor.update_draft((9, 10), false, true);
+        assert!(studio.editor.commit());
+        studio.crop_rect = Some(edit::norm_rect((4, 4), (16, 16)));
+        assert!(studio.apply_crop(&ctx));
+        studio.save_image(true, Some(dir.path().to_owned()), Lang::Tr, &ctx);
+        wait_until_idle(&mut studio, &ctx, &Strings::new(Lang::Tr));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let (saved, size) = album::decode_bgra(studio.source_path.as_ref().unwrap()).unwrap();
+        assert_eq!(size, [12, 12]);
+        for (i, px) in saved.as_chunks::<4>().0.iter().enumerate() {
+            if i % 12 < 5 && i / 12 < 6 {
+                assert_eq!(*px, [0, 0, 0, 255]);
+            } else {
+                assert_eq!(*px, [11, 29, 49, 93]);
+            }
+        }
     }
 
     #[test]
@@ -2431,6 +3259,150 @@ mod tests {
     }
 
     #[test]
+    fn crop_move_and_drawing_share_history_and_copied_coordinates() {
+        let ctx = egui::Context::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let mut studio = ImageStudio::default();
+        studio.load_raw_bgra(
+            Some("example.png".into()),
+            vec![255; 64 * 64 * 4],
+            [64, 64],
+            &ctx,
+        );
+        studio.editor.push(Shape::Arrow {
+            a: (15, 12),
+            b: (35, 32),
+            color: Rgba::rgb(80, 0, 0),
+            width: 2.0,
+        });
+        studio.editor.selected = Some(0);
+        assert!(studio.editor.copy_selected());
+        studio.crop_rect = Some(Region {
+            x: 5,
+            y: 4,
+            width: 48,
+            height: 44,
+        });
+        assert!(studio.apply_crop(&ctx));
+        let mut drag = ShapeDrag::Moving {
+            indices: vec![0],
+            primary: 0,
+            start_mouse: (10, 8),
+            last_mouse: (10, 8),
+            moved: false,
+            narrow_on_release: false,
+        };
+        drag.update(&mut studio.editor, (14, 15), layout, false);
+        studio.editor.finish_drag();
+        let check = |s: &ImageStudio, size, pos| {
+            assert_eq!((s.width, s.height), size);
+            assert!(matches!(s.editor.shapes[0], Shape::Arrow { a, .. } if a == pos));
+        };
+        check(&studio, (48, 44), (14, 15));
+        studio.undo(&ctx);
+        check(&studio, (48, 44), (10, 8));
+        studio.undo(&ctx);
+        check(&studio, (64, 64), (15, 12));
+        assert_eq!(studio.editor.selected, Some(0));
+        studio.undo(&ctx);
+        assert!(!studio.is_modified() && studio.editor.shapes.is_empty());
+        studio.redo(&ctx);
+        check(&studio, (64, 64), (15, 12));
+        studio.redo(&ctx);
+        check(&studio, (48, 44), (10, 8));
+        studio.redo(&ctx);
+        check(&studio, (48, 44), (14, 15));
+        studio.undo(&ctx);
+        studio.undo(&ctx);
+        assert!(studio.editor.paste_copied());
+        assert!(matches!(
+            studio.editor.shapes[1],
+            Shape::Arrow { a: (31, 28), .. }
+        ));
+        assert!(!studio.can_redo());
+    }
+
+    #[test]
+    fn returning_a_handle_to_origin_preserves_geometry_and_redo() {
+        let ctx = egui::Context::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let origin = Shape::Rect {
+            a: (30, 30),
+            b: (10, 10),
+            angle: 0.337,
+            width: 2.0,
+            color: Rgba::rgb(1, 2, 3),
+            filled: false,
+        };
+        for mut drag in [
+            ShapeDrag::Resizing {
+                index: 0,
+                handle: ShapeHandle::Right,
+                start_mouse: (30, 20),
+                origin: origin.clone(),
+                moved: false,
+            },
+            ShapeDrag::Rotating {
+                index: 0,
+                center: (20.0, 20.0),
+                origin: origin.clone(),
+                start_mouse_angle: 0.0,
+                moved: false,
+            },
+        ] {
+            let mut editor = Editor::default();
+            editor.push(origin.clone());
+            editor.place_number((4, 4));
+            editor.undo();
+            drag.update(&mut editor, (50, 42), layout, true);
+            assert_ne!(editor.shapes[0], origin);
+            drag.update(&mut editor, (30, 20), layout, true);
+            editor.finish_drag();
+            assert_eq!(editor.shapes[0], origin);
+            assert!(editor.can_redo());
+            editor.undo();
+            assert!(editor.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn hidden_paste_waits_to_upload_and_active_text_survives_eviction() {
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio {
+            loading: true,
+            ..Default::default()
+        };
+        studio
+            .tx
+            .send(StudioMsg::Loaded(
+                studio.generation,
+                None,
+                Ok((vec![90; 64], [4, 4])),
+            ))
+            .unwrap();
+        studio.poll(&ctx, &Strings::new(Lang::Tr));
+        studio.release_idle_memory();
+        assert_eq!(studio.jobs(), 0);
+        assert!(studio.texture.is_none() && studio.is_modified());
+        studio.ensure_ready(&ctx);
+        assert!(studio.texture.is_some() && studio.transparent);
+        studio.load_raw_bgra(Some("saved.png".into()), vec![255; 64], [4, 4], &ctx);
+        studio.editor.begin_text((1, 2));
+        studio.editor.text = "Taslak".into();
+        studio.release_idle_memory();
+        studio.ensure_ready(&ctx);
+        assert_eq!(studio.editor.text, "Taslak");
+        assert_eq!(studio.editor.text_at, Some((1, 2)));
+        assert!(studio.has_image() && !studio.loading);
+    }
+
+    #[test]
     fn multi_crop_undo_redo_and_idle_memory_preserve_exact_pixels() {
         let ctx = egui::Context::default();
         let mut studio = ImageStudio::default();
@@ -2442,6 +3414,8 @@ mod tests {
             }
         }
         studio.load_raw_bgra(None, bgra.clone(), [20, 20], &ctx);
+        studio.editor.place_number((8, 7));
+        let original = studio.editor.shapes[0].clone();
 
         // Crop 1: (2, 3, 14x12)
         studio.crop_rect = Some(Region {
@@ -2481,6 +3455,7 @@ mod tests {
         studio.undo(&ctx);
         assert_eq!((studio.width, studio.height), (20, 20));
         assert_eq!(*studio.base_bgra, bgra);
+        assert_eq!(studio.editor.shapes[0], original);
 
         // Redo Crop 1 & Crop 2
         studio.redo(&ctx);
@@ -2489,5 +3464,185 @@ mod tests {
         studio.redo(&ctx);
         assert_eq!((studio.width, studio.height), (6, 6));
         assert_eq!(&studio.base_bgra[..4], &[6, 5, 200, 255]);
+        let mut translated = original;
+        edit::translate_shape(&mut translated, -6, -5);
+        assert_eq!(studio.editor.shapes[0], translated);
+    }
+
+    #[test]
+    fn shape_drag_moves_multi_selection_together_and_blocks_locked() {
+        let ctx = egui::Context::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let mut ed = Editor::default();
+        ed.select_tool(Tool::Select);
+        ed.push(Shape::Rect {
+            a: (10, 10),
+            b: (50, 50),
+            color: Rgba::rgb(255, 0, 0),
+            width: 2.0,
+            filled: true,
+            angle: 0.0,
+        });
+        ed.push(Shape::Rect {
+            a: (80, 10),
+            b: (120, 50),
+            color: Rgba::rgb(0, 255, 0),
+            width: 2.0,
+            filled: true,
+            angle: 0.0,
+        });
+        ed.select_shape_index(Some(0));
+        // Shift+click shape 1 adds it to selection and drags both together
+        let mut drag = ShapeDrag::press(&mut ed, (90, 20), true, Some(1), layout, true).unwrap();
+        assert_eq!(ed.selected_indices(), vec![0, 1]);
+        drag.update(&mut ed, (110, 35), layout, false);
+        drag.finish(&mut ed, true);
+        assert!(matches!(ed.shapes[0], Shape::Rect { a: (30, 25), b: (70, 65), .. }));
+        assert!(matches!(ed.shapes[1], Shape::Rect { a: (100, 25), b: (140, 65), .. }));
+        // Single undo restores both
+        ed.undo();
+        assert!(matches!(ed.shapes[0], Shape::Rect { a: (10, 10), b: (50, 50), .. }));
+        assert!(matches!(ed.shapes[1], Shape::Rect { a: (80, 10), b: (120, 50), .. }));
+
+        // Locking prevents drag and handle resize/rotate
+        ed.select_shape_index(Some(0));
+        assert!(ed.toggle_lock_selected());
+        assert!(ShapeDrag::press(&mut ed, (20, 20), true, Some(0), layout, false).is_none());
+        assert!(ShapeDrag::handle(&mut ed, ShapeHandle::BottomRight, (50, 50)).is_none());
+    }
+
+    #[test]
+    fn project_save_reopen_preserves_layers_crop_and_separates_raw_from_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let mut studio = ImageStudio::default();
+        let mut bgra = vec![0u8; 64 * 48 * 4];
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let i = ((y * 64 + x) * 4) as usize;
+                bgra[i..i + 4].copy_from_slice(&[x as u8 * 3, y as u8 * 4, 180, 255]);
+            }
+        }
+        studio.load_raw_bgra(None, bgra.clone(), [64, 48], &ctx);
+        studio.editor.push(Shape::Rect {
+            a: (14, 12),
+            b: (34, 30),
+            color: Rgba::rgb(235, 59, 46),
+            width: 3.0,
+            filled: true,
+            angle: 0.25,
+        });
+        studio.editor.push(Shape::Text {
+            at: (18, 16),
+            text: "İstanbul Şğü".into(),
+            color: Rgba::rgb(255, 255, 255),
+            size: 20.0,
+        });
+        studio.editor.push(Shape::Blur {
+            a: (36, 12),
+            b: (48, 28),
+            kind: edit::BlurKind::Redact,
+        });
+        studio.editor.set_selection(vec![0, 1], Some(0));
+        assert!(studio.editor.group_selected());
+        studio.editor.select_shape_index(Some(2));
+        assert!(studio.editor.toggle_lock_selected());
+
+        // Crop to (10, 8, 40x32)
+        studio.crop_rect = Some(Region {
+            x: 10,
+            y: 8,
+            width: 40,
+            height: 32,
+        });
+        assert!(studio.apply_crop(&ctx));
+
+        let proj_path = dir.path().join("work.xscreen");
+        let doc = studio.project_document().unwrap();
+        assert!(doc.has_hidden_raw_pixels());
+        crate::project::save_project_file(&proj_path, &doc).unwrap();
+
+        // Reopen in a completely fresh ImageStudio
+        let mut reopened = ImageStudio::default();
+        let loaded = crate::project::load_project_file(&proj_path).unwrap();
+        reopened.load_project_document_sync(Some(proj_path.clone()), loaded, false, &ctx);
+
+        assert_eq!((reopened.width, reopened.height), (40, 32));
+        assert!(reopened.has_crop_root());
+        assert_eq!(reopened.project_path.as_deref(), Some(proj_path.as_path()));
+        // Raw project must remain separated from shareable PNG source_path
+        assert!(reopened.source_path.is_none());
+        assert_eq!(reopened.editor.shapes.len(), 3);
+        assert_eq!(reopened.editor.shapes.as_slice(), studio.editor.shapes.as_slice());
+        assert_eq!(
+            reopened.editor.shapes.group_id(0),
+            reopened.editor.shapes.group_id(1)
+        );
+        assert!(reopened.editor.shapes.group_id(0).is_some());
+        assert!(reopened.editor.is_locked(2));
+
+        // Individual objects can be selected after reopening (redaction at (26..38, 4..20))
+        assert_eq!(reopened.editor.shapes.hit((30, 10), 4.0, layout), Some(2));
+        reopened.editor.select_shape_index(Some(2));
+        assert_eq!(reopened.editor.selected, Some(2));
+
+        // Shareable PNG export bakes redaction to opaque black and strips uncropped area
+        let exported = reopened.snapshot().unwrap().render();
+        assert_eq!((exported.bounds.width, exported.bounds.height), (40, 32));
+        let red_px = ((10 * 40 + 30) * 4) as usize;
+        assert_eq!(&exported.bgra[red_px..red_px + 4], &[0, 0, 0, 255]);
+
+        // Reset crop restores full 64x48 raw canvas and shifts shapes back
+        assert!(reopened.reset_crop(&ctx));
+        assert_eq!((reopened.width, reopened.height), (64, 48));
+        assert_eq!(*reopened.base_bgra, bgra);
+        assert!(matches!(
+            reopened.editor.shapes[0],
+            Shape::Rect { a: (14, 12), b: (34, 30), .. }
+        ));
+    }
+
+    #[test]
+    fn privacy_mode_disables_auto_recovery_and_purges_recovery_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("recovery.xscreen");
+        let ctx = egui::Context::default();
+        let mut studio = ImageStudio::default();
+        studio.load_raw_bgra(None, vec![120u8; 32 * 32 * 4], [32, 32], &ctx);
+        studio.editor.push(Shape::Arrow {
+            a: (4, 4),
+            b: (20, 20),
+            color: Rgba::rgb(255, 0, 0),
+            width: 2.0,
+        });
+
+        let mut cfg = crate::config::Config::default();
+        // Default: auto_recovery is off
+        assert!(!cfg.effective_auto_recovery());
+        assert!(!studio.write_recovery_sync(&rec_path, cfg.effective_auto_recovery()).unwrap());
+        assert!(!crate::project::has_recovery_at(&rec_path));
+
+        // Opt-in auto_recovery (privacy_mode = false) writes a valid editable recovery project
+        cfg.auto_recovery = true;
+        assert!(cfg.effective_auto_recovery());
+        assert!(studio.write_recovery_sync(&rec_path, cfg.effective_auto_recovery()).unwrap());
+        assert!(crate::project::has_recovery_at(&rec_path));
+        let recovered = crate::project::load_project_file(&rec_path).unwrap();
+        assert_eq!(recovered.shapes.len(), 1);
+
+        // Enabling privacy_mode disables auto_recovery & save_original and deletes recovery file
+        cfg.privacy_mode = true;
+        cfg.save_original = true;
+        assert!(!cfg.effective_auto_recovery());
+        assert!(!cfg.effective_save_original());
+        assert!(!studio.write_recovery_sync(&rec_path, cfg.effective_auto_recovery()).unwrap());
+        assert!(!crate::project::has_recovery_at(&rec_path));
     }
 }

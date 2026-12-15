@@ -1,0 +1,45 @@
+name: Windows checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  correctness:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable test --locked -- --test-threads=2
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+
+  profiles:
+    if: github.event_name == 'workflow_dispatch'
+    needs: correctness
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Compare 4K Studio workloads on the same runner
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./tests/compare-profiles.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: studio-performance-${{ github.sha }}
+          path: target/performance/
+          if-no-files-found: error

@@ -1,6 +1,6 @@
 [package]
 name = "xscreen"
-version = "0.2.9"
+version = "0.3.0"
 edition = "2024"
 description = "Native screen capture for Windows"
 
@@ -44,6 +44,7 @@ windows = { version = "0.61.3", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -53,3 +54,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Comparison only; the release workflow continues to ship profile.release.
+[profile.speed]
+inherits = "release"
+opt-level = 3

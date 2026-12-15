@@ -1,4 +1,4 @@
-param([string]$Screenshot, [switch]$Performance, [switch]$DragBenchmark)
+param([string]$Screenshot, [switch]$Performance, [switch]$DragBenchmark, [string]$Executable)
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
@@ -76,12 +76,14 @@ $scratch = $null
 $app = $null
 if ([System.Threading.Mutex]::TryOpenExisting('Local\xscreen.single_instance',[ref]$null)) { throw 'Close xscreen before the native test.' }
 try {
-    if ($DragBenchmark) {
-        Add-Type -AssemblyName System.Drawing
+    if ($DragBenchmark -or $Performance) {
         $scratch = Join-Path ([IO.Path]::GetTempPath()) "xscreen-drag-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path "$scratch\xscreen", "$scratch\captures" | Out-Null
         $env:APPDATA = $scratch
         @{ hotkey_key=123; hotkey_modifiers=6; save_dir="$scratch\captures"; greeted=$true; lang='en' } | ConvertTo-Json | Set-Content "$scratch\xscreen\config.json"
+    }
+    if ($DragBenchmark) {
+        Add-Type -AssemblyName System.Drawing
         $image = [System.Drawing.Bitmap]::new(3840,2160)
         $graphics = [System.Drawing.Graphics]::FromImage($image)
         try {
@@ -95,8 +97,21 @@ try {
     } else {
         $exe = "$PSScriptRoot\..\target\debug\xscreen.exe"
     }
+    if ($Executable) { $exe = $Executable }
+    $startup = [Diagnostics.Stopwatch]::StartNew()
     $app = Start-Process (Resolve-Path $exe) -PassThru
-    Start-Sleep -Seconds 3
+    if ($Performance) {
+        do {
+            $ready = Get-AppWindows $app.Id | Where-Object Class -eq 'xscreen.tray' | Select-Object -First 1
+            if ($ready) { break }
+            Start-Sleep -Milliseconds 10
+        } while (!$app.HasExited -and $startup.ElapsedMilliseconds -lt 5000)
+        if (!$ready) { throw 'Tray owner did not appear during startup.' }
+        $trayStartupMs = $startup.Elapsed.TotalMilliseconds
+        Start-Sleep -Milliseconds ([Math]::Max(0, 3000 - [int]$startup.ElapsedMilliseconds))
+    } else {
+        Start-Sleep -Seconds 3
+    }
     if ($app.HasExited) { throw "App exited during startup ($($app.ExitCode))." }
     $windows = Get-AppWindows $app.Id
     foreach ($window in @($windows | Where-Object { $_.Visible -and $_.Title -like 'xscreen*' })) {
@@ -189,7 +204,7 @@ try {
             $row = Get-Content "$env:APPDATA\xscreen\perf.jsonl" -Tail 1 | ConvertFrom-Json
             if (!$row.capture -or $row.capture.from_studio -ne ($mode -eq 'studio')) { throw "Missing capture summary: $mode" }
             $app.Refresh()
-            [pscustomobject]@{ Mode=$mode; CaptureMs=$row.capture.capture_ms; FirstVisibleMs=$row.capture.first_visible_ms; WaitMs=$row.capture.wait_ms; IdleMs=$row.capture.prior_idle_ms; Warm=$row.capture.warm_dxgi; WorkingSetMiB=[math]::Round($app.WorkingSet64/1MB,1) } | ConvertTo-Json -Compress
+            [pscustomobject]@{ Mode=$mode; TrayStartupMs=$trayStartupMs; CaptureMs=$row.capture.capture_ms; FirstVisibleMs=$row.capture.first_visible_ms; WaitMs=$row.capture.wait_ms; IdleMs=$row.capture.prior_idle_ms; Warm=$row.capture.warm_dxgi; WorkingSetMiB=[math]::Round($app.WorkingSet64/1MB,1) } | ConvertTo-Json -Compress
         }
         [void][XscreenSmoke]::PostMessage($tray.Handle, 0x111, [UIntPtr]::new(12), [IntPtr]::Zero)
         if (!$app.WaitForExit(5000)) { throw 'Application did not exit cleanly.' }

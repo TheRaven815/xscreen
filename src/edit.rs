@@ -1,25 +1,51 @@
 use crate::{capture::Region, i18n::Strings};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub const HISTORY_LIMIT: usize = 50;
-/// Kalem noktası seyreltme: kare mesafe eşiği (fiziksel piksel).
-pub const PEN_MIN_DIST2: i32 = 4;
+const HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A later PointerMoved in the same input batch must not move either endpoint.
+pub fn primary_event(input: &egui::InputState, pressed: bool) -> Option<(egui::Pos2, bool)> {
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pos,
+            pressed: down,
+            modifiers,
+        } if *down == pressed => Some((*pos, modifiers.shift)),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlurKind {
     Soft,
     Mosaic,
     Heavy,
+    Redact,
 }
 
 impl BlurKind {
+    pub const ALL: [Self; 4] = [Self::Soft, Self::Mosaic, Self::Heavy, Self::Redact];
+
+    pub fn radius(self) -> usize {
+        match self {
+            Self::Soft => BLUR_RADIUS,
+            Self::Heavy => HEAVY_BLUR_RADIUS,
+            Self::Mosaic | Self::Redact => 0,
+        }
+    }
+
     pub fn label_i18n(self, s: &Strings) -> &'static str {
         match self {
             Self::Soft => s.blur_soft(),
             Self::Mosaic => s.blur_mosaic(),
             Self::Heavy => s.blur_heavy(),
+            Self::Redact => s.blur_redact(),
         }
     }
 }
@@ -92,7 +118,7 @@ pub enum ShapeHandle {
     Rotate,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -221,18 +247,18 @@ pub enum Shape {
         angle: f32,
     },
     Pen {
-        points: Vec<(i32, i32)>,
+        points: Arc<Vec<(i32, i32)>>,
         color: Rgba,
         width: f32,
     },
     Marker {
-        points: Vec<(i32, i32)>,
+        points: Arc<Vec<(i32, i32)>>,
         color: Rgba,
         width: f32,
     },
     Text {
         at: (i32, i32),
-        text: String,
+        text: Arc<str>,
         color: Rgba,
         size: f32,
     },
@@ -261,7 +287,7 @@ impl Shape {
             Self::Marker { .. } => s.tool_marker(),
             Self::Text { .. } => s.tool_text(),
             Self::Number { .. } => s.tool_number(),
-            Self::Blur { .. } => s.tool_blur(),
+            Self::Blur { kind, .. } => kind.label_i18n(s),
         }
     }
 
@@ -351,6 +377,17 @@ impl Shape {
     pub fn blur_kind(&self) -> Option<BlurKind> {
         match self {
             Self::Blur { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    pub fn redaction(&self) -> Option<Region> {
+        match self {
+            Self::Blur {
+                a,
+                b,
+                kind: BlurKind::Redact,
+            } => Some(norm_rect(*a, *b)),
             _ => None,
         }
     }
@@ -510,11 +547,41 @@ pub fn norm_rect(a: (i32, i32), b: (i32, i32)) -> Region {
     }
 }
 
+/// Per-shape non-visual metadata (locking & grouping).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShapeMeta {
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignMode {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+    DistributeH,
+    DistributeV,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerOrder {
+    Front,
+    Forward,
+    Backward,
+    Back,
+}
+
 /// History and export snapshots share immutable geometry. Even indexed edits
 /// have to pass through DerefMut, invalidating the derived data once.
 #[derive(Clone, Debug, Default)]
 pub struct Shapes {
     items: Arc<Vec<Shape>>,
+    meta: Arc<Vec<ShapeMeta>>,
     analysis: OnceLock<Arc<Analysis>>,
 }
 
@@ -524,12 +591,15 @@ pub struct Analysis {
     pub keys: Vec<u64>,
     pub bounds: Vec<Option<Region>>,
     pub blurs: Vec<usize>,
+    pub redactions: Vec<(usize, Region)>,
 }
 
 impl From<Vec<Shape>> for Shapes {
     fn from(items: Vec<Shape>) -> Self {
+        let len = items.len();
         Self {
             items: Arc::new(items),
+            meta: Arc::new(vec![ShapeMeta::default(); len]),
             analysis: OnceLock::new(),
         }
     }
@@ -549,18 +619,124 @@ impl std::ops::DerefMut for Shapes {
 }
 
 impl Shapes {
+    pub fn from_parts(items: Vec<Shape>, mut meta: Vec<ShapeMeta>) -> Self {
+        meta.resize(items.len(), ShapeMeta::default());
+        Self {
+            items: Arc::new(items),
+            meta: Arc::new(meta),
+            analysis: OnceLock::new(),
+        }
+    }
+
+    pub fn meta(&self, idx: usize) -> ShapeMeta {
+        self.meta.get(idx).copied().unwrap_or_default()
+    }
+
+    pub fn is_locked(&self, idx: usize) -> bool {
+        self.meta(idx).locked
+    }
+
+    pub fn group_id(&self, idx: usize) -> Option<u64> {
+        self.meta(idx).group_id
+    }
+
+    pub fn group_members(&self, group_id: u64) -> Vec<usize> {
+        (0..self.items.len())
+            .filter(|&i| self.group_id(i) == Some(group_id))
+            .collect()
+    }
+
+    pub fn max_group_id(&self) -> u64 {
+        (0..self.items.len())
+            .filter_map(|i| self.group_id(i))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn set_meta(&mut self, idx: usize, meta: ShapeMeta) {
+        if idx >= self.items.len() {
+            return;
+        }
+        let len = self.items.len();
+        let m = Arc::make_mut(&mut self.meta);
+        if m.len() < len {
+            m.resize(len, ShapeMeta::default());
+        }
+        m[idx] = meta;
+    }
+
+    pub fn push_with_meta(&mut self, shape: Shape, meta: ShapeMeta) {
+        self.analysis.take();
+        let items = Arc::make_mut(&mut self.items);
+        let prev_len = items.len();
+        items.push(shape);
+        let m = Arc::make_mut(&mut self.meta);
+        if m.len() != prev_len {
+            m.resize(prev_len, ShapeMeta::default());
+        }
+        m.push(meta);
+    }
+
+    pub fn remove_with_meta(&mut self, idx: usize) -> (Shape, ShapeMeta) {
+        self.analysis.take();
+        let items = Arc::make_mut(&mut self.items);
+        let prev_len = items.len();
+        let shape = items.remove(idx);
+        let m = Arc::make_mut(&mut self.meta);
+        if m.len() != prev_len {
+            m.resize(prev_len, ShapeMeta::default());
+        }
+        let meta = m.remove(idx);
+        (shape, meta)
+    }
+
+    pub fn clear_with_meta(&mut self) {
+        self.analysis.take();
+        Arc::make_mut(&mut self.items).clear();
+        Arc::make_mut(&mut self.meta).clear();
+    }
+
+    pub fn reorder(&mut self, order: &[usize]) {
+        debug_assert_eq!(order.len(), self.items.len());
+        let new_items = order.iter().map(|&i| self.items[i].clone()).collect();
+        let new_meta = order.iter().map(|&i| self.meta(i)).collect();
+        self.items = Arc::new(new_items);
+        self.meta = Arc::new(new_meta);
+        self.analysis.take();
+    }
+
+    pub fn meta_signature(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.items.len().hash(&mut h);
+        for i in 0..self.items.len() {
+            self.meta(i).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn clone_snapshot(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            meta: self.meta.clone(),
+            analysis: OnceLock::new(),
+        }
+    }
     pub fn analysis(&self) -> &Analysis {
         use std::hash::{DefaultHasher, Hash, Hasher};
         self.analysis.get_or_init(|| {
             let mut keys = Vec::with_capacity(self.len());
             let mut bounds = Vec::with_capacity(self.len());
             let mut blurs = Vec::new();
+            let mut redactions = Vec::new();
             for (i, shape) in self.iter().enumerate() {
                 let mut hash = DefaultHasher::new();
                 crate::studio::hash_shape(shape, &mut hash);
                 keys.push(hash.finish());
                 bounds.push(ink_bounds(shape));
-                if matches!(shape, Shape::Blur { .. }) {
+                if let Some(area) = shape.redaction() {
+                    redactions.push((i, area));
+                } else if matches!(shape, Shape::Blur { .. }) {
                     blurs.push(i);
                 }
             }
@@ -570,6 +746,7 @@ impl Shapes {
                 keys,
                 bounds,
                 blurs,
+                redactions,
                 signature: all.finish(),
             })
         })
@@ -577,6 +754,10 @@ impl Shapes {
 
     pub fn hit(&self, p: (i32, i32), tolerance: f32, layout: TextLayout<'_>) -> Option<usize> {
         let info = self.analysis();
+        // Redactions are always painted on top, regardless of insertion order.
+        if let Some(&(index, _)) = info.redactions.iter().rev().find(|(_, r)| contains(*r, p)) {
+            return Some(index);
+        }
         let pad = tolerance.max(4.0).ceil() as i32;
         self.iter().enumerate().rev().find_map(|(i, shape)| {
             if let Some(b) = info.bounds[i]
@@ -626,7 +807,7 @@ fn ink_bounds(shape: &Shape) -> Option<Region> {
         Shape::Pen { points, .. } | Shape::Marker { points, .. } => {
             let mut min = *points.first()?;
             let mut max = min;
-            for &(x, y) in points {
+            for &(x, y) in points.iter() {
                 min = (min.0.min(x), min.1.min(y));
                 max = (max.0.max(x), max.1.max(y));
             }
@@ -638,9 +819,50 @@ fn ink_bounds(shape: &Shape) -> Option<Region> {
 
 #[derive(Clone, Debug)]
 struct Snapshot {
+    canvas: Option<Region>,
     shapes: Shapes,
     next_number: u32,
+    next_group_id: u64,
     selected: Option<usize>,
+    selected_indices: Vec<usize>,
+}
+
+// Bound the retained geometry of both stacks. Count a shared stroke/string only
+// once, even when it occurs in every snapshot. Derived analysis is disposable.
+fn trim_history(near: &mut Vec<Snapshot>, other: &mut Vec<Snapshot>, mut budget: usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut added = Vec::new();
+    for stack in [near, other] {
+        let mut keep = 0;
+        for entry in stack.iter().rev().take(HISTORY_LIMIT) {
+            let mut bytes = size_of::<Snapshot>()
+                + entry.shapes.capacity() * (size_of::<Shape>() + size_of::<ShapeMeta>());
+            added.clear();
+            for shape in entry.shapes.iter() {
+                let (ptr, size) = match shape {
+                    Shape::Pen { points, .. } | Shape::Marker { points, .. } => (
+                        Arc::as_ptr(points).cast::<u8>(),
+                        points.capacity() * size_of::<(i32, i32)>() + size_of::<Vec<(i32, i32)>>(),
+                    ),
+                    Shape::Text { text, .. } => (text.as_ptr(), text.len()),
+                    _ => continue,
+                };
+                if seen.insert(ptr) {
+                    added.push(ptr);
+                    bytes += size + 2 * size_of::<usize>(); // Arc counters
+                }
+            }
+            if bytes > budget {
+                for ptr in &added {
+                    seen.remove(ptr);
+                }
+                break;
+            }
+            budget -= bytes;
+            keep += 1;
+        }
+        stack.drain(..stack.len() - keep);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -656,9 +878,13 @@ pub struct Editor {
     pub shapes: Shapes,
     pub stroke_id: u64,
     pub selected: Option<usize>,
+    pub selected_indices: Vec<usize>,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
+    pub canvas: Option<Region>,
+    drag_start: Option<(Vec<usize>, Snapshot)>,
     pub next_number: u32,
+    pub next_group_id: u64,
     pub draft: Option<Shape>,
     pub text: String,
     pub text_at: Option<(i32, i32)>,
@@ -666,8 +892,8 @@ pub struct Editor {
     pub editing_text_index: Option<usize>,
     pub custom: [Option<Rgba>; 8],
     pub custom_open: bool,
-    prop_coalesce_idx: Option<usize>,
-    copied_shape: Option<Shape>,
+    prop_coalesce_key: Option<Vec<usize>>,
+    copied_shapes: Vec<(Shape, ShapeMeta)>,
     paste_count: i32,
 }
 
@@ -685,9 +911,13 @@ impl Default for Editor {
             shapes: Shapes::default(),
             stroke_id: 0,
             selected: None,
+            selected_indices: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            canvas: None,
+            drag_start: None,
             next_number: 1,
+            next_group_id: 1,
             draft: None,
             text: String::new(),
             text_at: None,
@@ -695,14 +925,21 @@ impl Default for Editor {
             editing_text_index: None,
             custom: [None; 8],
             custom_open: false,
-            prop_coalesce_idx: None,
-            copied_shape: None,
+            prop_coalesce_key: None,
+            copied_shapes: Vec::new(),
             paste_count: 0,
         }
     }
 }
 
 impl Editor {
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.drag_start = None;
+        self.prop_coalesce_key = None;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -713,48 +950,126 @@ impl Editor {
 
     fn current_snapshot(&self) -> Snapshot {
         Snapshot {
-            shapes: self.shapes.clone(),
+            canvas: self.canvas,
+            shapes: self.shapes.clone_snapshot(),
             next_number: self.next_number,
+            next_group_id: self.next_group_id,
             selected: self.selected,
+            selected_indices: self.selected_indices(),
         }
     }
 
     pub fn record_snapshot(&mut self) {
-        self.prop_coalesce_idx = None;
-        if self.undo_stack.len() >= HISTORY_LIMIT {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(self.current_snapshot());
+        self.finish_drag();
+        self.push_history(self.current_snapshot());
+    }
+
+    fn push_history(&mut self, snapshot: Snapshot) {
+        self.prop_coalesce_key = None;
+        self.undo_stack.push(snapshot);
         self.redo_stack.clear();
+        trim_history(&mut self.undo_stack, &mut self.redo_stack, HISTORY_BYTES);
+    }
+
+    // A drag is a preview until release. Returning to the origin must not
+    // discard redo entries or evict the oldest undo entry at the history limit.
+    pub fn begin_drag(&mut self, index: usize) {
+        self.begin_drag_many(vec![index]);
+    }
+
+    pub fn begin_drag_many(&mut self, indices: Vec<usize>) {
+        self.finish_drag();
+        self.drag_start = Some((indices, self.current_snapshot()));
+    }
+
+    pub fn finish_drag(&mut self) {
+        if let Some((indices, before)) = self.drag_start.take()
+            && indices
+                .iter()
+                .any(|&idx| before.shapes.get(idx) != self.shapes.get(idx))
+        {
+            self.push_history(before);
+        }
     }
 
     pub fn break_coalesce(&mut self) {
-        self.prop_coalesce_idx = None;
+        self.prop_coalesce_key = None;
     }
 
-    fn record_coalesced_prop(&mut self, idx: usize) {
-        if self.prop_coalesce_idx != Some(idx) {
+    fn record_coalesced_prop(&mut self, indices: &[usize]) {
+        if self.prop_coalesce_key.as_deref() != Some(indices) {
             self.record_snapshot();
-            self.prop_coalesce_idx = Some(idx);
+            self.prop_coalesce_key = Some(indices.to_vec());
         }
     }
 
-    pub fn active_color(&self) -> Rgba {
-        if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i))
-            && let Some(c) = shape.color()
-        {
-            return c;
+    /// Canonical sorted, deduplicated valid selection indices.
+    /// Respects direct `self.selected` writes used in older tests.
+    pub fn selected_indices(&self) -> Vec<usize> {
+        let len = self.shapes.len();
+        let mut out: Vec<usize> = self
+            .selected_indices
+            .iter()
+            .copied()
+            .filter(|&i| i < len)
+            .collect();
+        if let Some(p) = self.selected.filter(|&i| i < len) {
+            if out.is_empty() {
+                out.push(p);
+            } else if !out.contains(&p) {
+                // Direct `self.selected = Some(x)` assignment without updating `selected_indices`.
+                out = vec![p];
+            }
+        } else if !out.is_empty() {
+            // Direct `self.selected = None` assignment.
+            out.clear();
         }
-        if self.tool == Tool::Marker {
-            self.marker_color
-        } else {
-            self.color
-        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
-    pub fn select_shape_index(&mut self, idx: Option<usize>) {
-        self.selected = idx.filter(|&i| i < self.shapes.len());
-        self.prop_coalesce_idx = None;
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selected_indices().contains(&idx)
+    }
+
+    pub fn selection_count(&self) -> usize {
+        self.selected_indices().len()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_indices.clear();
+        self.prop_coalesce_key = None;
+    }
+
+    fn expand_group(&self, idx: usize) -> Vec<usize> {
+        if idx >= self.shapes.len() {
+            return Vec::new();
+        }
+        if let Some(gid) = self.shapes.group_id(idx) {
+            let members = self.shapes.group_members(gid);
+            if !members.is_empty() {
+                return members;
+            }
+        }
+        vec![idx]
+    }
+
+    pub fn set_selection(&mut self, mut indices: Vec<usize>, primary: Option<usize>) {
+        let len = self.shapes.len();
+        indices.retain(|&i| i < len);
+        indices.sort_unstable();
+        indices.dedup();
+        self.selected_indices = indices;
+        self.selected = primary
+            .filter(|p| self.selected_indices.contains(p))
+            .or_else(|| self.selected_indices.last().copied());
+        self.prop_coalesce_key = None;
+        self.sync_tool_from_primary();
+    }
+
+    fn sync_tool_from_primary(&mut self) {
         if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i)) {
             if let Some(c) = shape.color() {
                 if matches!(shape, Shape::Marker { .. }) {
@@ -778,11 +1093,406 @@ impl Editor {
         }
     }
 
+    pub fn active_color(&self) -> Rgba {
+        if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i))
+            && let Some(c) = shape.color()
+        {
+            return c;
+        }
+        if self.tool == Tool::Marker {
+            self.marker_color
+        } else {
+            self.color
+        }
+    }
+
+    pub fn select_shape_index(&mut self, idx: Option<usize>) {
+        let Some(idx) = idx.filter(|&i| i < self.shapes.len()) else {
+            self.clear_selection();
+            return;
+        };
+        let members = self.expand_group(idx);
+        self.set_selection(members, Some(idx));
+    }
+
+    /// Shift+click toggle: adds or removes the shape (and its whole group if grouped).
+    pub fn toggle_select_shape_index(&mut self, idx: usize) {
+        if idx >= self.shapes.len() {
+            return;
+        }
+        let target = self.expand_group(idx);
+        let mut current = self.selected_indices();
+        let all_present = target.iter().all(|t| current.contains(t));
+        if all_present {
+            current.retain(|i| !target.contains(i));
+            let next_primary = self.selected.filter(|p| current.contains(p));
+            self.set_selection(current, next_primary);
+        } else {
+            current.extend(target);
+            self.set_selection(current, Some(idx));
+        }
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        if self.shapes.is_empty() {
+            return false;
+        }
+        let all: Vec<usize> = (0..self.shapes.len()).collect();
+        let last = all.last().copied();
+        self.tool = Tool::Select;
+        self.set_selection(all, last);
+        true
+    }
+
+    pub fn is_locked(&self, idx: usize) -> bool {
+        self.shapes.is_locked(idx)
+    }
+
+    /// Returns `(any_locked, all_locked)` for the current selection.
+    pub fn selection_locked_state(&self) -> (bool, bool) {
+        let sel = self.selected_indices();
+        if sel.is_empty() {
+            return (false, false);
+        }
+        let locked_count = sel.iter().filter(|&&i| self.shapes.is_locked(i)).count();
+        (locked_count > 0, locked_count == sel.len())
+    }
+
+    pub fn unlocked_selected_indices(&self) -> Vec<usize> {
+        self.selected_indices()
+            .into_iter()
+            .filter(|&i| !self.shapes.is_locked(i))
+            .collect()
+    }
+
+    pub fn set_selected_locked(&mut self, locked: bool) -> bool {
+        let sel = self.selected_indices();
+        if sel.is_empty() || sel.iter().all(|&i| self.shapes.is_locked(i) == locked) {
+            return false;
+        }
+        self.record_snapshot();
+        for i in sel {
+            let mut m = self.shapes.meta(i);
+            m.locked = locked;
+            self.shapes.set_meta(i, m);
+        }
+        true
+    }
+
+    pub fn toggle_lock_selected(&mut self) -> bool {
+        let (_, all_locked) = self.selection_locked_state();
+        self.set_selected_locked(!all_locked)
+    }
+
+    pub fn can_group_selected(&self) -> bool {
+        let sel = self.selected_indices();
+        if sel.len() < 2 {
+            return false;
+        }
+        let first_group = self.shapes.group_id(sel[0]);
+        !(first_group.is_some()
+            && sel
+                .iter()
+                .all(|&i| self.shapes.group_id(i) == first_group))
+    }
+
+    pub fn can_ungroup_selected(&self) -> bool {
+        self.selected_indices()
+            .iter()
+            .any(|&i| self.shapes.group_id(i).is_some())
+    }
+
+    pub fn group_selected(&mut self) -> bool {
+        if !self.can_group_selected() {
+            return false;
+        }
+        let sel = self.selected_indices();
+        self.record_snapshot();
+        let gid = self.next_group_id.max(1);
+        self.next_group_id = gid.saturating_add(1);
+        for i in sel {
+            let mut m = self.shapes.meta(i);
+            m.group_id = Some(gid);
+            self.shapes.set_meta(i, m);
+        }
+        true
+    }
+
+    pub fn ungroup_selected(&mut self) -> bool {
+        if !self.can_ungroup_selected() {
+            return false;
+        }
+        let sel = self.selected_indices();
+        let mut group_ids: Vec<u64> = sel
+            .iter()
+            .filter_map(|&i| self.shapes.group_id(i))
+            .collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        self.record_snapshot();
+        for i in 0..self.shapes.len() {
+            if let Some(gid) = self.shapes.group_id(i)
+                && group_ids.contains(&gid)
+            {
+                let mut m = self.shapes.meta(i);
+                m.group_id = None;
+                self.shapes.set_meta(i, m);
+            }
+        }
+        true
+    }
+
+    pub fn nudge_selected(&mut self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let movable = self.unlocked_selected_indices();
+        if movable.is_empty() {
+            return false;
+        }
+        self.record_snapshot();
+        for i in movable {
+            translate_shape(&mut self.shapes[i], dx, dy);
+        }
+        true
+    }
+
+    /// Align or distribute selected shapes/groups as a single undo step.
+    /// Locked shapes (and groups containing a locked shape) stay anchored.
+    pub fn align_selected(
+        &mut self,
+        mode: AlignMode,
+        text_layout: Option<TextLayout<'_>>,
+        canvas: Option<Region>,
+    ) -> bool {
+        let sel = self.selected_indices();
+        if sel.is_empty() {
+            return false;
+        }
+        let bounds_of = |shape: &Shape| -> Option<Region> {
+            match text_layout {
+                Some(tl) => shape_bounds(shape, tl),
+                None => shape_approx_bounds(shape),
+            }
+        };
+
+        // Partition selection into units: each distinct group_id is one unit so internal layout stays intact.
+        struct Unit {
+            indices: Vec<usize>,
+            bounds: Region,
+            locked: bool,
+        }
+        let mut units: Vec<Unit> = Vec::new();
+        let mut group_map: HashMap<u64, usize> = HashMap::new();
+        for idx in sel {
+            let Some(b) = bounds_of(&self.shapes[idx]) else {
+                continue;
+            };
+            let locked = self.shapes.is_locked(idx);
+            if let Some(gid) = self.shapes.group_id(idx) {
+                if let Some(&u_idx) = group_map.get(&gid) {
+                    let u = &mut units[u_idx];
+                    u.indices.push(idx);
+                    u.bounds = union_region(u.bounds, b);
+                    u.locked |= locked;
+                } else {
+                    group_map.insert(gid, units.len());
+                    units.push(Unit {
+                        indices: vec![idx],
+                        bounds: b,
+                        locked,
+                    });
+                }
+            } else {
+                units.push(Unit {
+                    indices: vec![idx],
+                    bounds: b,
+                    locked,
+                });
+            }
+        }
+        if units.is_empty() {
+            return false;
+        }
+
+        let mut moves: Vec<(usize, i32, i32)> = Vec::new();
+        match mode {
+            AlignMode::DistributeH | AlignMode::DistributeV => {
+                if units.len() < 3 {
+                    return false;
+                }
+                let horizontal = mode == AlignMode::DistributeH;
+                let mut order: Vec<usize> = (0..units.len()).collect();
+                order.sort_by_key(|&u| {
+                    let r = units[u].bounds;
+                    if horizontal {
+                        r.x * 2 + r.width as i32
+                    } else {
+                        r.y * 2 + r.height as i32
+                    }
+                });
+                let first = units[order[0]].bounds;
+                let last = units[*order.last().unwrap()].bounds;
+                let total_span = if horizontal {
+                    (last.x + last.width as i32) - first.x
+                } else {
+                    (last.y + last.height as i32) - first.y
+                };
+                let sum_sizes: i32 = order
+                    .iter()
+                    .map(|&u| {
+                        if horizontal {
+                            units[u].bounds.width as i32
+                        } else {
+                            units[u].bounds.height as i32
+                        }
+                    })
+                    .sum();
+                let gap = (total_span - sum_sizes) as f32 / (order.len() - 1) as f32;
+                let mut cursor = if horizontal {
+                    (first.x + first.width as i32) as f32 + gap
+                } else {
+                    (first.y + first.height as i32) as f32 + gap
+                };
+                for &u_idx in &order[1..order.len() - 1] {
+                    let u = &units[u_idx];
+                    let target = cursor.round() as i32;
+                    let (dx, dy) = if horizontal {
+                        (target - u.bounds.x, 0)
+                    } else {
+                        (0, target - u.bounds.y)
+                    };
+                    if !u.locked && (dx != 0 || dy != 0) {
+                        for &idx in &u.indices {
+                            moves.push((idx, dx, dy));
+                        }
+                    }
+                    cursor += if horizontal {
+                        u.bounds.width as f32 + gap
+                    } else {
+                        u.bounds.height as f32 + gap
+                    };
+                }
+            }
+            _ => {
+                let target_frame = if units.len() >= 2 {
+                    units
+                        .iter()
+                        .map(|u| u.bounds)
+                        .reduce(union_region)
+                        .unwrap()
+                } else if let Some(c) = canvas.filter(|c| c.width > 0 && c.height > 0) {
+                    c
+                } else {
+                    return false;
+                };
+                let ref_left = target_frame.x;
+                let ref_right = target_frame.x + target_frame.width as i32;
+                let ref_cx = target_frame.x as f32 + target_frame.width as f32 * 0.5;
+                let ref_top = target_frame.y;
+                let ref_bottom = target_frame.y + target_frame.height as i32;
+                let ref_cy = target_frame.y as f32 + target_frame.height as f32 * 0.5;
+
+                for u in &units {
+                    if u.locked {
+                        continue;
+                    }
+                    let b = u.bounds;
+                    let (dx, dy) = match mode {
+                        AlignMode::Left => (ref_left - b.x, 0),
+                        AlignMode::CenterH => {
+                            let cx = b.x as f32 + b.width as f32 * 0.5;
+                            ((ref_cx - cx).round() as i32, 0)
+                        }
+                        AlignMode::Right => (ref_right - (b.x + b.width as i32), 0),
+                        AlignMode::Top => (0, ref_top - b.y),
+                        AlignMode::CenterV => {
+                            let cy = b.y as f32 + b.height as f32 * 0.5;
+                            (0, (ref_cy - cy).round() as i32)
+                        }
+                        AlignMode::Bottom => (0, ref_bottom - (b.y + b.height as i32)),
+                        AlignMode::DistributeH | AlignMode::DistributeV => unreachable!(),
+                    };
+                    if dx != 0 || dy != 0 {
+                        for &idx in &u.indices {
+                            moves.push((idx, dx, dy));
+                        }
+                    }
+                }
+            }
+        }
+
+        if moves.is_empty() {
+            return false;
+        }
+        self.record_snapshot();
+        for (idx, dx, dy) in moves {
+            translate_shape(&mut self.shapes[idx], dx, dy);
+        }
+        true
+    }
+
+    pub fn reorder_selected(&mut self, order: LayerOrder) -> bool {
+        let sel = self.selected_indices();
+        let len = self.shapes.len();
+        if sel.is_empty() || len < 2 || sel.len() == len {
+            return false;
+        }
+        let mut is_sel = vec![false; len];
+        for &i in &sel {
+            is_sel[i] = true;
+        }
+        let mut perm: Vec<usize> = (0..len).collect();
+        match order {
+            LayerOrder::Front => {
+                perm.retain(|&i| !is_sel[i]);
+                perm.extend(sel.iter().copied());
+            }
+            LayerOrder::Back => {
+                let mut next = sel.clone();
+                next.extend((0..len).filter(|&i| !is_sel[i]));
+                perm = next;
+            }
+            LayerOrder::Forward => {
+                for pos in (0..len - 1).rev() {
+                    if is_sel[perm[pos]] && !is_sel[perm[pos + 1]] {
+                        perm.swap(pos, pos + 1);
+                    }
+                }
+            }
+            LayerOrder::Backward => {
+                for pos in 1..len {
+                    if is_sel[perm[pos]] && !is_sel[perm[pos - 1]] {
+                        perm.swap(pos, pos - 1);
+                    }
+                }
+            }
+        }
+        if perm.iter().enumerate().all(|(new_i, &old_i)| new_i == old_i) {
+            return false;
+        }
+        let old_primary = self.selected;
+        self.record_snapshot();
+        self.shapes.reorder(&perm);
+        let mut new_sel = Vec::with_capacity(sel.len());
+        let mut new_primary = None;
+        for (new_i, &old_i) in perm.iter().enumerate() {
+            if is_sel[old_i] {
+                new_sel.push(new_i);
+                if old_primary == Some(old_i) {
+                    new_primary = Some(new_i);
+                }
+            }
+        }
+        self.set_selection(new_sel, new_primary);
+        true
+    }
+
     pub fn select_tool(&mut self, tool: Tool) {
         self.tool = tool;
-        self.prop_coalesce_idx = None;
+        self.prop_coalesce_key = None;
         if tool != Tool::Select {
-            self.selected = None;
+            self.clear_selection();
         }
         if tool.is_shape() {
             self.shape_tool = tool;
@@ -793,45 +1503,62 @@ impl Editor {
         if tool.is_shape() {
             self.shape_tool = tool;
             self.tool = tool;
-            self.selected = None;
-            self.prop_coalesce_idx = None;
+            self.clear_selection();
         }
     }
 
     pub fn select_blur(&mut self, kind: BlurKind) {
         self.blur = kind;
-        if let Some(idx) = self.selected
-            && self
-                .shapes
-                .get(idx)
-                .is_some_and(|s| matches!(s, Shape::Blur { .. }))
-        {
-            self.record_coalesced_prop(idx);
-            if let Some(s) = self.shapes.get_mut(idx) {
-                s.set_blur_kind(kind);
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| self.shapes[i].blur_kind().is_some())
+            .collect();
+        if !targets.is_empty() {
+            if targets
+                .iter()
+                .any(|&i| self.shapes[i].blur_kind() != Some(kind))
+            {
+                self.record_snapshot();
+                for i in targets {
+                    self.shapes[i].set_blur_kind(kind);
+                }
             }
             return;
         }
+        if self.selection_count() > 0 {
+            return;
+        }
         self.tool = Tool::Blur;
-        self.selected = None;
+        self.clear_selection();
     }
 
     pub fn apply_color(&mut self, color: Rgba) {
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-        {
-            let is_marker = matches!(self.shapes[idx], Shape::Marker { .. });
-            if is_marker {
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| self.shapes[i].color().is_some())
+            .collect();
+        if !targets.is_empty() {
+            let primary_is_marker = self
+                .selected
+                .and_then(|i| self.shapes.get(i))
+                .is_some_and(|sh| matches!(sh, Shape::Marker { .. }));
+            if primary_is_marker {
                 self.marker_color = color;
             } else {
                 self.color = color;
             }
-            self.record_coalesced_prop(idx);
-            self.shapes[idx].set_color(color);
-        } else if self.tool == Tool::Marker {
-            self.marker_color = color;
-        } else {
-            self.color = color;
+            self.record_coalesced_prop(&targets);
+            for i in targets {
+                self.shapes[i].set_color(color);
+            }
+        } else if self.selection_count() == 0 {
+            if self.tool == Tool::Marker {
+                self.marker_color = color;
+            } else {
+                self.color = color;
+            }
         }
     }
 
@@ -841,13 +1568,17 @@ impl Editor {
 
     pub fn apply_number(&mut self, n: u32) {
         let clamped = n.clamp(1, 999);
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-            && matches!(self.shapes[idx], Shape::Number { .. })
-        {
-            self.record_coalesced_prop(idx);
-            self.shapes[idx].set_number_value(clamped);
-        } else {
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| matches!(self.shapes[i], Shape::Number { .. }))
+            .collect();
+        if !targets.is_empty() {
+            self.record_coalesced_prop(&targets);
+            for i in targets {
+                self.shapes[i].set_number_value(clamped);
+            }
+        } else if self.selection_count() == 0 {
             self.next_number = clamped;
         }
     }
@@ -855,33 +1586,45 @@ impl Editor {
     pub fn apply_number_size(&mut self, size: f32) {
         let clamped = size.clamp(NUMBER_MIN_SIZE, NUMBER_MAX_SIZE);
         self.number_size = clamped;
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-            && matches!(self.shapes[idx], Shape::Number { .. })
-        {
-            self.record_coalesced_prop(idx);
-            self.shapes[idx].set_number_size(clamped);
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| matches!(self.shapes[i], Shape::Number { .. }))
+            .collect();
+        if !targets.is_empty() {
+            self.record_coalesced_prop(&targets);
+            for i in targets {
+                self.shapes[i].set_number_size(clamped);
+            }
         }
     }
 
     pub fn reset_selected_angle(&mut self) {
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-            && self.shapes[idx].angle().is_some_and(|a| a.abs() > 1e-4)
-        {
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| self.shapes[i].angle().is_some_and(|a| a.abs() > 1e-4))
+            .collect();
+        if !targets.is_empty() {
             self.record_snapshot();
-            self.shapes[idx].set_angle(0.0);
+            for i in targets {
+                self.shapes[i].set_angle(0.0);
+            }
         }
     }
 
     pub fn apply_filled(&mut self, filled: bool) {
         self.filled = filled;
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-            && self.shapes[idx].filled().is_some()
-        {
-            self.record_coalesced_prop(idx);
-            self.shapes[idx].set_filled(filled);
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| self.shapes[i].filled().is_some())
+            .collect();
+        if !targets.is_empty() {
+            self.record_coalesced_prop(&targets);
+            for i in targets {
+                self.shapes[i].set_filled(filled);
+            }
         }
     }
 
@@ -892,7 +1635,7 @@ impl Editor {
     #[cfg(test)]
     pub fn begin_text(&mut self, at: (i32, i32)) {
         self.editing_text_index = None;
-        self.selected = None;
+        self.clear_selection();
         self.text_anchor_y = None;
         self.text_at = Some(at);
         self.text.clear();
@@ -901,7 +1644,7 @@ impl Editor {
     /// Start a new text annotation whose left-middle point is aligned with `click`.
     pub fn begin_text_centered(&mut self, click: (i32, i32), text_layout: TextLayout<'_>) {
         self.editing_text_index = None;
-        self.selected = None;
+        self.clear_selection();
         self.text_anchor_y = Some(click.1);
         self.text_at = Some(text_layout.left_middle_origin(click, self.text_size()));
         self.text.clear();
@@ -940,6 +1683,9 @@ impl Editor {
 
     /// Re-open an existing `Shape::Text` in-place for editing.
     pub fn begin_edit_existing_text(&mut self, idx: usize) {
+        if self.shapes.is_locked(idx) {
+            return;
+        }
         if let Some(Shape::Text {
             at,
             text,
@@ -949,21 +1695,26 @@ impl Editor {
         {
             self.color = color;
             self.width = (size / 5.0).clamp(1.6, 48.0);
-            self.text = text;
+            self.text = text.to_string();
             self.text_anchor_y = None;
             self.text_at = Some(at);
             self.editing_text_index = Some(idx);
-            self.selected = None;
+            self.clear_selection();
         }
     }
 
     pub fn set_width(&mut self, width: f32) {
         self.width = width;
-        if let Some(idx) = self.selected
-            && idx < self.shapes.len()
-        {
-            self.record_coalesced_prop(idx);
-            self.shapes[idx].set_stroke_width(width);
+        let targets: Vec<usize> = self
+            .unlocked_selected_indices()
+            .into_iter()
+            .filter(|&i| self.shapes[i].stroke_width().is_some())
+            .collect();
+        if !targets.is_empty() {
+            self.record_coalesced_prop(&targets);
+            for i in targets {
+                self.shapes[i].set_stroke_width(width);
+            }
         }
         if let Some(shape) = &mut self.draft {
             match shape {
@@ -982,63 +1733,127 @@ impl Editor {
     }
 
     pub fn delete_selected(&mut self) -> bool {
-        let Some(idx) = self.selected else {
+        let sel = self.selected_indices();
+        if sel.is_empty() {
+            self.clear_selection();
             return false;
-        };
-        if idx >= self.shapes.len() {
-            self.selected = None;
+        }
+        let removable: Vec<usize> = sel
+            .iter()
+            .copied()
+            .filter(|&i| !self.shapes.is_locked(i))
+            .collect();
+        if removable.is_empty() {
             return false;
         }
         self.record_snapshot();
-        let removed = self.shapes.remove(idx);
-        self.selected = None;
-        if matches!(removed, Shape::Number { .. }) {
+        let mut removed_number = false;
+        for &idx in removable.iter().rev() {
+            let (removed, _) = self.shapes.remove_with_meta(idx);
+            if matches!(removed, Shape::Number { .. }) {
+                removed_number = true;
+            }
+        }
+        let remaining_locked: Vec<usize> = sel
+            .into_iter()
+            .filter(|i| !removable.contains(i))
+            .map(|i| i - removable.iter().filter(|&&r| r < i).count())
+            .collect();
+        if remaining_locked.is_empty() {
+            self.clear_selection();
+        } else {
+            let primary = remaining_locked.last().copied();
+            self.set_selection(remaining_locked, primary);
+        }
+        if removed_number {
             self.recompute_next_number();
         }
         true
     }
 
-    pub fn duplicate_selected_in(&mut self, canvas: Option<Region>) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
+    fn insert_copies(
+        &mut self,
+        sources: Vec<(Shape, ShapeMeta)>,
+        offset: i32,
+        canvas: Option<Region>,
+    ) {
+        let mut group_remap: HashMap<u64, u64> = HashMap::new();
+        let mut copies: Vec<(Shape, ShapeMeta)> = Vec::with_capacity(sources.len());
+        let union = sources
+            .iter()
+            .filter_map(|(sh, _)| shape_approx_bounds(sh))
+            .reduce(union_region);
+        let (dx, dy) = match (canvas.filter(|c| c.width > 0 && c.height > 0), union) {
+            (Some(bounds), Some(sb)) => (
+                fit_axis_into_bounds(sb.x, sb.width, offset, bounds.x, bounds.width),
+                fit_axis_into_bounds(sb.y, sb.height, offset, bounds.y, bounds.height),
+            ),
+            _ => (offset, offset),
         };
-        let Some(mut copy) = self.shapes.get(idx).cloned() else {
-            return false;
-        };
-        self.record_snapshot();
-        translate_shape_fitted(&mut copy, 16, 16, canvas);
-        if let Shape::Number { n, .. } = &mut copy {
-            *n = self.next_number;
-            self.next_number = self.next_number.saturating_add(1);
+        for (mut shape, mut meta) in sources {
+            translate_shape(&mut shape, dx, dy);
+            if let Shape::Number { n, .. } = &mut shape {
+                *n = self.next_number;
+                self.next_number = self.next_number.saturating_add(1);
+            }
+            meta.locked = false;
+            if let Some(old_gid) = meta.group_id {
+                let new_gid = *group_remap.entry(old_gid).or_insert_with(|| {
+                    let g = self.next_group_id.max(1);
+                    self.next_group_id = g.saturating_add(1);
+                    g
+                });
+                meta.group_id = Some(new_gid);
+            }
+            copies.push((shape, meta));
         }
-        self.shapes.push(copy);
-        self.selected = Some(self.shapes.len() - 1);
+        let start_idx = self.shapes.len();
+        for (shape, meta) in copies {
+            self.shapes.push_with_meta(shape, meta);
+        }
+        let new_indices: Vec<usize> = (start_idx..self.shapes.len()).collect();
+        let primary = new_indices.last().copied();
+        self.set_selection(new_indices, primary);
+    }
+
+    pub fn duplicate_selected_in(&mut self, canvas: Option<Region>) -> bool {
+        let sel = self.selected_indices();
+        if sel.is_empty() {
+            return false;
+        }
+        let sources: Vec<(Shape, ShapeMeta)> = sel
+            .iter()
+            .map(|&i| (self.shapes[i].clone(), self.shapes.meta(i)))
+            .collect();
+        self.record_snapshot();
+        self.insert_copies(sources, 16, canvas);
         true
     }
 
     pub fn has_copied_shape(&self) -> bool {
-        self.copied_shape.is_some()
+        !self.copied_shapes.is_empty()
     }
 
     pub fn clear_copied_shape(&mut self) {
-        self.copied_shape = None;
+        self.copied_shapes.clear();
         self.paste_count = 0;
     }
 
     pub fn translate_copied_shape(&mut self, dx: i32, dy: i32) {
-        if let Some(shape) = &mut self.copied_shape {
+        for (shape, _) in &mut self.copied_shapes {
             translate_shape(shape, dx, dy);
         }
     }
 
     pub fn copy_selected(&mut self) -> bool {
-        let Some(idx) = self.selected else {
+        let sel = self.selected_indices();
+        if sel.is_empty() {
             return false;
-        };
-        let Some(shape) = self.shapes.get(idx).cloned() else {
-            return false;
-        };
-        self.copied_shape = Some(shape);
+        }
+        self.copied_shapes = sel
+            .iter()
+            .map(|&i| (self.shapes[i].clone(), self.shapes.meta(i)))
+            .collect();
         self.paste_count = 0;
         true
     }
@@ -1049,35 +1864,15 @@ impl Editor {
     }
 
     pub fn paste_copied_in(&mut self, canvas: Option<Region>) -> bool {
-        let Some(mut copy) = self.copied_shape.clone() else {
+        if self.copied_shapes.is_empty() {
             return false;
-        };
+        }
+        let sources = self.copied_shapes.clone();
         self.record_snapshot();
         self.paste_count = self.paste_count.saturating_add(1);
         let offset = self.paste_count.saturating_mul(16);
-        translate_shape_fitted(&mut copy, offset, offset, canvas);
-        if let Shape::Number { n, .. } = &mut copy {
-            *n = self.next_number;
-            self.next_number = self.next_number.saturating_add(1);
-        }
-        self.shapes.push(copy);
-        let new_idx = self.shapes.len() - 1;
         self.tool = Tool::Select;
-        self.select_shape_index(Some(new_idx));
-        true
-    }
-
-    pub fn bring_selected_to_front(&mut self) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
-        };
-        if idx + 1 >= self.shapes.len() {
-            return false;
-        }
-        self.record_snapshot();
-        let item = self.shapes.remove(idx);
-        self.shapes.push(item);
-        self.selected = Some(self.shapes.len() - 1);
+        self.insert_copies(sources, offset, canvas);
         true
     }
 
@@ -1086,8 +1881,8 @@ impl Editor {
             return;
         }
         self.record_snapshot();
-        self.shapes.clear();
-        self.selected = None;
+        self.shapes.clear_with_meta();
+        self.clear_selection();
         self.next_number = 1;
     }
 
@@ -1105,33 +1900,56 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
-        self.prop_coalesce_idx = None;
+        self.finish_drag();
+        self.prop_coalesce_key = None;
         if let Some(prev) = self.undo_stack.pop() {
             let cur = self.current_snapshot();
             self.redo_stack.push(cur);
-            self.shapes = prev.shapes;
-            self.next_number = prev.next_number;
-            self.selected = prev.selected.filter(|&i| i < self.shapes.len());
+            self.restore_snapshot(prev);
+            trim_history(&mut self.redo_stack, &mut self.undo_stack, HISTORY_BYTES);
         }
     }
 
     pub fn redo(&mut self) {
-        self.prop_coalesce_idx = None;
+        self.finish_drag();
+        self.prop_coalesce_key = None;
         if let Some(next) = self.redo_stack.pop() {
             let cur = self.current_snapshot();
-            if self.undo_stack.len() >= HISTORY_LIMIT {
-                self.undo_stack.remove(0);
-            }
             self.undo_stack.push(cur);
-            self.shapes = next.shapes;
-            self.next_number = next.next_number;
-            self.selected = next.selected.filter(|&i| i < self.shapes.len());
+            self.restore_snapshot(next);
+            trim_history(&mut self.undo_stack, &mut self.redo_stack, HISTORY_BYTES);
         }
+    }
+
+    fn restore_snapshot(&mut self, snapshot: Snapshot) {
+        if let (Some(from), Some(to)) = (self.canvas, snapshot.canvas)
+            && from != to
+        {
+            self.translate_copied_shape(from.x - to.x, from.y - to.y);
+        }
+        self.canvas = snapshot.canvas;
+        self.shapes = snapshot.shapes;
+        self.next_number = snapshot.next_number;
+        self.next_group_id = snapshot.next_group_id;
+        let len = self.shapes.len();
+        let mut indices: Vec<usize> = snapshot
+            .selected_indices
+            .into_iter()
+            .filter(|&i| i < len)
+            .collect();
+        let primary = snapshot.selected.filter(|&i| i < len);
+        if indices.is_empty()
+            && let Some(p) = primary
+        {
+            indices.push(p);
+        }
+        self.selected_indices = indices;
+        self.selected = primary.or_else(|| self.selected_indices.last().copied());
     }
 
     pub fn push(&mut self, shape: Shape) {
         self.record_snapshot();
-        self.shapes.push(shape);
+        self.shapes.push_with_meta(shape, ShapeMeta::default());
     }
 
     pub fn cancel_draft(&mut self) {
@@ -1144,7 +1962,7 @@ impl Editor {
         if !self.tool.is_drag() {
             return;
         }
-        self.selected = None;
+        self.clear_selection();
         let color = self.color;
         let marker_color = self.marker_color;
         let width = self.width;
@@ -1187,12 +2005,12 @@ impl Editor {
                 angle: 0.0,
             },
             Tool::Pen => Shape::Pen {
-                points: vec![at],
+                points: Arc::new(vec![at]),
                 color,
                 width,
             },
             Tool::Marker => Shape::Marker {
-                points: vec![at],
+                points: Arc::new(vec![at]),
                 color: Rgba {
                     a: MARKER_ALPHA,
                     ..marker_color
@@ -1213,7 +2031,12 @@ impl Editor {
         self.extend_with_shift(at, false);
     }
 
+    #[cfg(test)]
     pub fn extend_with_shift(&mut self, at: (i32, i32), shift: bool) {
+        self.update_draft(at, shift, false);
+    }
+
+    pub fn update_draft(&mut self, at: (i32, i32), shift: bool, released: bool) {
         match &mut self.draft {
             Some(Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. }) => {
                 *b = if shift { snap_angle_45(*a, at) } else { at };
@@ -1227,6 +2050,7 @@ impl Editor {
             }
             Some(Shape::Blur { b, .. }) => *b = at,
             Some(Shape::Pen { points, .. } | Shape::Marker { points, .. }) => {
+                let points = Arc::make_mut(points);
                 if shift && !points.is_empty() {
                     let snapped = snap_angle_45(points[0], at);
                     if points.len() <= 2 {
@@ -1242,9 +2066,10 @@ impl Editor {
                 }
                 if let Some(last) = points.last().copied() {
                     let target = if shift { snap_angle_45(last, at) } else { at };
-                    let dx = target.0 - last.0;
-                    let dy = target.1 - last.1;
-                    if dx * dx + dy * dy >= PEN_MIN_DIST2 {
+                    // Thin intermediate samples, never the final distinct pixel.
+                    let dx = target.0.abs_diff(last.0);
+                    let dy = target.1.abs_diff(last.1);
+                    if target != last && (released || dx.max(dy) >= 2) {
                         points.push(target);
                     }
                 }
@@ -1280,7 +2105,8 @@ impl Editor {
         if keep {
             self.push(shape);
             if auto_select {
-                self.selected = Some(self.shapes.len() - 1);
+                let last = self.shapes.len() - 1;
+                self.set_selection(vec![last], Some(last));
             }
         }
         keep
@@ -1304,13 +2130,13 @@ impl Editor {
         };
         let editing_idx = self.editing_text_index.take();
         let text = std::mem::take(&mut self.text);
-        let text = text.trim().to_owned();
+        let text: Arc<str> = text.trim().into();
         if let Some(idx) = editing_idx {
             if idx < self.shapes.len() {
                 if text.is_empty() {
                     self.record_snapshot();
-                    self.shapes.remove(idx);
-                    self.selected = None;
+                    self.shapes.remove_with_meta(idx);
+                    self.clear_selection();
                 } else {
                     let next_shape = Shape::Text {
                         at,
@@ -1322,7 +2148,7 @@ impl Editor {
                         self.record_snapshot();
                         self.shapes[idx] = next_shape;
                     }
-                    self.selected = Some(idx);
+                    self.select_shape_index(Some(idx));
                 }
             }
             return;
@@ -1336,7 +2162,21 @@ impl Editor {
             color: self.color,
             size: self.text_size(),
         });
-        self.selected = Some(self.shapes.len() - 1);
+        let last = self.shapes.len() - 1;
+        self.set_selection(vec![last], Some(last));
+    }
+}
+
+pub fn union_region(a: Region, b: Region) -> Region {
+    let min_x = a.x.min(b.x);
+    let min_y = a.y.min(b.y);
+    let max_x = (a.x + a.width as i32).max(b.x + b.width as i32);
+    let max_y = (a.y + a.height as i32).max(b.y + b.height as i32);
+    Region {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0) as u32,
+        height: (max_y - min_y).max(0) as u32,
     }
 }
 
@@ -1391,11 +2231,21 @@ impl TextLayout<'_> {
     }
 }
 
+fn contains(r: Region, p: (i32, i32)) -> bool {
+    p.0 >= r.x && p.0 < r.x + r.width as i32 && p.1 >= r.y && p.1 < r.y + r.height as i32
+}
+
 pub fn hit_text(shapes: &[Shape], p: (i32, i32), text_layout: TextLayout<'_>) -> Option<usize> {
+    if shapes
+        .iter()
+        .filter_map(Shape::redaction)
+        .any(|r| contains(r, p))
+    {
+        return None;
+    }
     shapes.iter().enumerate().rev().find_map(|(index, shape)| {
         let b = text_layout.bounds(shape)?;
-        (p.0 >= b.x && p.0 < b.x + b.width as i32 && p.1 >= b.y && p.1 < b.y + b.height as i32)
-            .then_some(index)
+        contains(b, p).then_some(index)
     })
 }
 
@@ -1412,7 +2262,7 @@ pub fn shape_bounds(shape: &Shape, text_layout: TextLayout<'_>) -> Option<Region
             let first = *points.first()?;
             let (mut min_x, mut min_y) = first;
             let (mut max_x, mut max_y) = first;
-            for &(x, y) in points {
+            for &(x, y) in points.iter() {
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
@@ -1724,7 +2574,7 @@ pub fn translate_shape(shape: &mut Shape, dx: i32, dy: i32) {
             b.1 += dy;
         }
         Shape::Pen { points, .. } | Shape::Marker { points, .. } => {
-            for pt in points {
+            for pt in Arc::make_mut(points) {
                 pt.0 += dx;
                 pt.1 += dy;
             }
@@ -1843,17 +2693,6 @@ fn fit_axis_into_bounds(
         let max_pos = min_bound;
         desired.clamp(min_pos, max_pos) - origin
     }
-}
-
-fn translate_shape_fitted(shape: &mut Shape, dx: i32, dy: i32, canvas: Option<Region>) {
-    let (actual_dx, actual_dy) = match (canvas.filter(|c| c.width > 0 && c.height > 0), shape_approx_bounds(shape)) {
-        (Some(bounds), Some(sb)) => (
-            fit_axis_into_bounds(sb.x, sb.width, dx, bounds.x, bounds.width),
-            fit_axis_into_bounds(sb.y, sb.height, dy, bounds.y, bounds.height),
-        ),
-        _ => (dx, dy),
-    };
-    translate_shape(shape, actual_dx, actual_dy);
 }
 
 fn resize_region_by_handle(
@@ -2017,7 +2856,7 @@ pub fn resize_shape_from_origin_opts(
                 let oh = (orig_r.height as f32).max(1.0);
                 let nw = (nb.0 - na.0) as f32;
                 let nh = (nb.1 - na.1) as f32;
-                for pt in points {
+                for pt in Arc::make_mut(points) {
                     let tx = (pt.0 - orig_r.x) as f32 / ow;
                     let ty = (pt.1 - orig_r.y) as f32 / oh;
                     pt.0 = (na.0 as f32 + tx * nw).round() as i32;
@@ -2130,6 +2969,16 @@ pub fn box_blur_into(
     if width == 0 || height == 0 || bgra.len() < width * height * 4 || radius == 0 {
         return;
     }
+    // Blur premultiplied channels so hidden RGB cannot bleed into visible pixels.
+    let transparent = crate::album::has_alpha(bgra);
+    if transparent {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]);
+            for channel in &mut px[..3] {
+                *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
+            }
+        }
+    }
     let src = &*bgra;
     tmp.resize(src.len(), 0);
     let mut sums = [0u32; 4];
@@ -2192,6 +3041,14 @@ pub fn box_blur_into(
                 for (c, sum) in sums.iter_mut().enumerate() {
                     *sum -= u32::from(tmp[(remove * width + x) * 4 + c]);
                 }
+            }
+        }
+    }
+    if transparent {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]).max(1);
+            for channel in &mut px[..3] {
+                *channel = ((u16::from(*channel) * 255 + a / 2) / a) as u8;
             }
         }
     }
@@ -2264,6 +3121,11 @@ fn apply_shapes(
     };
     let font = ui_font();
     let mut patches = Vec::new();
+    let redactions: Vec<_> = shapes
+        .iter()
+        .filter_map(Shape::redaction)
+        .map(|r| map_region(r, origin, scale))
+        .collect();
     for shape in shapes {
         match shape {
             Shape::Line {
@@ -2423,7 +3285,18 @@ fn apply_shapes(
                 }
             }
             Shape::Blur { a, b, kind } => {
-                let r = mapped_blur_rect(*a, *b, origin, scale);
+                if *kind == BlurKind::Redact {
+                    continue;
+                }
+                let r = map_region(norm_rect(*a, *b), origin, scale);
+                // Never let a filter spread hidden source pixels into adjacent output.
+                let pad = kind.radius() as i32;
+                let window = expand(r, pad);
+                for &mask in &redactions {
+                    if let Some(area) = crate::app::intersect(window, mask) {
+                        redact(bgra, width, height, area);
+                    }
+                }
                 apply_blur(bgra, width, height, r, *kind, scale);
                 if capture_blurs {
                     patches.push(copy_patch(bgra, width, height, r));
@@ -2431,11 +3304,18 @@ fn apply_shapes(
             }
         }
     }
+    // Final pass: no later annotation, transparency or filter can alter the mask.
+    for area in redactions {
+        redact(bgra, width, height, area);
+    }
     patches
 }
 
-fn mapped_blur_rect(a: (i32, i32), b: (i32, i32), origin: (i32, i32), scale: i32) -> Region {
-    let r = norm_rect(a, b);
+pub fn redact(bgra: &mut [u8], width: i32, height: i32, area: Region) {
+    fill_rect(bgra, width, height, area, Rgba::rgb(0, 0, 0));
+}
+
+fn map_region(r: Region, origin: (i32, i32), scale: i32) -> Region {
     if scale <= 1 {
         return Region {
             x: r.x - origin.0,
@@ -2466,20 +3346,20 @@ fn mapped_blur_rect(a: (i32, i32), b: (i32, i32), origin: (i32, i32), scale: i32
 }
 
 fn apply_blur(bgra: &mut [u8], width: i32, height: i32, r: Region, kind: BlurKind, scale: i32) {
-    if scale <= 1 {
-        match kind {
-            BlurKind::Soft => blur_region(bgra, width, height, r, BLUR_RADIUS),
-            BlurKind::Heavy => blur_region(bgra, width, height, r, HEAVY_BLUR_RADIUS),
-            BlurKind::Mosaic => pixelate_region(bgra, width, height, r, MOSAIC_BLOCK),
+    match kind {
+        BlurKind::Redact => redact(bgra, width, height, r),
+        BlurKind::Mosaic => {
+            let block = if scale <= 1 { MOSAIC_BLOCK } else { 3 };
+            pixelate_region(bgra, width, height, r, block);
         }
-    } else {
-        match kind {
-            BlurKind::Soft => blur_region(bgra, width, height, r, 1),
-            BlurKind::Heavy => {
-                blur_region(bgra, width, height, r, 1);
+        BlurKind::Soft | BlurKind::Heavy if scale <= 1 => {
+            blur_region(bgra, width, height, r, kind.radius());
+        }
+        BlurKind::Soft | BlurKind::Heavy => {
+            blur_region(bgra, width, height, r, 1);
+            if kind == BlurKind::Heavy {
                 blur_region(bgra, width, height, r, 1);
             }
-            BlurKind::Mosaic => pixelate_region(bgra, width, height, r, 3),
         }
     }
 }
@@ -2647,12 +3527,7 @@ fn put_coverage(
         return;
     }
     let i = (y as usize * width as usize + x as usize) * 4;
-    let inv = 255 - alpha;
-    let src = [color.b, color.g, color.r];
-    for c in 0..3 {
-        bgra[i + c] = ((u32::from(src[c]) * alpha + u32::from(bgra[i + c]) * inv) / 255) as u8;
-    }
-    bgra[i + 3] = 255;
+    blend_over(&mut bgra[i..i + 4], color, alpha);
 }
 
 fn put(bgra: &mut [u8], width: i32, height: i32, x: i32, y: i32, color: Rgba) {
@@ -2660,20 +3535,23 @@ fn put(bgra: &mut [u8], width: i32, height: i32, x: i32, y: i32, color: Rgba) {
         return;
     }
     let i = (y as usize * width as usize + x as usize) * 4;
-    let a = u32::from(color.a);
+    blend_over(&mut bgra[i..i + 4], color, u32::from(color.a));
+}
+
+/// Source-over on straight BGRA. `a` includes coverage and is nonzero.
+fn blend_over(dst: &mut [u8], color: Rgba, a: u32) {
     if a == 255 {
-        bgra[i] = color.b;
-        bgra[i + 1] = color.g;
-        bgra[i + 2] = color.r;
-        bgra[i + 3] = 255;
+        dst.copy_from_slice(&[color.b, color.g, color.r, 255]);
         return;
     }
-    let inv = 255 - a;
+    let background = u32::from(dst[3]) * (255 - a);
+    let foreground = a * 255;
+    let total = foreground + background;
     let src = [color.b, color.g, color.r];
     for c in 0..3 {
-        bgra[i + c] = ((u32::from(src[c]) * a + u32::from(bgra[i + c]) * inv) / 255) as u8;
+        dst[c] = ((u32::from(src[c]) * foreground + u32::from(dst[c]) * background) / total) as u8;
     }
-    bgra[i + 3] = 255;
+    dst[3] = ((total + 127) / 255) as u8;
 }
 
 /// Fast single-pass capsule segment rasterizer (zero pixel overdraw, smooth AA outer edge).
@@ -2975,7 +3853,6 @@ fn stroke_marker(
             stamp_seg(pair[0], pair[1]);
         }
     }
-    let src = [color.b, color.g, color.r];
     for y in 0..ph {
         for x in 0..pw {
             let cov = mask[y * pw + x];
@@ -2986,12 +3863,8 @@ fn stroke_marker(
             if a == 0 {
                 continue;
             }
-            let inv = 255 - a;
             let i = ((y0 as usize + y) * width as usize + (x0 as usize + x)) * 4;
-            for c in 0..3 {
-                bgra[i + c] = ((u32::from(src[c]) * a + u32::from(bgra[i + c]) * inv) / 255) as u8;
-            }
-            bgra[i + 3] = 255;
+            blend_over(&mut bgra[i..i + 4], color, a);
         }
     }
 }
@@ -3365,27 +4238,28 @@ pub fn pixelate_region(bgra: &mut [u8], width: i32, height: i32, r: Region, bloc
                 let right = (bx + block).min(x1);
                 if right > left {
                     let mut sums = [0u32; 3];
+                    let mut alpha = 0u32;
                     let mut count = 0u32;
                     for y in top..bottom {
                         for x in left..right {
                             let i = y as usize * stride + x as usize * 4;
                             for (c, sum) in sums.iter_mut().enumerate() {
-                                *sum += u32::from(bgra[i + c]);
+                                *sum += u32::from(bgra[i + c]) * u32::from(bgra[i + 3]);
                             }
+                            alpha += u32::from(bgra[i + 3]);
                             count += 1;
                         }
                     }
-                    let count = count.max(1);
                     let avg = [
-                        (sums[0] / count) as u8,
-                        (sums[1] / count) as u8,
-                        (sums[2] / count) as u8,
+                        (sums[0] / alpha.max(1)) as u8,
+                        (sums[1] / alpha.max(1)) as u8,
+                        (sums[2] / alpha.max(1)) as u8,
+                        (alpha / count) as u8,
                     ];
                     for y in top..bottom {
                         for x in left..right {
                             let i = y as usize * stride + x as usize * 4;
-                            bgra[i..i + 3].copy_from_slice(&avg);
-                            bgra[i + 3] = 255;
+                            bgra[i..i + 4].copy_from_slice(&avg);
                         }
                     }
                 }
@@ -3451,6 +4325,84 @@ const DIGITS: [[u8; 5]; 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_stroke_history_preserves_geometry_and_selection() {
+        let mut ed = Editor::default();
+        let mut buffers = std::collections::HashSet::new();
+        let mut retained = 0;
+        for y in 0..50 {
+            let before = retained;
+            ed.push(Shape::Pen {
+                points: Arc::new((0..10_000).map(|x| (x, y)).collect()),
+                color: PALETTE[0],
+                width: 2.0,
+            });
+            ed.selected = Some(y as usize);
+            for shape in ed.shapes.iter() {
+                let Shape::Pen { points, .. } = shape else {
+                    unreachable!()
+                };
+                if buffers.insert(points.as_ptr()) {
+                    retained += points.capacity() * size_of::<(i32, i32)>();
+                }
+            }
+            if matches!(y, 0 | 24 | 49) {
+                eprintln!(
+                    "stroke {}: +{} bytes, retained {}",
+                    y + 1,
+                    retained - before,
+                    retained
+                );
+            }
+        }
+        assert_eq!(buffers.len(), 50);
+        for n in (0..50).rev() {
+            ed.undo();
+            assert_eq!(ed.shapes.len(), n);
+            assert_eq!(ed.selected, n.checked_sub(1));
+        }
+        for n in 0..50 {
+            ed.redo();
+            assert_eq!(ed.selected, Some(n));
+            let Shape::Pen { points, .. } = &ed.shapes[n] else {
+                unreachable!()
+            };
+            assert!(
+                points
+                    .iter()
+                    .copied()
+                    .eq((0..10_000).map(|x| (x, n as i32)))
+            );
+        }
+    }
+
+    #[test]
+    fn history_budget_drops_distant_entries_and_isolates_stroke_edits() {
+        let mut ed = Editor::default();
+        ed.push(Shape::Pen {
+            points: Arc::new(vec![(10, 10); 1024]),
+            color: PALETTE[0],
+            width: 2.0,
+        });
+        ed.selected = Some(0);
+        for _ in 0..3 {
+            ed.record_snapshot();
+            translate_shape(&mut ed.shapes[0], 1, 0);
+        }
+        ed.undo();
+        trim_history(&mut ed.redo_stack, &mut ed.undo_stack, 20 * 1024);
+        assert_eq!((ed.undo_stack.len(), ed.redo_stack.len()), (1, 1));
+        for (step, x) in [
+            (Editor::undo as fn(&mut Editor), 11),
+            (Editor::redo, 12),
+            (Editor::redo, 13),
+        ] {
+            step(&mut ed);
+            assert_eq!(ed.selected, Some(0));
+            assert!(matches!(&ed.shapes[0], Shape::Pen { points, .. } if points[0] == (x, 10)));
+        }
+    }
 
     #[test]
     fn undo_redo_caps_at_limit_and_drops_redo_on_push() {
@@ -3547,7 +4499,7 @@ mod tests {
         let Shape::Pen { points, .. } = &ed.shapes[0] else {
             panic!("pen");
         };
-        assert_eq!(points, &[(0, 0), (8, 0)]);
+        assert_eq!(points.as_slice(), &[(0, 0), (8, 0)]);
     }
 
     #[test]
@@ -3580,10 +4532,30 @@ mod tests {
         else {
             panic!("marker");
         };
-        assert_eq!(points, &[(10, 10), (30, 10)]);
+        assert_eq!(points.as_slice(), &[(10, 10), (30, 10)]);
         assert_eq!(*width, MARKER_WIDTH);
         assert_eq!(color.a, MARKER_ALPHA);
         assert_eq!((color.r, color.g, color.b), (255, 255, 0));
+    }
+
+    #[test]
+    fn transparent_ink_and_filters_ignore_hidden_colors() {
+        let mut pixels = [255, 0, 0, 0, 0, 0, 255, 128];
+        let ink = Rgba {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 128,
+        };
+        put(&mut pixels, 2, 1, 0, 0, ink);
+        put_coverage(&mut pixels, 2, 1, 1, 0, ink, 1.0);
+        assert_eq!(pixels, [0, 255, 0, 128, 0, 170, 84, 192]);
+        let mut blur = [255, 0, 0, 0, 0, 0, 255, 255].repeat(2);
+        let mut mosaic = blur.clone();
+        box_blur(&mut blur, 2, 2, 1);
+        pixelate_region(&mut mosaic, 2, 2, norm_rect((0, 0), (2, 2)), 2);
+        assert_eq!(blur, [0, 0, 255, 127].repeat(4));
+        assert_eq!(mosaic, blur);
     }
 
     #[test]
@@ -3594,12 +4566,12 @@ mod tests {
             width: 32,
             height: 8,
         };
-        let mut px = vec![0u8; 32 * 8 * 4];
+        let mut px = [0, 0, 0, 255].repeat(32 * 8);
         bake(
             &mut px,
             sel,
             &[Shape::Marker {
-                points: vec![(0, 4), (31, 4), (0, 4)],
+                points: Arc::new(vec![(0, 4), (31, 4), (0, 4)]),
                 color: Rgba {
                     a: MARKER_ALPHA,
                     ..MARKER_YELLOW
@@ -3713,7 +4685,7 @@ mod tests {
 
     #[test]
     fn box_blur_averages_neighbors() {
-        let mut px = vec![0u8; 3 * 3 * 4];
+        let mut px = [0, 0, 0, 255].repeat(3 * 3);
         px[4 * 4..4 * 5].copy_from_slice(&[255, 0, 0, 255]);
         box_blur(&mut px, 3, 3, 1);
         assert!(px[0] > 0 && px[0] < 255);
@@ -3983,9 +4955,9 @@ mod tests {
         ed.begin_edit_existing_text(0);
         ed.text = "Güncel".into();
         ed.commit_text();
-        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if text == "Güncel"));
+        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if &**text == "Güncel"));
         ed.undo();
-        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if text == "Merhaba"));
+        assert!(matches!(&ed.shapes[0], Shape::Text { text, .. } if &**text == "Merhaba"));
     }
 
     #[test]
@@ -4170,7 +5142,7 @@ mod tests {
                 text,
                 size,
                 ..
-            }) if text == "hello" && (*size - 24.0).abs() < 1e-4
+            }) if text.as_ref() == "hello" && (*size - 24.0).abs() < 1e-4
         ));
 
         // Number copy + paste auto-increments step number
@@ -4273,5 +5245,159 @@ mod tests {
         };
         assert!(row_ink(16..42) > 20, "first line should have rendered ink");
         assert!(row_ink(42..80) > 20, "second line should have rendered ink");
+    }
+
+    #[test]
+    fn multi_select_nudge_align_group_order_and_lock_single_undo() {
+        let mut ed = Editor {
+            tool: Tool::Select,
+            ..Default::default()
+        };
+        let r0 = Shape::Rect {
+            a: (10, 20),
+            b: (50, 40),
+            color: PALETTE[0],
+            width: 2.0,
+            filled: false,
+            angle: 0.0,
+        };
+        let r1 = Shape::Rect {
+            a: (80, 50),
+            b: (140, 90),
+            color: PALETTE[1],
+            width: 2.0,
+            filled: false,
+            angle: 0.0,
+        };
+        let r2 = Shape::Rect {
+            a: (200, 10),
+            b: (240, 50),
+            color: PALETTE[2],
+            width: 2.0,
+            filled: false,
+            angle: 0.0,
+        };
+        ed.push(r0.clone());
+        ed.push(r1.clone());
+        ed.push(r2.clone());
+
+        // Shift+toggle multi-selection
+        ed.select_shape_index(Some(0));
+        ed.toggle_select_shape_index(1);
+        assert_eq!(ed.selected_indices(), vec![0, 1]);
+        assert!(ed.nudge_selected(15, -5));
+        assert!(matches!(ed.shapes[0], Shape::Rect { a: (25, 15), b: (65, 35), .. }));
+        assert!(matches!(ed.shapes[1], Shape::Rect { a: (95, 45), b: (155, 85), .. }));
+        assert_eq!(ed.shapes[2], r2);
+        // Single undo restores both shapes
+        ed.undo();
+        assert_eq!(ed.shapes[0], r0);
+        assert_eq!(ed.shapes[1], r1);
+        assert_eq!(ed.selected_indices(), vec![0, 1]);
+
+        // Group [0, 1] as a single undo step; selecting 0 selects the whole group
+        assert!(ed.can_group_selected());
+        assert!(ed.group_selected());
+        let gid = ed.shapes.group_id(0).unwrap();
+        assert_eq!(ed.shapes.group_id(1), Some(gid));
+        assert_eq!(ed.shapes.group_id(2), None);
+        ed.select_shape_index(Some(0));
+        assert_eq!(ed.selected_indices(), vec![0, 1]);
+
+        // Align group [0, 1] and standalone shape 2 to Left:
+        // group's internal offset between shape 0 and shape 1 must stay preserved!
+        ed.toggle_select_shape_index(2);
+        assert_eq!(ed.selected_indices(), vec![0, 1, 2]);
+        assert!(ed.align_selected(AlignMode::Left, None, None));
+        assert!(matches!(ed.shapes[0], Shape::Rect { a: (10, 20), .. }));
+        assert!(matches!(ed.shapes[1], Shape::Rect { a: (80, 50), .. }));
+        assert!(matches!(ed.shapes[2], Shape::Rect { a: (10, 10), b: (50, 50), .. }));
+        // Single undo reverts alignment
+        ed.undo();
+        assert_eq!(ed.shapes[2], r2);
+
+        // Undo group restores ungrouped state in one step
+        ed.undo();
+        assert_eq!(ed.shapes.group_id(0), None);
+        assert_eq!(ed.shapes.group_id(1), None);
+
+        // Distribute horizontally across 3 ungrouped shapes (single undo)
+        ed.select_all();
+        assert!(ed.align_selected(AlignMode::DistributeH, None, None));
+        // Span x: 10..240 (230 px), widths: 40 + 60 + 40 = 140 -> gap = 45 -> middle starts at 10+40+45 = 95
+        assert!(matches!(ed.shapes[1], Shape::Rect { a: (95, 50), b: (155, 90), .. }));
+        ed.undo();
+        assert_eq!(ed.shapes[1], r1);
+
+        // Layer ordering: Front, Back, Forward, Backward
+        ed.select_shape_index(Some(0));
+        assert!(ed.reorder_selected(LayerOrder::Forward));
+        assert_eq!(ed.selected_indices(), vec![1]);
+        assert_eq!(ed.shapes[1], r0);
+        assert!(ed.reorder_selected(LayerOrder::Front));
+        assert_eq!(ed.selected_indices(), vec![2]);
+        assert_eq!(ed.shapes[2], r0);
+        assert!(ed.reorder_selected(LayerOrder::Back));
+        assert_eq!(ed.selected_indices(), vec![0]);
+        assert_eq!(ed.shapes[0], r0);
+        assert!(ed.reorder_selected(LayerOrder::Front));
+        assert!(ed.reorder_selected(LayerOrder::Backward));
+        assert_eq!(ed.selected_indices(), vec![1]);
+        assert_eq!(ed.shapes[1], r0);
+
+        // Lock prevents nudge, delete, and alignment movement; unlock restores editability
+        assert!(ed.toggle_lock_selected());
+        assert!(ed.is_locked(1));
+        assert!(!ed.nudge_selected(10, 10));
+        assert!(!ed.delete_selected());
+        assert_eq!(ed.shapes.len(), 3);
+        ed.select_all();
+        // Shape 1 is locked, shapes 0 and 2 are unlocked -> align moves unlocked shapes only
+        let locked_before = ed.shapes[1].clone();
+        assert!(ed.align_selected(AlignMode::Right, None, None));
+        assert_eq!(ed.shapes[1], locked_before);
+        // Delete removes only unlocked shapes, leaving locked shape intact
+        assert!(ed.delete_selected());
+        assert_eq!(ed.shapes.len(), 1);
+        assert!(ed.is_locked(0));
+        assert!(ed.toggle_lock_selected());
+        assert!(!ed.is_locked(0));
+        assert!(ed.delete_selected());
+        assert!(ed.shapes.is_empty());
+    }
+
+    #[test]
+    fn duplicate_and_paste_group_creates_independent_unlocked_group() {
+        let mut ed = Editor::default();
+        ed.push(Shape::Rect {
+            a: (10, 10),
+            b: (30, 30),
+            color: PALETTE[0],
+            width: 2.0,
+            filled: false,
+            angle: 0.0,
+        });
+        ed.push(Shape::Arrow {
+            a: (30, 20),
+            b: (60, 20),
+            color: PALETTE[0],
+            width: 2.0,
+        });
+        ed.select_all();
+        assert!(ed.group_selected());
+        assert!(ed.toggle_lock_selected());
+        let orig_gid = ed.shapes.group_id(0).unwrap();
+
+        assert!(ed.duplicate_selected_in(None));
+        assert_eq!(ed.shapes.len(), 4);
+        assert_eq!(ed.selected_indices(), vec![2, 3]);
+        let dup_gid = ed.shapes.group_id(2).unwrap();
+        assert_ne!(dup_gid, orig_gid);
+        assert_eq!(ed.shapes.group_id(3), Some(dup_gid));
+        assert!(!ed.is_locked(2));
+        assert!(!ed.is_locked(3));
+        // Single undo removes both duplicated shapes
+        ed.undo();
+        assert_eq!(ed.shapes.len(), 2);
     }
 }
