@@ -987,6 +987,8 @@ pub fn place_scroll_hud_window(
             (&disabled as *const i32).cast(),
             size_of::<i32>() as u32,
         );
+        // Exclude the floating HUD from GDI/DXGI capture so full-screen scroll regions never include it.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1133,6 +1135,56 @@ pub fn escape_key_down() -> bool {
     #[cfg(not(test))]
     unsafe {
         (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+pub fn mouse_button_down() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    unsafe {
+        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+pub fn set_cursor_pos(x: i32, y: i32) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (x, y);
+        true
+    }
+    #[cfg(not(test))]
+    unsafe {
+        SetCursorPos(x, y).is_ok()
+    }
+}
+
+/// Sends a vertical downward mouse-wheel scroll (`notches` wheel clicks) at the current cursor position.
+pub fn send_wheel_down(notches: i32) {
+    #[cfg(test)]
+    {
+        let _ = notches;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        let delta = -(WHEEL_DELTA as i32).saturating_mul(notches.max(1));
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
     }
 }
 

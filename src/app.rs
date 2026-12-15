@@ -414,9 +414,52 @@ fn scroll_hud_id() -> ViewportId {
     ViewportId::from_hash_of("xscreen-scroll-hud")
 }
 
+// The HUD does not take focus, so use the desktop cursor instead of StartDrag.
+// A fixed grab point avoids accumulating deltas as the window moves under the pointer.
+fn move_scroll_hud(ctx: &egui::Context, grab: egui::Pos2) {
+    let Some(cursor) = crate::native::cursor_pos() else {
+        return;
+    };
+    let work = crate::native::monitor_work_area(Some(cursor));
+    let scale = ctx.pixels_per_point();
+    let pos = scroll_hud_drag_position(cursor, grab, work, scale);
+    if ctx.input(|i| i.viewport().outer_rect.is_none_or(|r| r.min.distance(pos) * scale >= 0.5)) {
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+    }
+    ctx.request_repaint_after_for(Duration::from_millis(16), ViewportId::ROOT);
+}
+
+fn scroll_hud_drag_position(
+    cursor: (i32, i32),
+    grab: egui::Pos2,
+    work: Region,
+    scale: f32,
+) -> egui::Pos2 {
+    let min = egui::pos2(work.x as f32, work.y as f32);
+    let room = egui::vec2(work.width as f32, work.height as f32) - ui::SCROLL_HUD_SIZE * scale;
+    let target = egui::pos2(cursor.0 as f32, cursor.1 as f32) - grab.to_vec2() * scale;
+    target.round().clamp(min, min + room.floor().max(egui::Vec2::ZERO)) / scale
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AutoScrollPhase {
+    /// Short settle delay after the overlay closes before positioning the cursor and scrolling.
+    Armed { ready_at: Instant },
+    /// Actively scrolling the selected region down and capturing frames until the page stops moving.
+    Scrolling {
+        anchor: (i32, i32),
+        waiting_until: Instant,
+        awaiting_sample: bool,
+        stall_count: u8,
+    },
+    /// User moved mouse, clicked Pause, hit a limit, or the page did not respond to wheel scrolling.
+    Paused,
+}
+
 pub(crate) struct LiveScrollCapture {
     pub(crate) session: crate::scroll_capture::ScrollSession,
-    pub(crate) auto_capture: bool,
+    pub(crate) auto_phase: AutoScrollPhase,
+    pub(crate) no_auto_scroll: bool,
     pub(crate) last_sample: Instant,
     pub(crate) in_flight: Option<mpsc::Receiver<Result<crate::scroll_capture::ScrollFrame, String>>>,
     pub(crate) placed: bool,
@@ -434,16 +477,29 @@ impl LiveScrollCapture {
             region.y.saturating_add(region.height as i32 / 2),
         );
         let work_area = crate::native::monitor_work_area(Some(center));
+        let now = Instant::now();
         Self {
             session,
-            auto_capture: true,
-            last_sample: Instant::now(),
+            auto_phase: AutoScrollPhase::Armed {
+                ready_at: now + Duration::from_millis(280),
+            },
+            no_auto_scroll: false,
+            last_sample: now,
             in_flight: None,
             placed: false,
             esc_was_down: crate::native::escape_key_down(),
             work_area,
             error: None,
         }
+    }
+
+    pub(crate) fn is_auto_scrolling(&self) -> bool {
+        !matches!(self.auto_phase, AutoScrollPhase::Paused)
+    }
+
+    pub(crate) fn wheel_notches(&self) -> i32 {
+        // Scroll ~35-50% of the selected viewport height per step so adjacent frames always share strong overlap.
+        (self.session.region.height / 190).clamp(2, 5) as i32
     }
 }
 
@@ -455,18 +511,21 @@ pub(crate) enum ScrollExportDone {
 pub(crate) struct ScrollReviewState {
     pub(crate) session: crate::scroll_capture::ScrollSession,
     pub(crate) active_seam: usize,
+    pub(crate) show_adjustments: bool,
     pub(crate) cached_revision: u64,
     pub(crate) tile_textures: Vec<(u32, u32, egui::TextureHandle)>,
-    pub(crate) seam_closeup: Option<(usize, u64, u32, egui::TextureHandle)>,
+    pub(crate) seam_closeup: Option<(usize, u64, f32, egui::TextureHandle)>,
     pub(crate) exporting: Option<mpsc::Receiver<Result<ScrollExportDone, String>>>,
     pub(crate) error: Option<String>,
 }
 
 impl ScrollReviewState {
     pub(crate) fn new(session: crate::scroll_capture::ScrollSession) -> Self {
+        let show_adjustments = session.has_low_confidence_seams();
         Self {
             session,
             active_seam: 0,
+            show_adjustments,
             cached_revision: 0,
             tile_textures: Vec::new(),
             seam_closeup: None,
@@ -514,22 +573,16 @@ impl ScrollReviewState {
             return;
         }
         let seam_y = seams[seam_idx];
-        let total_h = self.session.stitched_height();
-        let half = 64u32;
-        let y0 = seam_y.saturating_sub(half);
-        let y1 = seam_y.saturating_add(half).min(total_h);
-        if y1 <= y0 {
+        let Some((img, seam_frac)) = self.session.render_seam_closeup(seam_y, 290, 128) else {
             self.seam_closeup = None;
             return;
-        }
-        let local_seam_y = seam_y.saturating_sub(y0);
-        let img = self.session.render_slice_color_image(y0, y1, 900);
+        };
         let tex = ctx.load_texture(
             format!("scroll-seam-{}-{}", self.session.revision, seam_idx),
             img,
             egui::TextureOptions::LINEAR,
         );
-        self.seam_closeup = Some((seam_idx, self.session.revision, local_seam_y, tex));
+        self.seam_closeup = Some((seam_idx, self.session.revision, seam_frac, tex));
     }
 }
 
@@ -748,6 +801,9 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
         self.countdown = None;
+        if self.scroll_live.take().is_some() {
+            let _ = crate::native::hide_scroll_hud();
+        }
         self.pending_repeat_region = None;
         self.pending_scroll_select = false;
         self.overlay_banner = None;
@@ -1055,6 +1111,9 @@ impl App {
         self.editor.commit_text();
         self.editor.commit();
         self.overlay_shape_drag = None;
+        if self.scroll_live.take().is_some() {
+            let _ = crate::native::hide_scroll_hud();
+        }
         self.suspend_overlays();
         self.editor_discard = Some(if !self.editor.shapes.is_empty() {
             ui::EditorDiscardAction::QuitCapture
@@ -1202,6 +1261,10 @@ impl App {
             self.cancel_countdown();
             return;
         }
+        if self.scroll_live.is_some() {
+            self.cancel_scroll_live();
+            return;
+        }
         if self.pending || !self.overlay.is_empty() {
             self.cancel();
             return;
@@ -1240,7 +1303,11 @@ impl App {
             return;
         }
         let was_studio = self.settings;
-        if self.pending || !self.overlay.is_empty() || self.countdown.is_some() {
+        if self.pending
+            || !self.overlay.is_empty()
+            || self.countdown.is_some()
+            || self.scroll_live.is_some()
+        {
             self.restore_main_after_capture = false;
             self.cancel();
         }
@@ -1415,6 +1482,7 @@ impl App {
 
     pub(crate) fn start_scroll_capture_select(&mut self, ctx: &egui::Context) {
         if self.editor_discard.is_some()
+            || self.scroll_review.as_ref().is_some_and(|r| r.exporting.is_some())
             || (self.settings && self.page == Page::Album && self.album.deletion.is_some())
         {
             self.focus_main = true;
@@ -1431,6 +1499,7 @@ impl App {
         if self.pending || !self.overlay.is_empty() {
             self.cancel();
         }
+        self.scroll_review = None;
         let s = Strings::new(self.config.lang);
         self.pending_repeat_region = None;
         self.pending_scroll_select = true;
@@ -1444,19 +1513,26 @@ impl App {
         first_frame: Frame,
         ctx: &egui::Context,
     ) {
+        if self.pending || !self.overlay.is_empty() {
+            self.perf.end_capture();
+        }
         self.pending_scroll_select = false;
         self.overlay_banner = None;
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
         self.overlay.clear();
+        self.overlay.shrink_to_fit();
         self.raw_frames = Default::default();
         self.windows.clear();
+        self.last_pointer = None;
+        self.timing = None;
         self.selection = None;
         self.drag = DragState::Idle;
         self.overlay_shape_drag = None;
         self.editor = Editor::default();
         self.editing = false;
         self.scroll_live = Some(LiveScrollCapture::new(region, first_frame));
+        ctx.request_repaint_of(ViewportId::ROOT);
         ctx.request_repaint();
     }
 
@@ -1515,16 +1591,65 @@ impl App {
         }
         live.esc_was_down = esc_down;
 
+        let mut auto_finish = false;
+        let now = Instant::now();
+
+        // Collect completed capture sample and advance auto-scroll state if active.
         if let Some(rx) = &live.in_flight {
             match rx.try_recv() {
                 Ok(Ok(frame)) => {
                     live.in_flight = None;
                     live.error = None;
-                    live.session.push_frame(frame);
+                    let outcome = live.session.push_frame(frame);
+                    let notches = live.wheel_notches();
+                    if let AutoScrollPhase::Scrolling {
+                        waiting_until,
+                        awaiting_sample,
+                        stall_count,
+                        ..
+                    } = &mut live.auto_phase
+                    {
+                        match outcome {
+                            crate::scroll_capture::PushOutcome::Added => {
+                                *stall_count = 0;
+                                live.no_auto_scroll = false;
+                                if live.session.limit_hit.is_some() {
+                                    live.auto_phase = AutoScrollPhase::Paused;
+                                } else {
+                                    crate::native::send_wheel_down(notches);
+                                    *waiting_until = Instant::now() + Duration::from_millis(380);
+                                    *awaiting_sample = true;
+                                }
+                            }
+                            crate::scroll_capture::PushOutcome::Duplicate => {
+                                *stall_count = stall_count.saturating_add(1);
+                                if *stall_count >= 2 {
+                                    if live.session.frames.len() >= 2 {
+                                        // Reached bottom of the scrollable page cleanly.
+                                        auto_finish = true;
+                                        live.auto_phase = AutoScrollPhase::Paused;
+                                    } else {
+                                        // First scroll produced no movement; hand off cleanly to manual scroll.
+                                        live.no_auto_scroll = true;
+                                        live.auto_phase = AutoScrollPhase::Paused;
+                                    }
+                                } else {
+                                    crate::native::send_wheel_down(notches);
+                                    *waiting_until = Instant::now() + Duration::from_millis(420);
+                                    *awaiting_sample = true;
+                                }
+                            }
+                            crate::scroll_capture::PushOutcome::LimitReached(_)
+                            | crate::scroll_capture::PushOutcome::DimensionMismatch => {
+                                live.auto_phase = AutoScrollPhase::Paused;
+                            }
+                        }
+                    }
                 }
                 Ok(Err(err)) => {
                     live.in_flight = None;
                     live.error = Some(err);
+                    live.auto_phase = AutoScrollPhase::Paused;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     live.in_flight = None;
@@ -1533,169 +1658,134 @@ impl App {
             }
         }
 
-        if live.auto_capture
-            && live.in_flight.is_none()
-            && live.session.limit_hit.is_none()
-            && live.last_sample.elapsed() >= Duration::from_millis(320)
-        {
-            Self::trigger_scroll_sample(&mut live, ctx);
+        if auto_finish {
+            self.scroll_live = Some(live);
+            self.finish_scroll_live(ctx);
+            return;
         }
 
-        let light = self.config.light_theme;
-        let palette = ui::palette(light);
-        let s = Strings::new(self.config.lang);
-        let frames_count = live.session.frames.len();
-        let stitched_w = live.session.width();
-        let stitched_h = live.session.stitched_height();
-        let used_mb = live.session.memory_used_bytes() as f32 / (1024.0 * 1024.0);
-        let limit_mb = live.session.memory_limit_bytes as f32 / (1024.0 * 1024.0);
-        let limit_hit = live.session.limit_hit;
-        let mut auto_capture = live.auto_capture;
-        let mut manual_add = false;
-        let mut finish_now = false;
-        let mut cancel_now = false;
-        let mut placed = live.placed;
-        let work_area = live.work_area;
-        let cap_region = live.session.region;
-        let width_pt = 430.0_f32;
-        let height_pt = 68.0_f32;
+        // Advance auto-scroll or manual auto-capture sampling.
+        match live.auto_phase {
+            AutoScrollPhase::Armed { ready_at } => {
+                if live.session.limit_hit.is_some() || crate::native::mouse_button_down() {
+                    live.auto_phase = AutoScrollPhase::Paused;
+                } else if now >= ready_at {
+                    let cap = live.session.region;
+                    let anchor = (
+                        cap.x.saturating_add(cap.width as i32 / 2),
+                        cap.y.saturating_add(cap.height as i32 / 2),
+                    );
+                    let _ = crate::native::set_cursor_pos(anchor.0, anchor.1);
+                    let notches = live.wheel_notches();
+                    crate::native::send_wheel_down(notches);
+                    live.auto_phase = AutoScrollPhase::Scrolling {
+                        anchor,
+                        waiting_until: now + Duration::from_millis(380),
+                        awaiting_sample: true,
+                        stall_count: 0,
+                    };
+                }
+            }
+            AutoScrollPhase::Scrolling {
+                anchor,
+                waiting_until,
+                awaiting_sample,
+                ..
+            } => {
+                let user_interrupted = crate::native::mouse_button_down()
+                    || crate::native::cursor_pos().is_some_and(|(mx, my)| {
+                        (mx - anchor.0).abs() > 28 || (my - anchor.1).abs() > 28
+                    });
+                if user_interrupted || live.session.limit_hit.is_some() {
+                    live.auto_phase = AutoScrollPhase::Paused;
+                } else if awaiting_sample && now >= waiting_until && live.in_flight.is_none() {
+                    if let AutoScrollPhase::Scrolling {
+                        awaiting_sample: flag,
+                        ..
+                    } = &mut live.auto_phase
+                    {
+                        *flag = false;
+                    }
+                    Self::trigger_scroll_sample(&mut live, ctx);
+                }
+            }
+            AutoScrollPhase::Paused => {
+                if live.in_flight.is_none()
+                    && live.session.limit_hit.is_none()
+                    && live.last_sample.elapsed() >= Duration::from_millis(320)
+                {
+                    Self::trigger_scroll_sample(&mut live, ctx);
+                }
+            }
+        }
 
+        let size = ui::SCROLL_HUD_SIZE;
         let builder = egui::ViewportBuilder::default()
             .with_title(crate::native::SCROLL_HUD_TITLE)
-            .with_inner_size([width_pt, height_pt])
+            .with_inner_size(size)
             .with_decorations(false)
+            .with_transparent(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
             .with_visible(true);
 
-        ctx.show_viewport_immediate(scroll_hud_id(), builder, |vctx, _| {
-            if !placed {
-                let ppp = vctx.pixels_per_point().max(1.0);
-                if crate::native::place_scroll_hud_window(
+        let action = ctx.show_viewport_immediate(scroll_hud_id(), builder, |vctx, _| {
+            if !live.placed {
+                let scale = crate::native::monitor_scale(live.work_area) * vctx.zoom_factor();
+                live.placed = crate::native::place_scroll_hud_window(
                     crate::native::SCROLL_HUD_TITLE,
-                    cap_region,
-                    work_area,
-                    (width_pt * ppp).round() as i32,
-                    (height_pt * ppp).round() as i32,
+                    live.session.region,
+                    live.work_area,
+                    (size.x * scale).round() as i32,
+                    (size.y * scale).round() as i32,
                 )
-                .is_ok()
-                {
-                    placed = true;
-                }
+                .is_ok();
             }
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::NONE
-                        .fill(palette.bar)
-                        .stroke(egui::Stroke::new(1.2_f32, palette.accent))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(12, 8)),
-                )
-                .show(vctx, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                egui::RichText::new(s.scroll_hud_status(
-                                    frames_count,
-                                    stitched_w,
-                                    stitched_h,
-                                    used_mb,
-                                    limit_mb,
-                                ))
-                                .size(11.5)
-                                .strong()
-                                .color(palette.text),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(s.cancel())
-                                                    .size(11.0)
-                                                    .color(palette.text),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(egui::Stroke::new(1.0_f32, palette.line))
-                                            .corner_radius(egui::CornerRadius::same(5)),
-                                        )
-                                        .clicked()
-                                    {
-                                        cancel_now = true;
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(s.scroll_finish())
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(palette.accent_fg),
-                                            )
-                                            .fill(palette.accent)
-                                            .corner_radius(egui::CornerRadius::same(5)),
-                                        )
-                                        .clicked()
-                                    {
-                                        finish_now = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            limit_hit.is_none(),
-                                            egui::Button::new(
-                                                egui::RichText::new(s.scroll_add_frame())
-                                                    .size(11.0)
-                                                    .color(palette.text),
-                                            )
-                                            .fill(palette.panel)
-                                            .stroke(egui::Stroke::new(1.0_f32, palette.line))
-                                            .corner_radius(egui::CornerRadius::same(5)),
-                                        )
-                                        .clicked()
-                                    {
-                                        manual_add = true;
-                                    }
-                                    ui.checkbox(&mut auto_capture, s.scroll_auto_label());
-                                },
-                            );
-                        });
-                        let sub_text = match limit_hit {
-                            Some(crate::scroll_capture::ScrollLimitReason::MemoryBudget) => {
-                                (s.scroll_limit_memory(), palette.err)
-                            }
-                            Some(crate::scroll_capture::ScrollLimitReason::OutputSizeLimit) => {
-                                (s.scroll_limit_output(), palette.err)
-                            }
-                            Some(crate::scroll_capture::ScrollLimitReason::MaxFrames) => {
-                                (s.scroll_limit_frames(), palette.err)
-                            }
-                            None => (s.scroll_hud_hint(), palette.muted),
-                        };
-                        ui.label(
-                            egui::RichText::new(sub_text.0)
-                                .size(10.5)
-                                .color(sub_text.1),
-                        );
-                    });
-                });
+            if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                return Some(ui::ScrollHudAction::Cancel);
+            }
+            let action = ui::render_scroll_hud(
+                vctx,
+                &live,
+                ui::palette(self.config.light_theme),
+                &Strings::new(self.config.lang),
+            );
+            if let Some(ui::ScrollHudAction::Drag(grab)) = action {
+                move_scroll_hud(vctx, grab);
+            }
+            action
         });
 
-        live.placed = placed;
-        live.auto_capture = auto_capture;
-        if manual_add {
-            Self::trigger_scroll_sample(&mut live, ctx);
+        use ui::ScrollHudAction;
+        match action {
+            Some(ScrollHudAction::Cancel) => {
+                self.scroll_live = Some(live);
+                self.cancel_scroll_live();
+                ctx.request_repaint();
+                return;
+            }
+            Some(ScrollHudAction::Finish) => {
+                self.scroll_live = Some(live);
+                self.finish_scroll_live(ctx);
+                return;
+            }
+            Some(ScrollHudAction::Drag(_)) => live.auto_phase = AutoScrollPhase::Paused,
+            Some(ScrollHudAction::ToggleAuto) if live.is_auto_scrolling() => {
+                live.auto_phase = AutoScrollPhase::Paused;
+            }
+            Some(ScrollHudAction::ToggleAuto) => {
+                live.no_auto_scroll = false;
+                live.error = None;
+                live.auto_phase = AutoScrollPhase::Armed {
+                    ready_at: Instant::now() + Duration::from_millis(160),
+                };
+            }
+            Some(ScrollHudAction::AddFrame) => Self::trigger_scroll_sample(&mut live, ctx),
+            None => {}
         }
         self.scroll_live = Some(live);
-        if cancel_now {
-            self.cancel_scroll_live();
-        } else if finish_now {
-            self.finish_scroll_live(ctx);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
+        ctx.request_repaint_after(Duration::from_millis(60));
     }
 
     fn poll_scroll_review(&mut self, ctx: &egui::Context) {
@@ -1848,6 +1938,10 @@ impl App {
         self.cancel_hotkey_recording();
         if self.countdown.is_some() {
             self.cancel_countdown();
+            return;
+        }
+        if self.scroll_live.is_some() {
+            self.cancel_scroll_live();
             return;
         }
         if self.pending || !self.overlay.is_empty() {
@@ -2624,7 +2718,11 @@ impl eframe::App for App {
             + self.studio.jobs()
             + self.pending as usize;
         self.perf.active(
-            self.settings || jobs > 0 || !self.overlay.is_empty() || !self.pins.is_empty(),
+            self.settings
+                || jobs > 0
+                || !self.overlay.is_empty()
+                || !self.pins.is_empty()
+                || self.scroll_live.is_some(),
             jobs,
         );
         if self.quitting() {
@@ -2933,6 +3031,13 @@ impl App {
                                 crate::native::NOTIFY_LAYOUT_CHANGED,
                             );
                         }
+                    } else if self.pending_scroll_select {
+                        self.selection = None;
+                        self.overlay_banner = Some(
+                            Strings::new(self.config.lang)
+                                .scroll_select_banner()
+                                .to_owned(),
+                        );
                     } else {
                         self.selection = None;
                         self.overlay_banner = None;
@@ -3207,6 +3312,7 @@ impl App {
 
     fn apply_capture_actions(&mut self, ctx: &egui::Context, actions: ToolbarActions) {
         let ToolbarActions {
+            scroll_region,
             open_studio,
             pin,
             copy,
@@ -3214,7 +3320,10 @@ impl App {
             close,
             edit_action,
         } = actions;
-        if open_studio {
+        if let Some(region) = scroll_region {
+            let first = Frame::compose(&self.raw_frames, region);
+            self.begin_scroll_live(region, first, ctx);
+        } else if open_studio {
             self.open_selection_in_editor(ctx);
         } else if pin {
             self.pin_selection(ctx);
@@ -3514,6 +3623,9 @@ impl App {
             } else {
                 actions.close = true;
             }
+        }
+        if self.pending_scroll_select {
+            return;
         }
         if focused
             && !popup_was_open
@@ -3833,9 +3945,17 @@ impl App {
                     );
                 } else if alt {
                     if let Some(win) = window {
-                        self.selection = Some(win);
-                        self.drag = DragState::Idle;
-                        self.editing = false;
+                        if self.pending_scroll_select {
+                            if win.width >= 32 && win.height >= 32 {
+                                actions.scroll_region = Some(win);
+                            }
+                            self.drag = DragState::Idle;
+                            self.editing = false;
+                        } else {
+                            self.selection = Some(win);
+                            self.drag = DragState::Idle;
+                            self.editing = false;
+                        }
                     }
                 } else if is_inside_sel {
                     self.drag = DragState::Moving {
@@ -3898,7 +4018,14 @@ impl App {
             viewport_ctx.request_repaint();
         }
 
-        self.update_selection_drag(viewport_ctx, input, drag_pos, drag_input, primary_released);
+        self.update_selection_drag(
+            viewport_ctx,
+            input,
+            drag_pos,
+            drag_input,
+            primary_released,
+            actions,
+        );
         if primary_released && self.editor.draft.is_some() {
             self.editor.commit();
             viewport_ctx.request_repaint();
@@ -3931,6 +4058,7 @@ impl App {
         drag_pos: Option<(i32, i32)>,
         drag_input: bool,
         primary_released: bool,
+        actions: &mut ToolbarActions,
     ) {
         let targets_x = &input.targets_x;
         let targets_y = &input.targets_y;
@@ -4037,14 +4165,18 @@ impl App {
             }
         }
         if primary_released && !matches!(self.drag, DragState::Idle) {
-            let mut start_scroll_region = None;
             match self.drag {
                 DragState::Creating {
                     preview: Some(region),
                     ..
                 } => {
-                    if self.pending_scroll_select && region.width >= 32 && region.height >= 32 {
-                        start_scroll_region = Some(region);
+                    if self.pending_scroll_select {
+                        if region.width >= 32 && region.height >= 32 {
+                            actions.scroll_region = Some(region);
+                        } else {
+                            self.selection = None;
+                            self.editing = false;
+                        }
                     } else {
                         self.selection = Some(region);
                         self.editing = false;
@@ -4058,12 +4190,7 @@ impl App {
                 _ => {}
             }
             self.drag = DragState::Idle;
-            if let Some(region) = start_scroll_region {
-                let first = Frame::compose(&self.raw_frames, region);
-                self.begin_scroll_live(region, first, viewport_ctx);
-            } else {
-                viewport_ctx.request_repaint();
-            }
+            viewport_ctx.request_repaint();
         }
     }
 
@@ -4106,6 +4233,15 @@ impl App {
             Color32::WHITE,
         );
 
+        let drawn_badge_rect = self.paint_selection_mask(
+            ui,
+            display,
+            screen_rect,
+            active_selection,
+            toolbar_rects,
+            alt,
+        );
+
         if index == 0
             && let Some(banner) = &self.overlay_banner
         {
@@ -4134,15 +4270,6 @@ impl App {
                 Color32::WHITE,
             );
         }
-
-        let drawn_badge_rect = self.paint_selection_mask(
-            ui,
-            display,
-            screen_rect,
-            active_selection,
-            toolbar_rects,
-            alt,
-        );
         paint_shapes_view(
             ui.painter(),
             bounds,
@@ -4466,6 +4593,7 @@ enum EditAction {
 
 #[derive(Default)]
 struct ToolbarActions {
+    scroll_region: Option<Region>,
     open_studio: bool,
     pin: bool,
     copy: bool,
@@ -9539,6 +9667,162 @@ mod tests {
     }
 
     #[test]
+    fn scroll_hud_drag_respects_scaled_secondary_monitor_work_area() {
+        let work = Region {
+            x: -1920,
+            y: -120,
+            width: 1920,
+            height: 1080,
+        };
+        let grab = egui::pos2(40.0, 20.0);
+        let position = |cursor| scroll_hud_drag_position(cursor, grab, work, 1.5) * 1.5;
+        assert_eq!(position((-900, 300)), egui::pos2(-960.0, 270.0));
+        assert_eq!(position((-1920, -120)), egui::pos2(-1920.0, -120.0));
+        assert_eq!(position((-1, 959)) + ui::SCROLL_HUD_SIZE * 1.5, egui::pos2(0.0, 960.0));
+    }
+
+    #[test]
+    fn scroll_hud_drag_keeps_grab_point_and_leaves_buttons_clickable() {
+        use egui::{Event, PointerButton, pos2};
+        use ui::ScrollHudAction;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let bounds = Region {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        let frame = Frame {
+            bounds,
+            bgra: vec![255; 32 * 32 * 4],
+        };
+        let live = LiveScrollCapture::new(bounds, frame);
+        let s = Strings::new(crate::i18n::Lang::Tr);
+        let render = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, ui::SCROLL_HUD_SIZE)),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let _ = ctx.run(input, |ctx| {
+                action = ui::render_scroll_hud(ctx, &live, ui::palette(false), &s);
+            });
+            action
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let finish = pos2(425.0, 63.0);
+        for grab in [pos2(48.0, 17.0), pos2(120.0, 34.0), pos2(460.0, 26.0)] {
+            render(vec![Event::PointerMoved(grab)]);
+            render(vec![press(grab, true)]);
+            assert_eq!(
+                render(vec![Event::PointerMoved(finish)]),
+                Some(ScrollHudAction::Drag(grab))
+            );
+            assert_eq!(render(vec![press(finish, false)]), None);
+        }
+        assert_eq!(render(vec![press(finish, true)]), None);
+        assert_eq!(
+            render(vec![press(finish, false)]),
+            Some(ScrollHudAction::Finish)
+        );
+    }
+
+    #[test]
+    fn scroll_hud_fits_viewport_without_alignment_warnings() {
+        use crate::i18n::Lang;
+        use crate::scroll_capture::ScrollLimitReason;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 120,
+        };
+        let frame = Frame {
+            bounds: region,
+            bgra: vec![255; 160 * 120 * 4],
+        };
+        let mut live = LiveScrollCapture::new(region, frame);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, ui::SCROLL_HUD_SIZE);
+        for (lang, light) in [(Lang::Tr, true), (Lang::En, false)] {
+            let s = Strings::new(lang);
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                for (auto, stalled, limit) in [
+                    (true, false, None),
+                    (false, false, None),
+                    (false, true, None),
+                    (false, false, Some(ScrollLimitReason::MemoryBudget)),
+                    (false, false, Some(ScrollLimitReason::MaxFrames)),
+                    (false, false, Some(ScrollLimitReason::OutputSizeLimit)),
+                ] {
+                    live.auto_phase = if auto {
+                        AutoScrollPhase::Armed {
+                            ready_at: Instant::now(),
+                        }
+                    } else {
+                        AutoScrollPhase::Paused
+                    };
+                    live.no_auto_scroll = stalled;
+                    live.session.limit_hit = limit;
+                    let out = ctx.run(input.clone(), |ctx| {
+                        ui::render_scroll_hud(ctx, &live, ui::palette(light), &s);
+                    });
+                    let mut labels = Vec::new();
+                    for shape in &out.shapes {
+                        match &shape.shape {
+                            egui::Shape::Text(t) => {
+                                let text = t.galley.text();
+                                assert_ne!(text, "Unaligned", "{scale}× at {:?}", t.pos);
+                                assert!(!t.galley.elided, "{scale}× truncated {text}");
+                                let bounds = t.visual_bounding_rect();
+                                assert!(screen.contains_rect(bounds), "{text} outside HUD");
+                                labels.push((text, bounds));
+                            }
+                            egui::Shape::Rect(r) => {
+                                assert!(screen.contains_rect(r.rect), "HUD overflow: {:?}", r.rect);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let bounds = |label: &str| {
+                        labels.iter().find(|(text, _)| *text == label).unwrap().1
+                    };
+                    let finish = bounds(s.scroll_finish());
+                    assert!(bounds(s.cancel()).right() < finish.left());
+                    let toggle = if auto {
+                        s.scroll_auto_pause()
+                    } else {
+                        s.scroll_auto_start()
+                    };
+                    assert!((bounds(toggle).center().y - finish.center().y).abs() < 2.0);
+                    if !auto {
+                        assert!(bounds(s.scroll_add_frame()).right() < bounds(s.cancel()).left());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scroll_capture_flow_opens_review_and_loads_stitched_frame_into_editor() {
         let ctx = egui::Context::default();
         let mut app = stub_app();
@@ -9602,5 +9886,229 @@ mod tests {
         assert!(app.scroll_review.is_none());
         assert!(app.page == Page::Editor);
         assert_eq!((app.studio.width, app.studio.height), (160, 185));
+    }
+
+    #[test]
+    fn scroll_capture_overlay_selection_defers_start_without_panicking() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        app.pending_scroll_select = true;
+
+        // Deliver two monitors through receive_captures and verify the scroll banner survives.
+        let b0 = Region {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let b1 = Region {
+            x: 400,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let make_screen = |bounds: Region| {
+            let frame = Frame {
+                bounds,
+                bgra: vec![120; bounds.width as usize * bounds.height as usize * 4],
+            };
+            let image = color_image(&frame);
+            CapturedScreen { frame, image }
+        };
+        app.generation = 7;
+        app.pending = true;
+        let timing = app.perf.capture(Instant::now(), false);
+        let _ = app.frame_sender.send((
+            7,
+            Ok(FrozenDesktop {
+                screens: vec![make_screen(b0), make_screen(b1)],
+                windows: Vec::new(),
+                timing,
+            }),
+        ));
+        app.receive_captures(&ctx);
+        assert_eq!(app.overlay.len(), 2);
+        assert!(app.overlay_banner.is_some());
+
+        let bars = CaptureBars {
+            monitor: None,
+            horizontal: Vec::new(),
+            vertical: Vec::new(),
+        };
+        let d0 = Display {
+            index: 0,
+            bounds: b0,
+            scale: 1.0,
+        };
+        let d1 = Display {
+            index: 1,
+            bounds: b1,
+            scale: 1.0,
+        };
+
+        // 1) A tiny drag (< 32x32) stays in scroll-select mode without activating normal selection.
+        let mut actions = ToolbarActions::default();
+        for ((x, y), pressed) in [((40, 40), true), ((55, 55), false)] {
+            let mut raw = studio_raw_input();
+            raw.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(x as f32, y as f32),
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+            let _ = ctx.run(raw, |vctx| {
+                app.capture_display(
+                    vctx,
+                    d0,
+                    &CaptureInput {
+                        cursor_phys: Some((x, y)),
+                        changed: true,
+                        window: None,
+                        targets_x: vec![],
+                        targets_y: vec![],
+                    },
+                    &bars,
+                    false,
+                    &mut actions,
+                );
+            });
+        }
+        assert!(actions.scroll_region.is_none());
+        assert!(app.selection.is_none());
+        assert!(app.pending_scroll_select);
+        assert_eq!(app.overlay.len(), 2);
+
+        // 2) Dragging a >= 32x32 region on monitor 0 must NOT clear self.overlay inside
+        //    capture_display (which previously panicked on self.overlay[index]), and monitor 1
+        //    must still render cleanly in the same frame before apply_capture_actions runs.
+        let ctx1 = egui::Context::default();
+        ui::install_fonts(&ctx1);
+        for ((x, y), pressed) in [((20, 30), true), ((220, 190), false)] {
+            let mut raw = studio_raw_input();
+            raw.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(x as f32, y as f32),
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+            let _ = ctx.run(raw, |vctx| {
+                app.capture_display(
+                    vctx,
+                    d0,
+                    &CaptureInput {
+                        cursor_phys: Some((x, y)),
+                        changed: true,
+                        window: None,
+                        targets_x: vec![],
+                        targets_y: vec![],
+                    },
+                    &bars,
+                    false,
+                    &mut actions,
+                );
+            });
+            let _ = ctx1.run(studio_raw_input(), |vctx| {
+                app.capture_display(
+                    vctx,
+                    d1,
+                    &CaptureInput {
+                        cursor_phys: Some((x, y)),
+                        changed: false,
+                        window: None,
+                        targets_x: vec![],
+                        targets_y: vec![],
+                    },
+                    &bars,
+                    false,
+                    &mut actions,
+                );
+            });
+        }
+
+        let expected = Region {
+            x: 20,
+            y: 30,
+            width: 200,
+            height: 160,
+        };
+        assert_eq!(actions.scroll_region, Some(expected));
+        assert_eq!(app.overlay.len(), 2);
+
+        app.apply_capture_actions(&ctx, actions);
+        assert!(app.overlay.is_empty());
+        assert!(!app.pending_scroll_select);
+        let live = app.scroll_live.as_ref().expect("scroll_live started");
+        assert_eq!(live.session.region, expected);
+        assert_eq!(live.session.frames.len(), 1);
+        assert_eq!(live.session.width(), 200);
+        assert_eq!(live.session.stitched_height(), 160);
+
+        // 3) cancel() cleanly tears down an active scroll_live session.
+        app.cancel();
+        assert!(app.scroll_live.is_none());
+    }
+
+    #[test]
+    fn scroll_review_seam_closeup_fraction_stays_centered_on_wide_captures() {
+        let ctx = egui::Context::default();
+        let w = 2000u32;
+        let h = 200u32;
+        let make_frame = |seed: u8| {
+            let mut bgra = vec![0u8; w as usize * h as usize * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y as usize * w as usize + x as usize) * 4;
+                    bgra[o] = seed.wrapping_add((y & 0xff) as u8);
+                    bgra[o + 1] = ((x * 3 + y * 7) & 0xff) as u8;
+                    bgra[o + 2] = 200;
+                    bgra[o + 3] = 255;
+                }
+            }
+            crate::scroll_capture::ScrollFrame {
+                width: w,
+                height: h,
+                bgra,
+            }
+        };
+        let mut session = crate::scroll_capture::ScrollSession::new(Region {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        });
+        session.push_frame(make_frame(10));
+        session.push_frame(make_frame(90));
+        let mut review = ScrollReviewState::new(session);
+        review.ensure_seam_closeup(&ctx);
+        let (_, _, seam_frac, tex) = review
+            .seam_closeup
+            .as_ref()
+            .expect("closeup texture built");
+        // Closeup crops horizontally around center to preserve aspect ratio without vertical stretching.
+        assert!(tex.size()[0] <= 290);
+        assert!(
+            (*seam_frac - 0.5).abs() < 0.05,
+            "expected centered seam fraction, got {seam_frac}"
+        );
+
+        // Render the full scroll review UI in both EN/TR and light/dark themes (collapsed & expanded).
+        let mut app = stub_app();
+        app.scroll_review = Some(review);
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Tr] {
+            for light in [false, true] {
+                for expanded in [false, true] {
+                    app.config.lang = lang;
+                    app.config.light_theme = light;
+                    app.scroll_review.as_mut().unwrap().show_adjustments = expanded;
+                    let out = ctx.run(studio_raw_input(), |vctx| ui::show(&mut app, vctx));
+                    for shape in out.shapes {
+                        if let egui::Shape::Text(t) = shape.shape {
+                            assert_ne!(t.galley.text(), "Unaligned", "review at {:?}", t.pos);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

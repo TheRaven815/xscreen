@@ -17,7 +17,7 @@ pub const MAX_OUTPUT_PIXELS: u64 = ALBUM_MAX_PIXELS * 4;
 /// Maximum frames retained in one scrolling capture session.
 pub const MAX_FRAMES: usize = 80;
 
-const SAMPLE_COLS: usize = 64;
+const SAMPLE_COLS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct ScrollFrame {
@@ -158,6 +158,21 @@ impl ScrollSession {
             let (det_top, det_bot) = detect_sticky_bands(prev, &frame);
             if self.frames.len() == 1 {
                 (det_top, det_bot)
+            } else if self.frames.len() == 2 {
+                // If a sticky header only pinned after leaving scroll Y=0 (frame 0 -> 1 had 0),
+                // adopt it on frame 1 -> 2; otherwise keep the tighter common band.
+                (
+                    if self.sticky_top_px == 0 {
+                        det_top
+                    } else {
+                        self.sticky_top_px.min(det_top)
+                    },
+                    if self.sticky_bottom_px == 0 {
+                        det_bot
+                    } else {
+                        self.sticky_bottom_px.min(det_bot)
+                    },
+                )
             } else {
                 (
                     self.sticky_top_px.min(det_top),
@@ -183,7 +198,7 @@ impl ScrollSession {
         self.sticky_bottom_px = next_bottom;
         self.frames.push(frame);
         self.joins.push(join);
-        if sticky_changed {
+        if sticky_changed && self.frames.len() > 2 {
             self.recompute_all_overlaps();
         }
         self.revision = self.revision.wrapping_add(1);
@@ -427,11 +442,14 @@ impl ScrollSession {
         max_width: usize,
     ) -> eframe::egui::ColorImage {
         let w = self.width() as usize;
-        let h = y_end.saturating_sub(y_start) as usize;
+        let total_h = self.stitched_height();
+        let y0 = y_start.min(total_h);
+        let y1 = y_end.min(total_h);
+        let h = y1.saturating_sub(y0) as usize;
         if w == 0 || h == 0 {
             return eframe::egui::ColorImage::new([1, 1], vec![eframe::egui::Color32::BLACK]);
         }
-        let bgra = self.render_slice_bgra(y_start, y_end);
+        let bgra = self.render_slice_bgra(y0, y1);
         let step = (w / max_width.max(1)).max(1);
         if step == 1 {
             let pixels = bgra
@@ -460,6 +478,60 @@ impl ScrollSession {
             }
             eframe::egui::ColorImage::new([dw, dh], pixels)
         }
+    }
+
+    pub fn has_low_confidence_seams(&self) -> bool {
+        self.joins.iter().any(|j| j.confidence < 0.75)
+    }
+
+    /// Renders a centered, aspect-ratio-safe closeup around `seam_y` for the review sidebar.
+    /// Returns `(image, seam_vertical_fraction)`.
+    pub fn render_seam_closeup(
+        &self,
+        seam_y: u32,
+        target_w: usize,
+        target_h: usize,
+    ) -> Option<(eframe::egui::ColorImage, f32)> {
+        let w = self.width() as usize;
+        let total_h = self.stitched_height();
+        if w == 0 || total_h == 0 || target_w == 0 || target_h == 0 {
+            return None;
+        }
+        let half = (target_h as u32 / 2).clamp(32, 96);
+        let y0 = seam_y.saturating_sub(half);
+        let y1 = seam_y.saturating_add(half).min(total_h);
+        if y1 <= y0 {
+            return None;
+        }
+        let slice_h = (y1 - y0) as usize;
+        let seam_frac = (seam_y.saturating_sub(y0) as f32 / slice_h.max(1) as f32).clamp(0.0, 1.0);
+        let bgra = self.render_slice_bgra(y0, y1);
+        // Keep aspect ratio true: show up to `target_w` source pixels (or mild 2x downsample for very wide pages)
+        // centered horizontally so wide 1920px+ screenshots are never stretched vertically.
+        let scale = if w > target_w * 3 {
+            2usize
+        } else {
+            1usize
+        };
+        let crop_w = w.min(target_w * scale);
+        let x0 = (w - crop_w) / 2;
+        let dw = crop_w.div_ceil(scale).max(1);
+        let dh = slice_h.div_ceil(scale).max(1);
+        let mut pixels = Vec::with_capacity(dw * dh);
+        for dy in 0..dh {
+            let sy = (dy * scale).min(slice_h - 1);
+            let row = sy * w * 4;
+            for dx in 0..dw {
+                let sx = (x0 + dx * scale).min(w - 1);
+                let i = row + sx * 4;
+                pixels.push(eframe::egui::Color32::from_rgb(
+                    bgra[i + 2],
+                    bgra[i + 1],
+                    bgra[i],
+                ));
+            }
+        }
+        Some((eframe::egui::ColorImage::new([dw, dh], pixels), seam_frac))
     }
 
     pub fn compose_full_frame(&self) -> Result<Frame, String> {
@@ -619,22 +691,69 @@ pub fn frames_nearly_identical(a: &ScrollFrame, b: &ScrollFrame) -> bool {
     total_mad / rows as f32 <= 1.2 && diff_rows * 20 <= rows
 }
 
+/// Filters `cols` down to columns that visibly changed between `prev` and `next` in
+/// `[y_start, y_end)`. Fixed sidebars, static scrollbars, and blank outer margins do not
+/// move on scroll, so excluding them lets sticky-band detection and overlap matching focus
+/// exclusively on the actual scrolling viewport content.
+fn detect_active_columns(
+    prev: &ScrollFrame,
+    next: &ScrollFrame,
+    y_start: u32,
+    y_end: u32,
+    all_cols: &[usize],
+) -> Vec<usize> {
+    if all_cols.len() <= 8 || y_end <= y_start {
+        return all_cols.to_vec();
+    }
+    let span = (y_end - y_start) as usize;
+    let rows = span.min(96);
+    let stride = prev.width as usize * 4;
+    let mut active = Vec::with_capacity(all_cols.len());
+    for &x in all_cols {
+        let mut diff_sum = 0u64;
+        for i in 0..rows {
+            let y = if rows <= 1 {
+                y_start
+            } else {
+                y_start + ((i * (span - 1)) / (rows - 1)) as u32
+            };
+            let o = y as usize * stride + x * 4;
+            diff_sum += u64::from(prev.bgra[o].abs_diff(next.bgra[o]));
+            diff_sum += u64::from(prev.bgra[o + 1].abs_diff(next.bgra[o + 1]));
+            diff_sum += u64::from(prev.bgra[o + 2].abs_diff(next.bgra[o + 2]));
+        }
+        let col_mad = diff_sum as f32 / (rows as f32 * 3.0);
+        if col_mad > 2.5 {
+            active.push(x);
+        }
+    }
+    let min_active = (all_cols.len() / 10).clamp(4, 12);
+    if active.len() >= min_active {
+        active
+    } else {
+        all_cols.to_vec()
+    }
+}
+
 /// Detects unchanged fixed top header and bottom footer bands between two consecutive frames.
 pub fn detect_sticky_bands(prev: &ScrollFrame, next: &ScrollFrame) -> (u32, u32) {
     if prev.width != next.width || prev.height != next.height || prev.height < 32 {
         return (0, 0);
     }
-    let cols = sample_columns(prev.width);
+    let all_cols = sample_columns(prev.width);
     let h = prev.height;
+    // Discover scrolling columns from the central vertical band so fixed sidebars don't mask sticky headers.
+    let active_cols = detect_active_columns(prev, next, h / 4, (h * 3) / 4, &all_cols);
+
     let max_top = (h * 40 / 100).min(h.saturating_sub(24));
     let mut top = 0u32;
     let mut top_has_detail = false;
     while top < max_top {
-        if row_mad(prev, top, next, top, &cols) > 2.5 {
+        if row_mad(prev, top, next, top, &active_cols) > 3.0 {
             break;
         }
-        if row_max_horizontal_contrast(prev, top, &cols) >= 12
-            || (top > 0 && row_mad(prev, top, prev, top - 1, &cols) >= 8.0)
+        if row_max_horizontal_contrast(prev, top, &all_cols) >= 12
+            || (top > 0 && row_mad(prev, top, prev, top - 1, &all_cols) >= 8.0)
         {
             top_has_detail = true;
         }
@@ -650,11 +769,11 @@ pub fn detect_sticky_bands(prev: &ScrollFrame, next: &ScrollFrame) -> (u32, u32)
     let mut bot_has_detail = false;
     while bot < max_bot {
         let y = h - 1 - bot;
-        if row_mad(prev, y, next, y, &cols) > 2.5 {
+        if row_mad(prev, y, next, y, &active_cols) > 3.0 {
             break;
         }
-        if row_max_horizontal_contrast(prev, y, &cols) >= 12
-            || (bot > 0 && row_mad(prev, y, prev, y + 1, &cols) >= 8.0)
+        if row_max_horizontal_contrast(prev, y, &all_cols) >= 12
+            || (bot > 0 && row_mad(prev, y, prev, y + 1, &all_cols) >= 8.0)
         {
             bot_has_detail = true;
         }
@@ -694,7 +813,8 @@ pub fn find_best_overlap(
         };
     }
 
-    let cols = sample_columns(prev.width);
+    let all_cols = sample_columns(prev.width);
+    let cols = detect_active_columns(prev, next, body_start, body_end, &all_cols);
     let stride_fp = cols.len() * 3;
     let extract_fp = |frame: &ScrollFrame| -> (Vec<u8>, Vec<f32>) {
         let mut fp = Vec::with_capacity(body_h as usize * stride_fp);
@@ -722,18 +842,31 @@ pub fn find_best_overlap(
             let denom = cols.len().saturating_sub(1).max(1) as f32 * 3.0;
             energy.push(e_sum as f32 / denom);
         }
+        // Include vertical row-to-row contrast in energy so horizontal dividers/borders count as detail too.
+        for r in 1..body_h as usize {
+            let a = &fp[(r - 1) * stride_fp..r * stride_fp];
+            let b = &fp[r * stride_fp..(r + 1) * stride_fp];
+            let mut v_sum = 0u64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                v_sum += u64::from(x.abs_diff(y));
+            }
+            let v_energy = v_sum as f32 / stride_fp.max(1) as f32;
+            energy[r] = energy[r].max(v_energy);
+        }
         (fp, energy)
     };
 
     let (fp_prev, energy_prev) = extract_fp(prev);
     let (fp_next, _energy_next) = extract_fp(next);
 
+    // Clipped per-channel difference (capped at 48) makes matching resilient to small
+    // localized overlays like floating chat buttons, tooltips, or hover highlights.
     let fp_row_mad = |p_row: usize, n_row: usize| -> f32 {
         let a = &fp_prev[p_row * stride_fp..(p_row + 1) * stride_fp];
         let b = &fp_next[n_row * stride_fp..(n_row + 1) * stride_fp];
         let mut sum = 0u64;
         for (&x, &y) in a.iter().zip(b.iter()) {
-            sum += u64::from(x.abs_diff(y));
+            sum += u64::from(x.abs_diff(y).min(48));
         }
         sum as f32 / stride_fp.max(1) as f32
     };
@@ -741,73 +874,101 @@ pub fn find_best_overlap(
     let min_ov = (body_h / 10).clamp(8, 24).min(body_h.saturating_sub(2));
     let max_ov = body_h.saturating_sub(4).max(min_ov);
 
-    let eval_overlap = |ov: u32, max_samples: usize| -> (f32, f32) {
+    let eval_overlap = |ov: u32, max_samples: usize| -> (f32, f32, f32) {
         let ov_u = ov as usize;
         let samples = ov_u.min(max_samples).max(1);
         let p_base = body_h as usize - ov_u;
         let mut mad_sum = 0.0_f32;
-        let mut energy_sum = 0.0_f32;
+        let mut tex_mad_sum = 0.0_f32;
+        let mut tex_count = 0usize;
+        let mut inliers = 0usize;
         for s in 0..samples {
             let r = if samples == ov_u {
                 s
             } else {
                 (s * (ov_u - 1)) / (samples - 1).max(1)
             };
-            mad_sum += fp_row_mad(p_base + r, r);
-            energy_sum += energy_prev[p_base + r];
+            let mad = fp_row_mad(p_base + r, r);
+            mad_sum += mad;
+            if mad <= 8.0 {
+                inliers += 1;
+            }
+            if energy_prev[p_base + r] >= 1.5 {
+                tex_mad_sum += mad;
+                tex_count += 1;
+            }
         }
-        (mad_sum / samples as f32, energy_sum / samples as f32)
+        let mean_mad = mad_sum / samples as f32;
+        let inlier_ratio = inliers as f32 / samples as f32;
+        // Blend overall MAD with textured-row MAD so blank whitespace bands cannot beat real content.
+        let short_penalty = if ov < 16 {
+            4.5
+        } else if ov < 32 {
+            2.0
+        } else {
+            0.0
+        };
+        let score = if tex_count * 10 >= samples || tex_count >= 3 {
+            let tex_mad = tex_mad_sum / tex_count as f32;
+            0.60 * mean_mad + 0.40 * tex_mad + short_penalty
+        } else {
+            mean_mad + 8.0 + short_penalty
+        };
+        (mean_mad, score, inlier_ratio)
     };
 
-    // Coarse search across all candidate overlaps.
+    // Coarse search across candidate overlaps.
+    let coarse_step = if body_h > 700 { 2u32 } else { 1u32 };
     let mut candidates: Vec<(u32, f32)> = Vec::new();
-    for ov in min_ov..=max_ov {
-        let (mad, energy) = eval_overlap(ov, 48);
-        // Slightly penalize featureless solid-color overlaps so real content wins.
-        let flat_penalty = if energy < 0.8 { 6.0 } else { 0.0 };
-        let score = mad + flat_penalty;
-        if candidates.len() < 8 {
+    let mut ov = min_ov;
+    while ov <= max_ov {
+        let (_mad, score, _inlier) = eval_overlap(ov, 48);
+        if candidates.len() < 12 {
             candidates.push((ov, score));
             candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
         } else if score < candidates.last().unwrap().1 {
-            candidates[7] = (ov, score);
+            candidates[11] = (ov, score);
             candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
+        ov = ov.saturating_add(coarse_step);
     }
 
-    // Fine verification on the top candidates and their immediate ±2 neighbors.
+    // Fine pixel-exact verification on the top candidates and their ±3 neighbors.
     let mut best_ov = 0u32;
     let mut best_mad = f32::INFINITY;
     let mut best_score = f32::INFINITY;
+    let mut best_inlier = 0.0_f32;
     let mut tested = std::collections::HashSet::new();
     for (cand, _) in candidates {
-        let lo = cand.saturating_sub(2).max(min_ov);
-        let hi = cand.saturating_add(2).min(max_ov);
+        let lo = cand.saturating_sub(3).max(min_ov);
+        let hi = cand.saturating_add(3).min(max_ov);
         for ov in lo..=hi {
             if !tested.insert(ov) {
                 continue;
             }
-            let (mad, energy) = eval_overlap(ov, usize::MAX);
-            let flat_penalty = if energy < 0.8 { 6.0 } else { 0.0 };
-            let score = mad + flat_penalty;
+            let (mad, score, inlier) = eval_overlap(ov, 256);
             if score < best_score - 0.15
                 || ((score - best_score).abs() <= 0.15 && ov > best_ov)
             {
                 best_score = score;
                 best_mad = mad;
                 best_ov = ov;
+                best_inlier = inlier;
             }
         }
     }
 
-    if !best_mad.is_finite() || best_mad > 18.0 {
+    let accepted = best_mad.is_finite()
+        && (best_mad <= 16.0 || (best_mad <= 22.0 && best_inlier >= 0.72));
+    if !accepted {
         return SeamJoin {
             overlap_px: 0,
             auto_overlap_px: 0,
             confidence: 0.0,
         };
     }
-    let confidence = (1.0 - best_mad / 24.0).clamp(0.0, 1.0);
+    let mad_conf = (1.0 - best_mad / 24.0).clamp(0.0, 1.0);
+    let confidence = (mad_conf * 0.65 + best_inlier * 0.35).clamp(0.0, 1.0);
     SeamJoin {
         overlap_px: best_ov,
         auto_overlap_px: best_ov,
@@ -1044,5 +1205,62 @@ mod tests {
         assert!(session.remove_frame(1));
         assert_eq!(session.frames.len(), 2);
         assert_eq!(session.joins.len(), 1);
+
+        // Rendering a preview slice past stitched_height clamps cleanly without panicking.
+        let total = session.stitched_height();
+        let img = session.render_slice_color_image(total.saturating_sub(20), total + 200, 1400);
+        assert_eq!(img.size, [w as usize, 20]);
+    }
+
+    #[test]
+    fn stitches_accurately_with_fixed_left_sidebar_and_sticky_header() {
+        let w = 400u32;
+        let sidebar_w = 120u32;
+        let view_h = 220u32;
+        let sticky_top = 32u32;
+        let body_h = view_h - sticky_top;
+        let page = make_synthetic_page(w, 700);
+
+        let paint_sidebar = |frame: &mut ScrollFrame| {
+            // Paint a rich, high-contrast fixed left navigation sidebar that never scrolls.
+            for y in sticky_top..frame.height {
+                for x in 0..sidebar_w {
+                    let o = (y as usize * frame.width as usize + x as usize) * 4;
+                    let item = ((y / 24) * 41) as u8;
+                    frame.bgra[o] = 24 + (item & 0x3f);
+                    frame.bgra[o + 1] = if (y % 24) < 12 && x > 14 && x < sidebar_w - 18 {
+                        210
+                    } else {
+                        35
+                    };
+                    frame.bgra[o + 2] = 48 + ((x * 2) as u8 & 0x3f);
+                    frame.bgra[o + 3] = 255;
+                }
+            }
+        };
+
+        let mut f0 = slice_viewport(&page, w, 0, view_h, sticky_top, 0);
+        let mut f1 = slice_viewport(&page, w, 96, view_h, sticky_top, 0);
+        let mut f2 = slice_viewport(&page, w, 192, view_h, sticky_top, 0);
+        for f in [&mut f0, &mut f1, &mut f2] {
+            paint_sidebar(f);
+        }
+
+        let mut session = ScrollSession::new(Region {
+            x: 0,
+            y: 0,
+            width: w,
+            height: view_h,
+        });
+        assert_eq!(session.push_frame(f0), PushOutcome::Added);
+        assert_eq!(session.push_frame(f1), PushOutcome::Added);
+        assert_eq!(session.push_frame(f2), PushOutcome::Added);
+
+        assert_eq!(session.sticky_top_px, sticky_top);
+        assert_eq!(session.joins.len(), 2);
+        assert_eq!(session.joins[0].overlap_px, body_h - 96);
+        assert_eq!(session.joins[1].overlap_px, body_h - 96);
+        assert!(!session.has_low_confidence_seams());
+        assert_eq!(session.stitched_height(), view_h + 192);
     }
 }

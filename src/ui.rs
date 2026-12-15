@@ -1323,10 +1323,12 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         && app.album.deletion.is_none()
         && !was_recording_hotkey
         && !app.recording_hotkey
-        && app.page != Page::Editor
+        && (app.scroll_review.is_some() || app.page != Page::Editor)
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if app.page == Page::Album && app.album.batch_modal.is_some() {
+        if app.scroll_review.is_some() {
+            app.scroll_review_discard();
+        } else if app.page == Page::Album && app.album.batch_modal.is_some() {
             app.album.close_batch_modal();
         } else if app.page == Page::Album && app.album.preview.is_some() {
             app.album.close_preview();
@@ -1536,6 +1538,7 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                     s.tab_editor().to_owned()
                 };
 
+                let reviewing_scroll = app.scroll_review.is_some();
                 for (page, icon, text) in [
                     (Page::Album, UiIcon::Album, album_label),
                     (Page::Editor, UiIcon::Editor, editor_label),
@@ -1545,13 +1548,13 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                         s.tab_settings().to_owned(),
                     ),
                 ] {
-                    let active = app.page == page;
+                    let active = !reviewing_scroll && app.page == page;
                     let resp = compact_btn(
                         ui,
                         Some(icon),
                         Some(&text),
                         &text,
-                        true,
+                        !reviewing_scroll,
                         if active {
                             BtnKind::ActiveTool
                         } else {
@@ -1695,7 +1698,7 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                     }
 
                     // Contextual middle controls per page
-                    if app.page == Page::Album {
+                    if app.scroll_review.is_none() && app.page == Page::Album {
                         bar_divider(ui, CONTROL_H, p);
                         if compact_btn(
                             ui,
@@ -3385,19 +3388,167 @@ fn render_batch_preview_table(
         });
 }
 
+const HUD_TEXT_H: f32 = 18.0;
+const HUD_ACTION_GAP: f32 = 6.0;
+const HUD_PAD_Y: i8 = 7;
+const HUD_BORDER: f32 = 1.0;
+pub(super) const SCROLL_HUD_SIZE: Vec2 = egui::vec2(
+    480.0,
+    2.0 * (HUD_BORDER + HUD_PAD_Y as f32 + HUD_TEXT_H) + HUD_ACTION_GAP + CONTROL_H,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ScrollHudAction {
+    Drag(Pos2),
+    ToggleAuto,
+    AddFrame,
+    Cancel,
+    Finish,
+}
+
+pub(super) fn render_scroll_hud(
+    ctx: &egui::Context,
+    live: &super::LiveScrollCapture,
+    p: Palette,
+    s: &Strings,
+) -> Option<ScrollHudAction> {
+    use ScrollHudAction::*;
+    use crate::scroll_capture::ScrollLimitReason;
+
+    let session = &live.session;
+    let auto = live.is_auto_scrolling();
+    let can_capture = session.limit_hit.is_none();
+    let status = s.scroll_hud_status(
+        session.frames.len(),
+        session.width(),
+        session.stitched_height(),
+        session.memory_used_bytes() as f32 / (1024.0 * 1024.0),
+        session.memory_limit_bytes as f32 / (1024.0 * 1024.0),
+    );
+    let (hint, ink, dot) = match (session.limit_hit, live.error.as_deref()) {
+        (Some(ScrollLimitReason::MemoryBudget), _) => (s.scroll_limit_memory(), p.err, p.err),
+        (Some(ScrollLimitReason::OutputSizeLimit), _) => (s.scroll_limit_output(), p.err, p.err),
+        (Some(ScrollLimitReason::MaxFrames), _) => (s.scroll_limit_frames(), p.err, p.err),
+        (_, Some(err)) => (err, p.err, p.err),
+        _ if auto => (s.scroll_auto_scrolling_hint(), p.muted, p.success),
+        _ if live.no_auto_scroll => (s.scroll_auto_no_movement(), p.text, p.accent_bright),
+        _ => (s.scroll_hud_hint(), p.muted, p.accent_bright),
+    };
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bar)
+                .stroke(Stroke::new(HUD_BORDER, p.line))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, HUD_PAD_Y)),
+        )
+        .show(ctx, |ui| {
+            // Keep all spacing local to this viewport. The two text rows share a leading edge.
+            *ui.visuals_mut() = super::capture_visuals(super::capture_palette(p.light));
+            let dot_size = 8.0;
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            ui.spacing_mut().interact_size.y = HUD_TEXT_H;
+            let mut header = ctx.content_rect();
+            header.max.y = ui.max_rect().top() + 2.0 * HUD_TEXT_H;
+            let grip = egui::pos2(ui.max_rect().right() - 6.0, ui.max_rect().top() + HUD_TEXT_H);
+            ui.horizontal(|ui| {
+                ui.set_max_width(ui.available_width() - 22.0);
+                let (indicator, _) =
+                    ui.allocate_exact_size(Vec2::splat(dot_size), egui::Sense::hover());
+                ui.painter().circle_filled(indicator.center(), dot_size / 2.0, dot);
+                ui.add(
+                    egui::Label::new(RichText::new(status).size(BODY_SIZE).strong().color(p.text))
+                        .selectable(false)
+                        .truncate(),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.set_max_width(ui.available_width() - 22.0);
+                ui.add_space(dot_size + ui.spacing().item_spacing.x);
+                ui.add(
+                    egui::Label::new(RichText::new(hint).size(CAPTION_SIZE).color(ink))
+                        .selectable(false)
+                        .truncate(),
+                );
+            });
+
+            let drag = ui
+                .interact(header, ui.id().with("hud_drag"), egui::Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text(s.scroll_hud_move());
+            let dragging = drag.dragged_by(egui::PointerButton::Primary);
+            let grip_ink = if drag.hovered() || dragging {
+                p.accent_bright
+            } else {
+                p.muted
+            };
+            for x in [-2.5, 2.5] {
+                for y in [-5.0, 0.0, 5.0] {
+                    ui.painter().circle_filled(grip + egui::vec2(x, y), 1.25, grip_ink);
+                }
+            }
+            if dragging {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+
+            ui.add_space(HUD_ACTION_GAP);
+            ui.spacing_mut().interact_size.y = CONTROL_H;
+            let mut action = if dragging {
+                ctx.input(|i| i.pointer.press_origin()).map(Drag)
+            } else {
+                None
+            };
+            let mut button = |ui: &mut egui::Ui, kind, text: &str, enabled| {
+                let primary = kind == Finish;
+                let width = if kind == ToggleAuto { 112.0 } else { 76.0 };
+                let fg = if primary { p.accent_fg } else { p.text };
+                let mut btn = egui::Button::new(RichText::new(text).size(LABEL_SIZE).color(fg))
+                    .min_size(egui::vec2(width, CONTROL_H))
+                    .corner_radius(RADIUS_MD);
+                if primary {
+                    btn = btn.fill(p.accent).stroke(Stroke::NONE);
+                }
+                if ui.add_enabled(enabled, btn).clicked() {
+                    action = Some(kind);
+                }
+            };
+            ui.horizontal(|ui| {
+                let toggle = if auto {
+                    s.scroll_auto_pause()
+                } else {
+                    s.scroll_auto_start()
+                };
+                button(ui, ToggleAuto, toggle, can_capture);
+                if !auto {
+                    button(ui, AddFrame, s.scroll_add_frame(), can_capture);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    button(ui, Finish, s.scroll_finish(), true);
+                    button(ui, Cancel, s.cancel(), true);
+                });
+            });
+            action
+        })
+        .inner
+}
+
 fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     let ctx = ui.ctx().clone();
     let Some(review) = &mut app.scroll_review else {
         return;
     };
     review.ensure_preview_textures(&ctx);
-    review.ensure_seam_closeup(&ctx);
+    if review.show_adjustments {
+        review.ensure_seam_closeup(&ctx);
+    }
 
     let width = review.session.width();
     let total_h = review.session.stitched_height();
     let total_mp = review.session.stitched_pixels() as f64 / 1_000_000.0;
     let frames_count = review.session.frames.len();
     let exceeds = review.session.exceeds_album_limit();
+    let has_low_conf = review.session.has_low_confidence_seams();
     let split_ranges = review.session.recommended_split_ranges();
     let split_parts = split_ranges.len();
     let seams = review.session.seam_y_positions();
@@ -3408,9 +3559,58 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
     let mut do_save_split = false;
     let mut do_discard = false;
 
+    let full_action_btn = |ui: &mut egui::Ui,
+                           icon: UiIcon,
+                           label: &str,
+                           enabled: bool,
+                           primary: bool|
+     -> egui::Response {
+        let btn_w = ui.available_width();
+        let (fill, border, fg) = if !enabled {
+            (p.panel, p.line, p.muted)
+        } else if primary {
+            (p.accent, p.accent, p.accent_fg)
+        } else {
+            (p.panel, p.line, p.text)
+        };
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(btn_w, 30.0),
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let fill = if enabled && resp.hovered() {
+            if primary { p.accent_bright } else { p.hover }
+        } else {
+            fill
+        };
+        ui.painter().rect_filled(rect, RADIUS_MD, fill);
+        ui.painter()
+            .rect_stroke(rect, RADIUS_MD, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+        let font = egui::FontId::proportional(LABEL_SIZE);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+        let icon_sz = 13.0_f32;
+        let gap = 7.0_f32;
+        let content_w = icon_sz + gap + galley.size().x;
+        let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + 10.0);
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(start_x + icon_sz * 0.5, rect.center().y),
+            egui::vec2(icon_sz, icon_sz),
+        );
+        draw_ui_icon(ui.painter(), icon_rect, icon, fg);
+        ui.painter().galley(
+            egui::pos2(start_x + icon_sz + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        resp
+    };
+
     egui::SidePanel::right("scroll_review_controls")
         .resizable(false)
-        .exact_width(316.0)
+        .exact_width(320.0)
         .frame(
             egui::Frame::NONE
                 .fill(p.bar)
@@ -3419,14 +3619,19 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
         )
         .show_inside(ui, |ui| {
             egui::ScrollArea::vertical()
+                .id_salt("scroll_review_sidebar")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let sidebar_w = ui.available_width();
+                    ui.spacing_mut().slider_width = (sidebar_w - 72.0).max(110.0);
+
                     ui.label(
                         RichText::new(s.scroll_review_title())
                             .size(SECTION_SIZE)
                             .strong()
                             .color(p.text),
                     );
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
                             "{width} × {total_h} px · {total_mp:.1} MP · {frames_count}"
@@ -3437,6 +3642,51 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                     );
                     ui.add_space(10.0);
 
+                    // Automatic stitch status pill
+                    let (badge_fill, badge_stroke, badge_dot, badge_text, badge_fg) =
+                        if has_low_conf {
+                            (
+                                Color32::from_rgba_unmultiplied(240, 175, 45, 24),
+                                Color32::from_rgb(240, 175, 45),
+                                Color32::from_rgb(240, 175, 45),
+                                s.scroll_review_needs_check(),
+                                Color32::from_rgb(240, 175, 45),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 22),
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 130),
+                                Color32::from_rgb(34, 197, 94),
+                                s.scroll_review_auto_ok(),
+                                p.text,
+                            )
+                        };
+                    egui::Frame::NONE
+                        .fill(badge_fill)
+                        .stroke(Stroke::new(1.0_f32, badge_stroke))
+                        .corner_radius(CornerRadius::same(RADIUS_MD_U8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width((sidebar_w - 22.0).max(120.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(8.0, 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 4.0, badge_dot);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(badge_text)
+                                            .size(CAPTION_SIZE)
+                                            .color(badge_fg),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+
                     if exceeds {
                         egui::Frame::NONE
                             .fill(p.err_soft)
@@ -3444,287 +3694,369 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                             .corner_radius(CornerRadius::same(RADIUS_MD_U8))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(s.scroll_exceeds_album_limit(split_parts))
-                                        .size(CAPTION_SIZE)
-                                        .color(p.err),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(s.scroll_exceeds_album_limit(split_parts))
+                                            .size(CAPTION_SIZE)
+                                            .color(p.err),
+                                    )
+                                    .wrap(),
                                 );
                             });
                         ui.add_space(10.0);
                     }
 
-                    // Sticky header & footer trim controls
-                    let max_top = review.session.max_sticky_top();
-                    let mut top_val = review.session.sticky_top_px;
-                    ui.label(
-                        RichText::new(s.scroll_sticky_header())
-                            .size(LABEL_SIZE)
-                            .color(p.text),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Slider::new(&mut top_val, 0..=max_top.max(1)).suffix(" px"));
-                    });
-                    if top_val != review.session.sticky_top_px {
-                        review.session.set_sticky_top(top_val);
-                    }
-
-                    ui.add_space(6.0);
-                    let max_bot = review.session.max_sticky_bottom();
-                    let mut bot_val = review.session.sticky_bottom_px;
-                    ui.label(
-                        RichText::new(s.scroll_sticky_footer())
-                            .size(LABEL_SIZE)
-                            .color(p.text),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Slider::new(&mut bot_val, 0..=max_bot.max(1)).suffix(" px"));
-                    });
-                    if bot_val != review.session.sticky_bottom_px {
-                        review.session.set_sticky_bottom(bot_val);
-                    }
-
-                    // Seam & duplicate-row fine tuning
-                    if !review.session.joins.is_empty() {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(s.scroll_seam_section())
-                                .size(LABEL_SIZE)
-                                .strong()
-                                .color(p.text),
-                        );
-                        ui.add_space(4.0);
-                        let join_count = review.session.joins.len();
-                        let active = review.active_seam.min(join_count - 1);
-                        review.active_seam = active;
-                        let cur_join = review.session.joins[active];
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(active > 0, egui::Button::new("◀"))
-                                .clicked()
-                            {
-                                review.active_seam = active.saturating_sub(1);
-                            }
-                            ui.label(
-                                RichText::new(s.scroll_seam_label(
-                                    active + 1,
-                                    join_count,
-                                    cur_join.confidence,
-                                ))
-                                .size(CAPTION_SIZE)
-                                .color(if cur_join.confidence < 0.75 {
-                                    Color32::from_rgb(240, 175, 45)
-                                } else {
-                                    p.text
-                                }),
-                            );
-                            if ui
-                                .add_enabled(active + 1 < join_count, egui::Button::new("▶"))
-                                .clicked()
-                            {
-                                review.active_seam = (active + 1).min(join_count - 1);
-                            }
-                        });
-
-                        if cur_join.confidence < 0.75 {
-                            ui.label(
-                                RichText::new(s.scroll_low_confidence_hint())
-                                    .size(CAPTION_SIZE)
-                                    .color(Color32::from_rgb(240, 175, 45)),
-                            );
-                        }
-
-                        // Zoomed seam close-up strip
-                        review.ensure_seam_closeup(&ctx);
-                        if let Some((_, _, local_seam_y, tex)) = &review.seam_closeup {
-                            ui.add_space(4.0);
-                            let tex_sz = tex.size_vec2().max(egui::vec2(1.0, 1.0));
-                            let avail_w = ui.available_width().max(120.0);
-                            let draw_h = (tex_sz.y / tex_sz.x * avail_w).clamp(64.0, 150.0);
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(avail_w, draw_h),
-                                egui::Sense::hover(),
-                            );
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
-                                .paint_at(ui, rect);
-                            let frac = (*local_seam_y as f32 / tex_sz.y.max(1.0)).clamp(0.0, 1.0);
-                            let sy = rect.top() + rect.height() * frac;
-                            ui.painter().line_segment(
-                                [egui::pos2(rect.left(), sy), egui::pos2(rect.right(), sy)],
-                                Stroke::new(1.5_f32, p.accent_bright),
-                            );
-                            ui.painter().rect_stroke(
-                                rect,
-                                3.0,
-                                Stroke::new(1.0_f32, p.line),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-
-                        ui.add_space(6.0);
-                        let max_ov = review.session.max_overlap_px();
-                        let mut ov = cur_join.overlap_px;
-                        ui.label(
-                            RichText::new(s.scroll_overlap_px())
-                                .size(CAPTION_SIZE)
-                                .color(p.muted),
-                        );
-                        ui.add(egui::Slider::new(&mut ov, 0..=max_ov.max(1)).suffix(" px"));
-                        ui.horizontal(|ui| {
-                            for (lbl, delta) in [("-10", -10i32), ("-1", -1), ("+1", 1), ("+10", 10)] {
-                                if ui.small_button(lbl).clicked() {
-                                    ov = (ov as i32 + delta).clamp(0, max_ov as i32) as u32;
-                                }
-                            }
-                            if ui.small_button(s.scroll_reset_auto()).clicked() {
-                                review.session.reset_seam_overlap(active);
-                                ov = review.session.joins[active].overlap_px;
-                            }
-                        });
-                        if ov != review.session.joins[active].overlap_px {
-                            review.session.set_seam_overlap(active, ov);
-                        }
-
-                        ui.add_space(6.0);
-                        let drop_label = s.scroll_drop_frame(active + 2);
-                        if compact_btn(
-                            ui,
-                            Some(UiIcon::Delete),
-                            Some(&drop_label),
-                            &drop_label,
-                            !exporting && review.session.frames.len() > 1,
-                            BtnKind::Subtle,
-                            p,
-                        )
-                        .clicked()
-                        {
-                            review.session.remove_frame(active + 1);
-                            review.active_seam =
-                                active.min(review.session.joins.len().saturating_sub(1));
-                        }
-                    }
-
-                    if let Some(err) = &review.error {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(err).size(CAPTION_SIZE).color(p.err));
-                    }
-
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
+                    // Primary full-width action stack — clean, zero horizontal overflow
                     if exceeds {
                         let split_lbl = s.scroll_save_split(split_parts);
-                        if compact_btn(
-                            ui,
-                            Some(UiIcon::Save),
-                            Some(&split_lbl),
-                            &split_lbl,
-                            !exporting,
-                            BtnKind::SolidAccent,
-                            p,
-                        )
-                        .clicked()
+                        if full_action_btn(ui, UiIcon::Save, &split_lbl, !exporting, true).clicked()
                         {
                             do_save_split = true;
                         }
                     } else {
-                        if compact_btn(
+                        if full_action_btn(
                             ui,
-                            Some(UiIcon::Editor),
-                            Some(s.scroll_open_editor()),
+                            UiIcon::Editor,
                             s.scroll_open_editor(),
                             !exporting,
-                            BtnKind::SolidAccent,
-                            p,
+                            true,
                         )
                         .clicked()
                         {
                             do_open_editor = true;
                         }
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if compact_btn(
+                        if full_action_btn(
+                            ui,
+                            UiIcon::Save,
+                            s.scroll_save_single(),
+                            !exporting,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            do_save_single = true;
+                        }
+                        if split_parts > 1 {
+                            ui.add_space(6.0);
+                            let split_lbl = s.scroll_save_split(split_parts);
+                            if full_action_btn(ui, UiIcon::SaveCopy, &split_lbl, !exporting, false)
+                                .clicked()
+                            {
+                                do_save_split = true;
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    if full_action_btn(ui, UiIcon::Clear, s.scroll_discard(), !exporting, false)
+                        .clicked()
+                    {
+                        do_discard = true;
+                    }
+
+                    if let Some(err) = &review.error {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(CAPTION_SIZE).color(p.err))
+                                .wrap(),
+                        );
+                    }
+
+                    // Optional manual fine-tune disclosure (collapsed by default when auto-stitch is clean)
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let arrow = if review.show_adjustments { "▾" } else { "▸" };
+                    let toggle_lbl = format!("{arrow}  {}", s.scroll_adjust_toggle());
+                    let (t_rect, t_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 26.0),
+                        egui::Sense::click(),
+                    );
+                    if t_resp.hovered() {
+                        ui.painter().rect_filled(t_rect, RADIUS_SM, p.hover);
+                    }
+                    ui.painter().text(
+                        egui::pos2(t_rect.left() + 6.0, t_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        toggle_lbl,
+                        egui::FontId::proportional(LABEL_SIZE),
+                        p.text,
+                    );
+                    if t_resp.clicked() {
+                        review.show_adjustments = !review.show_adjustments;
+                        ctx.request_repaint();
+                    }
+
+                    if review.show_adjustments {
+                        ui.add_space(8.0);
+                        // Sticky header & footer trim controls
+                        let max_top = review.session.max_sticky_top();
+                        let mut top_val = review.session.sticky_top_px;
+                        ui.label(
+                            RichText::new(s.scroll_sticky_header())
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                        ui.add_enabled(
+                            max_top > 0,
+                            egui::Slider::new(&mut top_val, 0..=max_top.max(1)).suffix(" px"),
+                        );
+                        if top_val != review.session.sticky_top_px {
+                            review.session.set_sticky_top(top_val);
+                            ctx.request_repaint();
+                        }
+
+                        ui.add_space(6.0);
+                        let max_bot = review.session.max_sticky_bottom();
+                        let mut bot_val = review.session.sticky_bottom_px;
+                        ui.label(
+                            RichText::new(s.scroll_sticky_footer())
+                                .size(CAPTION_SIZE)
+                                .color(p.muted),
+                        );
+                        ui.add_enabled(
+                            max_bot > 0,
+                            egui::Slider::new(&mut bot_val, 0..=max_bot.max(1)).suffix(" px"),
+                        );
+                        if bot_val != review.session.sticky_bottom_px {
+                            review.session.set_sticky_bottom(bot_val);
+                            ctx.request_repaint();
+                        }
+
+                        // Seam & duplicate-row fine tuning
+                        if !review.session.joins.is_empty() {
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(s.scroll_seam_section())
+                                    .size(LABEL_SIZE)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            let join_count = review.session.joins.len();
+                            let active = review.active_seam.min(join_count - 1);
+                            review.active_seam = active;
+                            let cur_join = review.session.joins[active];
+
+                            // Properly aligned seam switcher: fixed prev/next buttons + centered label
+                            let row_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row_w, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add_enabled(
+                                            active > 0,
+                                            egui::Button::new("◀")
+                                                .min_size(egui::vec2(26.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        review.active_seam = active.saturating_sub(1);
+                                        ctx.request_repaint();
+                                    }
+                                    let mid_w = (row_w - 64.0).max(80.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(mid_w, 24.0),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(s.scroll_seam_label(
+                                                        active + 1,
+                                                        join_count,
+                                                        cur_join.confidence,
+                                                    ))
+                                                    .size(CAPTION_SIZE)
+                                                    .color(if cur_join.confidence < 0.75 {
+                                                        Color32::from_rgb(240, 175, 45)
+                                                    } else {
+                                                        p.text
+                                                    }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            active + 1 < join_count,
+                                            egui::Button::new("▶")
+                                                .min_size(egui::vec2(26.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        review.active_seam = (active + 1).min(join_count - 1);
+                                        ctx.request_repaint();
+                                    }
+                                },
+                            );
+
+                            if cur_join.confidence < 0.75 {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(s.scroll_low_confidence_hint())
+                                            .size(CAPTION_SIZE)
+                                            .color(Color32::from_rgb(240, 175, 45)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+
+                            // Undistorted zoomed seam close-up strip
+                            review.ensure_seam_closeup(&ctx);
+                            if let Some((_, _, seam_frac, tex)) = &review.seam_closeup {
+                                ui.add_space(6.0);
+                                let tex_sz = tex.size_vec2().max(egui::vec2(1.0, 1.0));
+                                let avail_w = ui.available_width().max(120.0);
+                                let aspect = (tex_sz.y / tex_sz.x).clamp(0.25, 0.85);
+                                let draw_h = (avail_w * aspect).clamp(64.0, 140.0);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(avail_w, draw_h),
+                                    egui::Sense::hover(),
+                                );
+                                egui::Image::new(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    rect.size(),
+                                ))
+                                .paint_at(ui, rect);
+                                let sy = rect.top() + rect.height() * seam_frac.clamp(0.0, 1.0);
+                                ui.painter().line_segment(
+                                    [egui::pos2(rect.left(), sy), egui::pos2(rect.right(), sy)],
+                                    Stroke::new(1.5_f32, p.accent_bright),
+                                );
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    3.0,
+                                    Stroke::new(1.0_f32, p.line),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            let max_ov = review.session.max_overlap_px();
+                            let mut ov = cur_join.overlap_px;
+                            ui.label(
+                                RichText::new(s.scroll_overlap_px())
+                                    .size(CAPTION_SIZE)
+                                    .color(p.muted),
+                            );
+                            ui.add_enabled(
+                                max_ov > 0,
+                                egui::Slider::new(&mut ov, 0..=max_ov.max(1)).suffix(" px"),
+                            );
+                            ui.add_space(4.0);
+                            // Evenly divided 4-button nudge row — never overflows sidebar width
+                            let nudge_w = ((ui.available_width() - 18.0) / 4.0).max(40.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (lbl, delta) in [("-10", -10i32), ("-1", -1), ("+1", 1), ("+10", 10)]
+                                {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl).size(CAPTION_SIZE),
+                                            )
+                                            .min_size(egui::vec2(nudge_w, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ov = (ov as i32 + delta).clamp(0, max_ov as i32) as u32;
+                                    }
+                                }
+                            });
+                            if ov != review.session.joins[active].overlap_px {
+                                review.session.set_seam_overlap(active, ov);
+                                ctx.request_repaint();
+                            }
+
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.scroll_reset_auto()).size(CAPTION_SIZE),
+                                    )
+                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+                                )
+                                .clicked()
+                            {
+                                review.session.reset_seam_overlap(active);
+                                ctx.request_repaint();
+                            }
+
+                            ui.add_space(6.0);
+                            let drop_label = s.scroll_drop_frame(active + 2);
+                            if full_action_btn(
                                 ui,
-                                Some(UiIcon::Save),
-                                Some(s.scroll_save_single()),
-                                s.scroll_save_single(),
-                                !exporting,
-                                BtnKind::Subtle,
-                                p,
+                                UiIcon::Delete,
+                                &drop_label,
+                                !exporting && review.session.frames.len() > 1,
+                                false,
                             )
                             .clicked()
                             {
-                                do_save_single = true;
+                                review.session.remove_frame(active + 1);
+                                review.active_seam =
+                                    active.min(review.session.joins.len().saturating_sub(1));
+                                ctx.request_repaint();
                             }
-                            if split_parts > 1 {
-                                let split_lbl = s.scroll_save_split(split_parts);
-                                if compact_btn(
-                                    ui,
-                                    Some(UiIcon::SaveCopy),
-                                    Some(&split_lbl),
-                                    &split_lbl,
-                                    !exporting,
-                                    BtnKind::Subtle,
-                                    p,
-                                )
-                                .clicked()
-                                {
-                                    do_save_split = true;
-                                }
-                            }
-                        });
-                    }
-
-                    ui.add_space(8.0);
-                    if compact_btn(
-                        ui,
-                        Some(UiIcon::Clear),
-                        Some(s.scroll_discard()),
-                        s.scroll_discard(),
-                        !exporting,
-                        BtnKind::Subtle,
-                        p,
-                    )
-                    .clicked()
-                    {
-                        do_discard = true;
+                        }
                     }
                 });
         });
 
-    // Main scrollable tiled stitched preview with clickable seam lines
+    // Main scrollable tiled stitched preview — mathematically centered with zero scrollbar shift
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(Margin::same(14)))
         .show_inside(ui, |ui| {
-            let avail_w = (ui.available_width() - 24.0).max(160.0);
-            let display_w = (width as f32).min(avail_w);
-            let scale = display_w / width.max(1) as f32;
             egui::ScrollArea::vertical()
                 .id_salt("scroll_review_canvas")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let total_display_h = total_h as f32 * scale;
-                    let pad_x = ((ui.available_width() - display_w) * 0.5).max(0.0);
-                    ui.horizontal(|ui| {
-                        if pad_x > 0.0 {
-                            ui.add_space(pad_x);
-                        }
-                        let (stage_rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(display_w, total_display_h.max(1.0)),
-                            egui::Sense::click(),
+                    let inner_w = ui.available_width().max(160.0);
+                    let avail_w = (inner_w - 16.0).max(120.0);
+                    let display_w = (width as f32).min(avail_w);
+                    let scale = display_w / width.max(1) as f32;
+                    let total_display_h = (total_h as f32 * scale).max(1.0);
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(inner_w, total_display_h),
+                        egui::Sense::hover(),
+                    );
+                    let stage_left = (row_rect.center().x - display_w * 0.5).floor();
+                    let stage_rect = Rect::from_min_size(
+                        egui::pos2(stage_left, row_rect.top()),
+                        egui::vec2(display_w, total_display_h),
+                    );
+                    let resp = ui.interact(
+                        stage_rect,
+                        ui.id().with("scroll_review_stage"),
+                        egui::Sense::click(),
+                    );
+
+                    for (y0, y1, tex) in &review.tile_textures {
+                        let r = Rect::from_min_max(
+                            egui::pos2(stage_rect.left(), stage_rect.top() + *y0 as f32 * scale),
+                            egui::pos2(stage_rect.right(), stage_rect.top() + *y1 as f32 * scale),
                         );
-                        for (y0, y1, tex) in &review.tile_textures {
-                            let r = Rect::from_min_max(
-                                egui::pos2(stage_rect.left(), stage_rect.top() + *y0 as f32 * scale),
-                                egui::pos2(stage_rect.right(), stage_rect.top() + *y1 as f32 * scale),
-                            );
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), r.size()))
-                                .paint_at(ui, r);
-                        }
-                        // Draw seam lines and badges
+                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), r.size()))
+                            .paint_at(ui, r);
+                    }
+                    ui.painter().rect_stroke(
+                        stage_rect,
+                        0.0,
+                        Stroke::new(1.0_f32, p.line),
+                        egui::StrokeKind::Outside,
+                    );
+
+                    // Only overlay seam guides when the user expands manual adjustments (or low confidence opened it)
+                    if review.show_adjustments {
                         for (idx, &seam_y) in seams.iter().enumerate() {
                             let y_screen = stage_rect.top() + seam_y as f32 * scale;
                             let is_active = idx == review.active_seam;
@@ -3747,8 +4079,10 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                                 ],
                                 Stroke::new(if is_active { 2.0_f32 } else { 1.0_f32 }, col),
                             );
+                            let badge_y = (y_screen - 9.0)
+                                .clamp(stage_rect.top() + 2.0, (stage_rect.bottom() - 20.0).max(stage_rect.top() + 2.0));
                             let badge = Rect::from_min_size(
-                                egui::pos2(stage_rect.left() + 6.0, y_screen - 9.0),
+                                egui::pos2(stage_rect.left() + 6.0, badge_y),
                                 egui::vec2(28.0, 18.0),
                             );
                             ui.painter().rect_filled(badge, 4.0, col);
@@ -3770,9 +4104,10 @@ fn render_scroll_review(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &String
                                     .total_cmp(&((*b.1 as f32 - doc_y).abs()))
                             }) {
                                 review.active_seam = nearest;
+                                ctx.request_repaint();
                             }
                         }
-                    });
+                    }
                 });
         });
 

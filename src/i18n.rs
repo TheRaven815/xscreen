@@ -1419,25 +1419,43 @@ impl Strings {
             Lang::Tr => format!("{frames} kare · {w}×{h} px · {used_mb:.0}/{limit_mb:.0} MB"),
         }
     }
+    pub fn scroll_hud_move(&self) -> &'static str {
+        self.pick("Drag to move the window", "Pencereyi taşımak için sürükleyin")
+    }
     pub fn scroll_hud_hint(&self) -> &'static str {
         self.pick(
-            "Scroll the page slowly — frames stitch automatically.",
-            "Sayfayı yavaşça kaydırın — kareler otomatik eklenir.",
+            "Scroll manually — frames stitch automatically.",
+            "Elle kaydırın — kareler otomatik birleştirilir.",
         )
     }
-    pub fn scroll_auto_label(&self) -> &'static str {
-        self.pick("Auto", "Otomatik")
+    pub fn scroll_auto_scrolling_hint(&self) -> &'static str {
+        self.pick(
+            "Move the mouse to pause scrolling. Esc cancels the capture.",
+            "Duraklatmak için fareyi oynatın. Esc çekimi iptal eder.",
+        )
+    }
+    pub fn scroll_auto_no_movement(&self) -> &'static str {
+        self.pick(
+            "No movement detected. Click the page and scroll manually.",
+            "Sayfa kaymadı. Sayfaya tıklayıp elle kaydırın.",
+        )
+    }
+    pub fn scroll_auto_start(&self) -> &'static str {
+        self.pick("Auto-scroll", "Otomatik kaydır")
+    }
+    pub fn scroll_auto_pause(&self) -> &'static str {
+        self.pick("Pause", "Duraklat")
     }
     pub fn scroll_add_frame(&self) -> &'static str {
-        self.pick("Add frame", "Kare ekle")
+        self.pick("+ Frame", "+ Kare")
     }
     pub fn scroll_finish(&self) -> &'static str {
-        self.pick("Finish & review", "Bitir ve incele")
+        self.pick("Finish", "Bitir")
     }
     pub fn scroll_limit_memory(&self) -> &'static str {
         self.pick(
-            "Capture memory limit reached — finish and review or split-save.",
-            "Yakalama bellek sınırına ulaşıldı — bitirip inceleyin veya bölerek kaydedin.",
+            "Memory limit reached. Select Finish to review and save.",
+            "Bellek sınırına ulaşıldı. İncelemek ve kaydetmek için Bitir’e basın.",
         )
     }
     pub fn scroll_limit_output(&self) -> &'static str {
@@ -1518,6 +1536,21 @@ impl Strings {
         self.pick(
             "Low match confidence — check seam preview for duplicated or missing lines.",
             "Düşük eşleşme güveni — yinelenen veya eksik satırlar için ek yerini kontrol edin.",
+        )
+    }
+    pub fn scroll_review_auto_ok(&self) -> &'static str {
+        self.pick("Auto-stitched cleanly", "Otomatik birleştirildi")
+    }
+    pub fn scroll_review_needs_check(&self) -> &'static str {
+        self.pick(
+            "Some seams had low confidence — review below",
+            "Bazı ek yerlerinde düşük güven — aşağıdan kontrol edin",
+        )
+    }
+    pub fn scroll_adjust_toggle(&self) -> &'static str {
+        self.pick(
+            "Fine-tune seams & sticky bars",
+            "Ek yerlerini ve sabit çubukları ayarla",
         )
     }
 }
