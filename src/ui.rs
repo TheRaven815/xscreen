@@ -5388,6 +5388,13 @@ fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) 
                                     p.accent_bright
                                 }),
                         );
+                    } else if app.studio.editor.text_at.is_some() {
+                        ui.label(
+                            RichText::new(Tool::Text.label_i18n(s))
+                                .size(LABEL_SIZE)
+                                .strong()
+                                .color(p.accent_bright),
+                        );
                     } else {
                         let label = if app.studio.editor.tool == Tool::Blur && compact_row2 {
                             app.studio.editor.blur.label_i18n(s)
@@ -5405,7 +5412,10 @@ fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) 
                     bar_divider(ui, 22.0, p);
 
                     // Determine which contextual controls apply
-                    let show_color = if sel_count > 1 {
+                    let editing_live_text = app.studio.editor.text_at.is_some();
+                    let show_color = if editing_live_text {
+                        true
+                    } else if sel_count > 1 {
                         !all_locked
                             && sel_indices
                                 .iter()
@@ -5416,7 +5426,9 @@ fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) 
                             None => !matches!(app.studio.editor.tool, Tool::Select | Tool::Blur),
                         }
                     };
-                    let show_width = if sel_count > 1 {
+                    let show_width = if editing_live_text {
+                        true
+                    } else if sel_count > 1 {
                         false
                     } else {
                         match &sel_shape {
@@ -5433,25 +5445,32 @@ fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) 
                             ),
                         }
                     };
-                    let is_text_ctx = match &sel_shape {
-                        Some(Shape::Text { .. }) => true,
-                        Some(_) => false,
-                        None => app.studio.editor.tool == Tool::Text,
+                    let is_text_ctx = if editing_live_text {
+                        true
+                    } else {
+                        match &sel_shape {
+                            Some(Shape::Text { .. }) => true,
+                            Some(_) => false,
+                            None => app.studio.editor.tool == Tool::Text,
+                        }
                     };
-                    let show_fill = match &sel_shape {
-                        Some(sh) => !all_locked && sh.filled().is_some(),
-                        None => sel_count == 0 && app.studio.editor.tool.is_shape(),
-                    };
-                    let show_blur = match &sel_shape {
-                        Some(Shape::Blur { .. }) => !all_locked,
-                        Some(_) => false,
-                        None => sel_count == 0 && app.studio.editor.tool == Tool::Blur,
-                    };
-                    let show_number = match &sel_shape {
-                        Some(Shape::Number { .. }) => !all_locked,
-                        Some(_) => false,
-                        None => sel_count == 0 && app.studio.editor.tool == Tool::Number,
-                    };
+                    let show_fill = !editing_live_text
+                        && match &sel_shape {
+                            Some(sh) => !all_locked && sh.filled().is_some(),
+                            None => sel_count == 0 && app.studio.editor.tool.is_shape(),
+                        };
+                    let show_blur = !editing_live_text
+                        && match &sel_shape {
+                            Some(Shape::Blur { .. }) => !all_locked,
+                            Some(_) => false,
+                            None => sel_count == 0 && app.studio.editor.tool == Tool::Blur,
+                        };
+                    let show_number = !editing_live_text
+                        && match &sel_shape {
+                            Some(Shape::Number { .. }) => !all_locked,
+                            Some(_) => false,
+                            None => sel_count == 0 && app.studio.editor.tool == Tool::Number,
+                        };
 
                     if show_color {
                         // Full color popover button + quick swatches
@@ -5519,10 +5538,11 @@ fn editor_properties(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) 
                             ui.label(RichText::new(size_lbl).size(CAPTION_SIZE).color(p.muted));
                         }
                         let mut w = app.studio.editor.width;
+                        let width_range = if is_text_ctx { 1.6..=48.0 } else { 1.0..=24.0 };
                         let sl = compact_slider(
                             ui,
                             &mut w,
-                            1.0..=24.0,
+                            width_range,
                             if compact_row2 { 64.0 } else { 88.0 },
                             size_lbl,
                             p,
@@ -6190,6 +6210,15 @@ fn editor_pointer(
                 }
             }
         } else {
+            let over_text_input = app.studio.editor.text_at.is_some()
+                && ctx
+                    .data_mut(|d| {
+                        d.get_temp::<studio::LiveTextHitAreas>(egui::Id::new(
+                            "studio_text_edit_rect",
+                        ))
+                    })
+                    .is_some_and(|hit| hit.contains(pos));
+
             // Right-click anywhere on an annotation immediately selects it and switches to Select!
             let hovered_shape = if secondary_clicked
                 || (app.studio.editor.tool == Tool::Select && app.studio.shape_drag.is_none())
@@ -6198,11 +6227,15 @@ fn editor_pointer(
             } else {
                 None
             };
-            if secondary_clicked && let Some(hit_idx) = hovered_shape {
-                app.studio.editor.commit_text();
-                app.studio.editor.select_tool(Tool::Select);
-                if !app.studio.editor.is_selected(hit_idx) {
-                    app.studio.editor.select_shape_index(Some(hit_idx));
+            if secondary_clicked && !over_text_input {
+                if let Some(hit_idx) = hovered_shape {
+                    app.studio.editor.commit_text();
+                    app.studio.editor.select_tool(Tool::Select);
+                    if !app.studio.editor.is_selected(hit_idx) {
+                        app.studio.editor.select_shape_index(Some(hit_idx));
+                    }
+                } else if app.studio.editor.text_at.is_some() {
+                    app.studio.editor.commit_text();
                 }
             }
 
@@ -6218,7 +6251,9 @@ fn editor_pointer(
             };
 
             // Cursor feedback
-            if let Some(sh_h) = hovered_shape_handle {
+            if app.studio.editor.text_at.is_some() && !over_text_input {
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+            } else if let Some(sh_h) = hovered_shape_handle {
                 ctx.set_cursor_icon(studio::cursor_for_shape_handle(sh_h));
             } else if app.studio.editor.tool == Tool::Select {
                 if let Some(h) = hovered_shape {
@@ -6243,15 +6278,6 @@ fn editor_pointer(
             }
 
             // Primary press interaction (only if not clicking inside active TextEdit or its move handle/border)
-            let over_text_input = app.studio.editor.text_at.is_some()
-                && ctx
-                    .data_mut(|d| {
-                        d.get_temp::<studio::LiveTextHitAreas>(egui::Id::new(
-                            "studio_text_edit_rect",
-                        ))
-                    })
-                    .is_some_and(|hit| hit.contains(pos));
-
             if primary_pressed && !over_text_input {
                 app.studio.shape_drag = if let Some(handle) = hovered_shape_handle {
                     ShapeDrag::handle(&mut app.studio.editor, handle, pt)
@@ -6625,7 +6651,7 @@ fn editor_live_text(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings,
             } else {
                 let out = studio::live_text_input(
                     ctx,
-                    egui::Id::new("studio_text_edit"),
+                    egui::Id::new(("studio_text_edit", app.studio.editor.text_session_id)),
                     screen_pt,
                     canvas_rect,
                     zoom,
@@ -6661,12 +6687,7 @@ fn editor_live_text(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings,
                 ctx.data_mut(|d| {
                     d.insert_temp(egui::Id::new("studio_text_edit_rect"), out.hit_areas)
                 });
-                if app.studio.editor.text_at.is_some()
-                    && !out.dragging
-                    && !egui::Popup::is_any_open(ctx)
-                {
-                    out.response.request_focus();
-                }
+                out.ensure_focus(ctx, app.studio.editor.text_at.is_some());
             }
         }
     } else {

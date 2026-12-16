@@ -230,7 +230,7 @@ With [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`) installed:
 
 ```powershell
 ./.github/scripts/build-installer.ps1 `
-    -Version 0.3.2 `
+    -Version 0.3.3 `
     -SourceExe target/x86_64-pc-windows-msvc/release/xscreen.exe
 ```
 
@@ -243,8 +243,8 @@ Optional [Windows smoke tests](tests/) interact with the desktop and clipboard; 
 Push a stable version tag (`vMAJOR.MINOR.PATCH`) on a commit containing the [release workflow](.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.3.2 -m "xscreen v0.3.2"
-git push origin v0.3.2
+git tag -a v0.3.3 -m "xscreen v0.3.3"
+git push origin v0.3.3
 ```
 
 GitHub Actions stamps the tag version into the binary, runs tests, builds the Inno Setup installer, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, `xscreen-windows-x64-setup.exe`, and `SHA256SUMS.txt`. Track runs in the [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).

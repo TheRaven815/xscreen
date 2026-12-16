@@ -337,7 +337,7 @@ impl Shape {
             | Self::Triangle { width, .. }
             | Self::Pen { width, .. }
             | Self::Marker { width, .. } => Some(*width),
-            Self::Text { size, .. } => Some((*size / 5.0).clamp(1.5, 24.0)),
+            Self::Text { size, .. } => Some((*size / 5.0).clamp(1.6, 64.0)),
             Self::Number { .. } | Self::Blur { .. } => None,
         }
     }
@@ -890,6 +890,7 @@ pub struct Editor {
     pub text_at: Option<(i32, i32)>,
     text_anchor_y: Option<i32>,
     pub editing_text_index: Option<usize>,
+    pub text_session_id: u64,
     pub custom: [Option<Rgba>; 8],
     pub custom_open: bool,
     prop_coalesce_key: Option<Vec<usize>>,
@@ -923,6 +924,7 @@ impl Default for Editor {
             text_at: None,
             text_anchor_y: None,
             editing_text_index: None,
+            text_session_id: 0,
             custom: [None; 8],
             custom_open: false,
             prop_coalesce_key: None,
@@ -1094,6 +1096,9 @@ impl Editor {
     }
 
     pub fn active_color(&self) -> Rgba {
+        if self.text_at.is_some() {
+            return self.color;
+        }
         if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i))
             && let Some(c) = shape.color()
         {
@@ -1534,6 +1539,10 @@ impl Editor {
     }
 
     pub fn apply_color(&mut self, color: Rgba) {
+        if self.text_at.is_some() {
+            self.color = color;
+            return;
+        }
         let targets: Vec<usize> = self
             .unlocked_selected_indices()
             .into_iter()
@@ -1629,7 +1638,7 @@ impl Editor {
     }
 
     pub fn text_size(&self) -> f32 {
-        (self.width * 5.0).clamp(8.0, 400.0)
+        (self.width * 5.0).clamp(8.0, 320.0)
     }
 
     #[cfg(test)]
@@ -1639,6 +1648,7 @@ impl Editor {
         self.text_anchor_y = None;
         self.text_at = Some(at);
         self.text.clear();
+        self.text_session_id = self.text_session_id.wrapping_add(1);
     }
 
     /// Start a new text annotation whose left-middle point is aligned with `click`.
@@ -1648,6 +1658,7 @@ impl Editor {
         self.text_anchor_y = Some(click.1);
         self.text_at = Some(text_layout.left_middle_origin(click, self.text_size()));
         self.text.clear();
+        self.text_session_id = self.text_session_id.wrapping_add(1);
     }
 
     /// Keep a new text annotation vertically centered on its click point if font size changes.
@@ -1694,11 +1705,12 @@ impl Editor {
         }) = self.shapes.get(idx).cloned()
         {
             self.color = color;
-            self.width = (size / 5.0).clamp(1.6, 48.0);
+            self.width = (size / 5.0).clamp(1.6, 64.0);
             self.text = text.to_string();
             self.text_anchor_y = None;
             self.text_at = Some(at);
             self.editing_text_index = Some(idx);
+            self.text_session_id = self.text_session_id.wrapping_add(1);
             self.clear_selection();
         }
     }
@@ -2864,18 +2876,41 @@ pub fn resize_shape_from_origin_opts(
                 }
             }
         }
-        Shape::Text { at, size, .. } => {
+        Shape::Text { .. } => {
             if let Some(orig_r) = text_layout.bounds(origin) {
                 let (na, nb) = resize_region_by_handle(orig_r, handle, dx, dy);
+                let ow = (orig_r.width as f32).max(8.0);
                 let oh = (orig_r.height as f32).max(8.0);
+                let nw = (nb.0 - na.0).max(10) as f32;
                 let nh = (nb.1 - na.1).max(10) as f32;
-                let ratio = (nh / oh).clamp(0.25, 6.0);
-                *size = (*size * ratio).clamp(8.0, 320.0);
-                if matches!(handle, ShapeHandle::TopLeft | ShapeHandle::BottomLeft) {
-                    at.0 += na.0 - orig_r.x;
+                let rx = nw / ow;
+                let ry = nh / oh;
+                let raw_ratio = if (rx - 1.0).abs() > (ry - 1.0).abs() {
+                    rx
+                } else {
+                    ry
+                };
+                let ratio = raw_ratio.clamp(0.25, 6.0);
+                if let Shape::Text { size, .. } = &mut out {
+                    *size = (*size * ratio).clamp(8.0, 320.0);
                 }
-                if matches!(handle, ShapeHandle::TopLeft | ShapeHandle::TopRight) {
-                    at.1 += na.1 - orig_r.y;
+                let anchor_right = matches!(handle, ShapeHandle::TopLeft | ShapeHandle::BottomLeft);
+                let anchor_bottom = matches!(handle, ShapeHandle::TopLeft | ShapeHandle::TopRight);
+                if (anchor_right || anchor_bottom)
+                    && let Some(new_r) = text_layout.bounds(&out)
+                {
+                    let orig_right = orig_r.x + orig_r.width as i32;
+                    let orig_bottom = orig_r.y + orig_r.height as i32;
+                    let new_right = new_r.x + new_r.width as i32;
+                    let new_bottom = new_r.y + new_r.height as i32;
+                    if let Shape::Text { at, .. } = &mut out {
+                        if anchor_right {
+                            at.0 += orig_right - new_right;
+                        }
+                        if anchor_bottom {
+                            at.1 += orig_bottom - new_bottom;
+                        }
+                    }
                 }
             }
         }
@@ -4934,6 +4969,63 @@ mod tests {
         assert_eq!(
             max_alpha, MARKER_ALPHA,
             "self-overlapping tiny marker stroke must never exceed MARKER_ALPHA"
+        );
+    }
+
+    #[test]
+    fn active_text_color_ignores_marker_tool_and_corner_resize_pins_opposite_corner() {
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let layout = TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let mut ed = Editor::default();
+        ed.begin_text((100, 120));
+        ed.text = "Merhaba\nDünya".into();
+        ed.color = Rgba::rgb(255, 40, 40);
+        ed.commit_text();
+
+        // Switch to Marker tool, then re-open existing text for editing.
+        ed.select_tool(Tool::Marker);
+        let marker_before = ed.marker_color;
+        ed.begin_edit_existing_text(0);
+        assert_eq!(ed.active_color(), Rgba::rgb(255, 40, 40));
+        let next_color = Rgba::rgb(30, 160, 255);
+        ed.apply_color(next_color);
+        assert_eq!(ed.marker_color, marker_before);
+        assert_eq!(ed.active_color(), next_color);
+        ed.commit_text();
+        assert_eq!(ed.shapes[0].color(), Some(next_color));
+
+        // Corner resize from BottomLeft horizontally must scale font and pin the right edge.
+        let origin = ed.shapes[0].clone();
+        let orig_r = layout.bounds(&origin).expect("orig text bounds");
+        let orig_right = orig_r.x + orig_r.width as i32;
+        let orig_top = orig_r.y;
+        let resized = resize_shape_from_origin_opts(
+            &origin,
+            ShapeHandle::BottomLeft,
+            (orig_r.x, orig_r.y + orig_r.height as i32),
+            (orig_r.x - 40, orig_r.y + orig_r.height as i32),
+            layout,
+            false,
+        );
+        let new_r = layout.bounds(&resized).expect("resized text bounds");
+        let new_right = new_r.x + new_r.width as i32;
+        assert!(
+            new_r.width > orig_r.width && new_r.height > orig_r.height,
+            "horizontal drag on BottomLeft should scale text up"
+        );
+        assert!(
+            (new_right - orig_right).abs() <= 2,
+            "right edge must stay pinned ({new_right} vs {orig_right})"
+        );
+        assert!(
+            (new_r.y - orig_top).abs() <= 2,
+            "top edge must stay pinned ({} vs {orig_top})",
+            new_r.y
         );
     }
 

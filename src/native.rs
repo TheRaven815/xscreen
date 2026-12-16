@@ -54,7 +54,19 @@ fn find_own_window(title: &str) -> Result<HWND> {
     }
 }
 
-pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f32) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCursor {
+    Default,
+    Crosshair,
+    TextPinpoint,
+}
+
+pub fn fit_overlay(
+    title: &str,
+    bounds: Region,
+    cursor: OverlayCursor,
+    scale: f32,
+) -> Result<()> {
     let hwnd = find_own_window(title)?;
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -81,10 +93,10 @@ pub fn fit_overlay(title: &str, bounds: Region, precision_cursor: bool, scale: f
                 SWP_NOACTIVATE,
             )?;
         }
-        let hcur_bits = if precision_cursor {
-            precision_hcursor_bits(scale)
-        } else {
-            0
+        let hcur_bits = match cursor {
+            OverlayCursor::Default => 0,
+            OverlayCursor::Crosshair => precision_hcursor_bits(scale),
+            OverlayCursor::TextPinpoint => text_pinpoint_hcursor_bits(scale),
         };
         let _ = SetWindowSubclass(hwnd, Some(overlay_subclass_proc), 1, hcur_bits);
         if hcur_bits != 0
@@ -230,6 +242,33 @@ pub(crate) fn precision_crosshair_bgra(scale: f32) -> (u32, u32, Vec<u8>) {
     (dim as u32, c as u32, bgra)
 }
 
+/// Generate a minimal, mathematically centered pinpoint cursor (`(dim, center, bgra)`)
+/// for Text placement mode, where the live canvas renders the exact font-height I-beam.
+pub(crate) fn text_pinpoint_bgra(scale: f32) -> (u32, u32, Vec<u8>) {
+    let dim: i32 = if scale <= 1.15 {
+        9
+    } else if scale <= 1.65 {
+        11
+    } else {
+        15
+    };
+    let c = dim / 2;
+    let mut bgra = vec![0u8; (dim * dim * 4) as usize];
+    let mut put = |x: i32, y: i32, px: [u8; 4]| {
+        if x >= 0 && x < dim && y >= 0 && y < dim {
+            let i = ((y * dim + x) * 4) as usize;
+            bgra[i..i + 4].copy_from_slice(&px);
+        }
+    };
+    let halo = [22, 18, 15, 220];
+    let core = [255, 255, 255, 252];
+    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        put(c + dx, c + dy, halo);
+    }
+    put(c, c, core);
+    (dim as u32, c as u32, bgra)
+}
+
 fn precision_hcursor_bits(scale: f32) -> usize {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Vec<(u32, usize)>>> = OnceLock::new();
@@ -248,6 +287,33 @@ fn precision_hcursor_bits(scale: f32) -> usize {
     }
 
     let (dim, hotspot, bgra) = precision_crosshair_bgra(scale);
+    let created = unsafe { create_alpha_cursor(dim, hotspot, &bgra) }.unwrap_or(0);
+    if created != 0
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.push((bucket, created));
+    }
+    created
+}
+
+fn text_pinpoint_hcursor_bits(scale: f32) -> usize {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(u32, usize)>>> = OnceLock::new();
+    let bucket = if scale <= 1.15 {
+        100
+    } else if scale <= 1.65 {
+        150
+    } else {
+        200
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&(_, bits)) = guard.iter().find(|&&(b, _)| b == bucket)
+    {
+        return bits;
+    }
+
+    let (dim, hotspot, bgra) = text_pinpoint_bgra(scale);
     let created = unsafe { create_alpha_cursor(dim, hotspot, &bgra) }.unwrap_or(0);
     if created != 0
         && let Ok(mut guard) = cache.lock()
@@ -3252,6 +3318,23 @@ mod tests {
             // Symmetric arms in all 4 directions
             assert_eq!(px(c + 8, c), px(c - 8, c));
             assert_eq!(px(c, c + 8), px(c, c - 8));
+        }
+    }
+
+    #[test]
+    fn text_pinpoint_cursor_is_odd_and_centered_across_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (dim, c, bgra) = text_pinpoint_bgra(scale);
+            assert_eq!(dim % 2, 1);
+            assert_eq!(c, dim / 2);
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * dim + x) * 4) as usize;
+                bgra[i..i + 4].try_into().unwrap()
+            };
+            assert!(px(c, c)[3] >= 240);
+            assert_eq!(px(c - 1, c), px(c + 1, c));
+            assert_eq!(px(c, c - 1), px(c, c + 1));
+            assert_eq!(px(0, 0)[3], 0);
         }
     }
 

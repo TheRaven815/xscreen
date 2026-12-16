@@ -221,7 +221,7 @@ struct Overlay {
     texture: egui::TextureHandle,
     blurs: crate::blur::Cache,
     shown: bool,
-    fitted_cursor: Option<bool>,
+    fitted_cursor: Option<crate::native::OverlayCursor>,
     applied_theme: Option<bool>,
     hwnd_bits: Option<isize>,
 }
@@ -2815,7 +2815,8 @@ struct CaptureHover {
     cursor: Option<(i32, i32)>,
     handle: Option<Handle>,
     shape_handle: Option<edit::ShapeHandle>,
-    precision: bool,
+    overlay_cursor: crate::native::OverlayCursor,
+    over_existing_text: bool,
 }
 
 struct CaptureBars {
@@ -3211,7 +3212,7 @@ impl App {
             let bounds = &self.overlay[index].bounds;
             let title = format!("xscreen · Display {} · Capture", index + 1);
             let scale = crate::native::monitor_scale(*bounds);
-            let mut want_precision_cursor = false;
+            let mut want_overlay_cursor = crate::native::OverlayCursor::Default;
 
             let display = Display {
                 index,
@@ -3237,7 +3238,7 @@ impl App {
                     .with_window_level(egui::WindowLevel::AlwaysOnTop)
                     .with_visible(false),
                 |viewport_ctx, _| {
-                    want_precision_cursor = self.capture_display(
+                    want_overlay_cursor = self.capture_display(
                         viewport_ctx,
                         display,
                         &input,
@@ -3260,15 +3261,15 @@ impl App {
             {
                 timing.uploaded.get_or_insert_with(Instant::now);
             }
-            if !*shown || *fitted_cursor != Some(want_precision_cursor) {
+            if !*shown || *fitted_cursor != Some(want_overlay_cursor) {
                 if let Err(error) =
-                    crate::native::fit_overlay(&title, *bounds, want_precision_cursor, scale)
+                    crate::native::fit_overlay(&title, *bounds, want_overlay_cursor, scale)
                 {
                     tracing::error!(%error, "overlay placement failed");
                     actions.close = true;
                     self.native.error();
                 } else {
-                    *fitted_cursor = Some(want_precision_cursor);
+                    *fitted_cursor = Some(want_overlay_cursor);
                 }
             }
             if hwnd_bits.is_none() {
@@ -3336,20 +3337,29 @@ impl App {
             ctx.request_repaint();
         } else if let Some(action) = edit_action {
             match action {
-                EditAction::Undo => self.editor.undo(),
-                EditAction::Redo => self.editor.redo(),
+                EditAction::Undo => {
+                    self.editor.commit_text();
+                    self.editor.undo();
+                }
+                EditAction::Redo => {
+                    self.editor.commit_text();
+                    self.editor.redo();
+                }
                 EditAction::DeleteSelected => {
+                    self.editor.commit_text();
                     self.editor.delete_selected();
                 }
                 EditAction::CopySelected => {
                     self.editor.copy_selected();
                 }
                 EditAction::PasteCopied => {
+                    self.editor.commit_text();
                     if self.editor.paste_copied_in(self.selection) {
                         self.editing = true;
                     }
                 }
                 EditAction::SelectAll => {
+                    self.editor.commit_text();
                     if self.editor.select_all() {
                         self.editing = true;
                     }
@@ -3382,7 +3392,7 @@ impl App {
         bars: &CaptureBars,
         native_paste: bool,
         actions: &mut ToolbarActions,
-    ) -> bool {
+    ) -> crate::native::OverlayCursor {
         let index = display.index;
         let bounds = &display.bounds;
         let scale = display.scale;
@@ -3541,8 +3551,7 @@ impl App {
                     *measured = Some((key, tools.response.rect.size()));
                 }
             }
-            if self.editing
-                && let Some(at) = self.editor.text_at
+            if let Some(at) = self.editor.text_at
                 && let Some(center_y) = self.editor.text_vertical_center(text_layout)
                 && bounds.x <= at.0
                 && at.0 < bounds.x + bounds.width as i32
@@ -3562,7 +3571,7 @@ impl App {
                 } else {
                     let out = studio::live_text_input(
                         viewport_ctx,
-                        egui::Id::new(("text", index)),
+                        egui::Id::new(("text", index, self.editor.text_session_id)),
                         pos,
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen.0, screen.1)),
                         1.0 / scale,
@@ -3585,17 +3594,12 @@ impl App {
                         self.editor.translate_active_text(clamped_dx, clamped_dy);
                         viewport_ctx.request_repaint();
                     }
-                    if self.editor.text_at.is_some()
-                        && !out.dragging
-                        && !egui::Popup::is_any_open(viewport_ctx)
-                    {
-                        out.response.request_focus();
-                    }
+                    out.ensure_focus(viewport_ctx, self.editor.text_at.is_some());
                 }
             }
         }
 
-        hover.precision
+        hover.overlay_cursor
     }
 
     fn capture_shortcuts(
@@ -3609,10 +3613,12 @@ impl App {
         if viewport_ctx.input(|i| i.viewport().close_requested()) {
             actions.close = true;
         }
-        if focused && !popup_was_open && viewport_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if focused
+            && !popup_was_open
+            && viewport_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             if self.editor.text_at.is_some() {
                 self.editor.commit_text();
-                self.editing = false;
             } else if self.editor.draft.is_some() {
                 self.editor.cancel_draft();
                 self.editing = false;
@@ -3630,13 +3636,14 @@ impl App {
         if focused
             && !popup_was_open
             && self.editor.text_at.is_none()
-            && viewport_ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            && viewport_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
         {
             if self.editor.selection_count() == 1
                 && let Some(sel_idx) = self.editor.selected
                 && !self.editor.is_locked(sel_idx)
                 && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
             {
+                self.editing = true;
                 self.editor.begin_edit_existing_text(sel_idx);
             } else {
                 actions.copy = true;
@@ -3647,8 +3654,9 @@ impl App {
                 && let Some(sel_idx) = self.editor.selected
                 && !self.editor.is_locked(sel_idx)
                 && matches!(self.editor.shapes.get(sel_idx), Some(Shape::Text { .. }))
-                && viewport_ctx.input(|i| i.key_pressed(egui::Key::F2))
+                && viewport_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
             {
+                self.editing = true;
                 self.editor.begin_edit_existing_text(sel_idx);
             }
             if !popup_was_open
@@ -3804,7 +3812,8 @@ impl App {
         let cursor_phys = input.cursor_phys;
         let window = input.window;
         let changed = input.changed;
-        let mut want_precision_cursor = false;
+        let mut overlay_cursor = crate::native::OverlayCursor::Default;
+        let mut over_existing_text = false;
         let text_layout = edit::TextLayout {
             ctx: viewport_ctx,
             px_to_ui: 1.0 / scale,
@@ -3865,16 +3874,31 @@ impl App {
             } else {
                 None
             };
-            if secondary_clicked
-                && is_inside_sel
-                && let Some(hit_idx) = hovered_obj
+            let hovered_text = if is_inside_sel
+                && self.editing
+                && self.editor.tool == Tool::Text
+                && self.editor.text_at.is_none()
+                && self.overlay_shape_drag.is_none()
             {
-                self.editor.commit_text();
-                self.editor.select_tool(Tool::Select);
-                if !self.editor.is_selected(hit_idx) {
-                    self.editor.select_shape_index(Some(hit_idx));
+                edit::hit_text(&self.editor.shapes, (cx, cy), text_layout)
+            } else {
+                None
+            };
+            over_existing_text = hovered_text.is_some();
+            if secondary_clicked {
+                if is_inside_sel
+                    && let Some(hit_idx) = hovered_obj
+                {
+                    self.editor.commit_text();
+                    self.editor.select_tool(Tool::Select);
+                    if !self.editor.is_selected(hit_idx) {
+                        self.editor.select_shape_index(Some(hit_idx));
+                    }
+                    self.editing = true;
+                } else if self.editor.text_at.is_some() {
+                    self.editor.commit_text();
+                    viewport_ctx.request_repaint();
                 }
-                self.editing = true;
             }
 
             hovered_obj_handle = if self.editor.selection_count() == 1 {
@@ -3889,7 +3913,9 @@ impl App {
                 None
             };
 
-            if let Some(oh) = hovered_obj_handle {
+            if self.editor.text_at.is_some() {
+                viewport_ctx.set_cursor_icon(egui::CursorIcon::Default);
+            } else if let Some(oh) = hovered_obj_handle {
                 viewport_ctx.set_cursor_icon(studio::cursor_for_shape_handle(oh));
             } else if let Some(handle) = hovered_sel_handle {
                 viewport_ctx.set_cursor_icon(cursor_for_handle(handle));
@@ -3903,14 +3929,20 @@ impl App {
                         },
                     );
                 } else if self.editor.tool == Tool::Text {
-                    viewport_ctx.set_cursor_icon(if self.overlay_shape_drag.is_some() {
-                        egui::CursorIcon::Move
+                    if self.overlay_shape_drag.is_some() {
+                        viewport_ctx.set_cursor_icon(egui::CursorIcon::Move);
+                    } else if is_inside_sel && over_existing_text {
+                        viewport_ctx.set_cursor_icon(egui::CursorIcon::Text);
+                    } else if is_inside_sel {
+                        viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        overlay_cursor = crate::native::OverlayCursor::TextPinpoint;
                     } else {
-                        egui::CursorIcon::Text
-                    });
+                        viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        overlay_cursor = crate::native::OverlayCursor::Crosshair;
+                    }
                 } else {
                     viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                    want_precision_cursor = true;
+                    overlay_cursor = crate::native::OverlayCursor::Crosshair;
                 }
             } else if is_inside_sel
                 && matches!(self.drag, DragState::Idle | DragState::Moving { .. })
@@ -3918,7 +3950,7 @@ impl App {
                 viewport_ctx.set_cursor_icon(egui::CursorIcon::Move);
             } else {
                 viewport_ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                want_precision_cursor = true;
+                overlay_cursor = crate::native::OverlayCursor::Crosshair;
             }
 
             if primary_pressed {
@@ -3943,6 +3975,11 @@ impl App {
                         text_layout,
                         shift,
                     );
+                } else if self.editor.text_at.is_some() {
+                    // Clicking outside the capture selection while typing commits and closes
+                    // the live text box without starting a new selection drag.
+                    self.editor.commit_text();
+                    viewport_ctx.request_repaint();
                 } else if alt {
                     if let Some(win) = window {
                         if self.pending_scroll_select {
@@ -3974,7 +4011,9 @@ impl App {
             // Double-click fires on pointer release in egui, so handle it outside primary_pressed!
             if double_click && is_inside_sel && self.editor.text_at.is_none() {
                 if self.editing {
-                    if let Some(idx) = edit::hit_text(&self.editor.shapes, (cx, cy), text_layout) {
+                    if let Some(idx) = edit::hit_text(&self.editor.shapes, (cx, cy), text_layout)
+                        && !self.editor.is_locked(idx)
+                    {
                         self.editor.finish_drag();
                         self.overlay_shape_drag = None;
                         self.editor.begin_edit_existing_text(idx);
@@ -4008,7 +4047,7 @@ impl App {
             finished.finish(&mut self.editor, self.editing);
         }
 
-        if self.editing
+        if (self.editing || self.editor.text_at.is_some())
             && is_cursor_on_this_monitor
             && !popup_was_open
             && !egui::Popup::is_any_open(viewport_ctx)
@@ -4047,7 +4086,8 @@ impl App {
             cursor: cursor_phys.filter(|_| is_cursor_on_this_monitor && !ui_hit),
             handle: hovered_handle,
             shape_handle: hovered_obj_handle,
-            precision: want_precision_cursor,
+            overlay_cursor,
+            over_existing_text,
         }
     }
 
@@ -4318,37 +4358,28 @@ impl App {
         }
 
         if self.editing
+            && self.editor.text_at.is_none()
+            && hover.handle.is_none()
+            && hover.shape_handle.is_none()
+            && self.overlay_shape_drag.is_none()
             && let Some((cx, cy)) = hover.cursor
         {
-            let diameter = match self.editor.tool {
-                Tool::Text => self.editor.text_size() / scale,
-                Tool::Arrow
-                | Tool::Line
-                | Tool::Rect
-                | Tool::Ellipse
-                | Tool::Triangle
-                | Tool::Pen => self.editor.width / scale,
-                Tool::Marker => edit::MARKER_WIDTH / scale,
-                Tool::Number => self.editor.number_size / scale,
-                Tool::Select | Tool::Blur => 0.0,
-            };
-            if diameter > 0.0 {
+            let inside_sel = active_selection.is_some_and(|s| {
+                s.x <= cx && cx < s.x + s.width as i32 && s.y <= cy && cy < s.y + s.height as i32
+            });
+            if inside_sel || self.editor.draft.is_some() {
                 let center = egui::pos2(
-                    (cx - bounds.x) as f32 / scale,
-                    (cy - bounds.y) as f32 / scale,
+                    ((cx - bounds.x) as f32 + 0.5) / scale,
+                    ((cy - bounds.y) as f32 + 0.5) / scale,
                 );
-                let radius = (diameter * 0.5).clamp(2.0, 64.0);
-                ui.painter().circle_stroke(
+                paint_capture_tool_cursor(
+                    ui.painter(),
+                    &self.editor,
                     center,
-                    radius + 1.0,
-                    egui::Stroke::new(1.5_f32, Color32::from_black_alpha(180)),
+                    scale,
+                    text_layout,
+                    hover.over_existing_text,
                 );
-                ui.painter().circle_stroke(
-                    center,
-                    radius,
-                    egui::Stroke::new(1.0_f32, Color32::WHITE),
-                );
-                ui.painter().circle_filled(center, 1.0, Color32::WHITE);
             }
         }
 
@@ -6253,15 +6284,96 @@ fn palette_cell(
     resp.clicked() && (swatch.is_some() || empty_opens)
 }
 
+fn paint_capture_tool_cursor(
+    painter: &egui::Painter,
+    editor: &Editor,
+    center: egui::Pos2,
+    scale: f32,
+    text_layout: edit::TextLayout<'_>,
+    over_existing_text: bool,
+) {
+    if editor.tool == Tool::Text {
+        if over_existing_text {
+            return;
+        }
+        let line_h = (text_layout.line_height(editor.text_size()) / scale).clamp(14.0, 180.0);
+        let half_h = line_h * 0.5;
+        let serif = (half_h * 0.30).clamp(3.0, 7.0);
+        let top = center.y - half_h;
+        let bottom = center.y + half_h;
+        let halo = egui::Stroke::new(3.0_f32, Color32::from_black_alpha(180));
+        let core = egui::Stroke::new(1.2_f32, Color32::WHITE);
+        let segments = [
+            [egui::pos2(center.x, top), egui::pos2(center.x, bottom)],
+            [
+                egui::pos2(center.x - serif, top),
+                egui::pos2(center.x + serif, top),
+            ],
+            [
+                egui::pos2(center.x - serif, bottom),
+                egui::pos2(center.x + serif, bottom),
+            ],
+            [
+                egui::pos2(center.x - 2.5, center.y),
+                egui::pos2(center.x + 2.5, center.y),
+            ],
+        ];
+        for seg in segments {
+            painter.line_segment(seg, halo);
+        }
+        for seg in segments {
+            painter.line_segment(seg, core);
+        }
+        return;
+    }
+
+    let diameter = match editor.tool {
+        Tool::Arrow
+        | Tool::Line
+        | Tool::Rect
+        | Tool::Ellipse
+        | Tool::Triangle
+        | Tool::Pen => editor.width / scale,
+        Tool::Marker => edit::MARKER_WIDTH / scale,
+        Tool::Number => editor.number_size / scale,
+        Tool::Select | Tool::Blur | Tool::Text => 0.0,
+    };
+    if diameter > 0.0 {
+        let radius = (diameter * 0.5).clamp(2.0, 64.0);
+        painter.circle_stroke(
+            center,
+            radius + 1.0,
+            egui::Stroke::new(1.5_f32, Color32::from_black_alpha(180)),
+        );
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(1.0_f32, Color32::WHITE),
+        );
+        painter.circle_filled(center, 1.0, Color32::WHITE);
+    }
+}
+
 fn adjust_capture_size_from_scroll(editor: &mut Editor, scroll_y: f32) -> bool {
     if scroll_y == 0.0 {
         return false;
+    }
+    let delta = -scroll_y.signum();
+    if editor.text_at.is_some() {
+        let next = (editor.width + delta).clamp(1.6, 48.0);
+        editor.set_width(next);
+        return true;
     }
     let selected_is_number = editor
         .selected
         .and_then(|i| editor.shapes.get(i))
         .is_some_and(|sh| matches!(sh, Shape::Number { .. }));
+    let selected_is_text = editor
+        .selected
+        .and_then(|i| editor.shapes.get(i))
+        .is_some_and(|sh| matches!(sh, Shape::Text { .. }));
     let number_size_ctx = editor.tool == Tool::Number || selected_is_number;
+    let text_size_ctx = editor.tool == Tool::Text || selected_is_text;
     let width_tool = matches!(
         editor.tool,
         Tool::Select
@@ -6273,14 +6385,16 @@ fn adjust_capture_size_from_scroll(editor: &mut Editor, scroll_y: f32) -> bool {
             | Tool::Pen
             | Tool::Text
     );
-    if !width_tool && !number_size_ctx {
+    if !width_tool && !number_size_ctx && !text_size_ctx {
         return false;
     }
-    let delta = -scroll_y.signum();
     if number_size_ctx {
         let next = (editor.number_size + delta * 2.0)
             .clamp(edit::NUMBER_MIN_SIZE, edit::NUMBER_MAX_SIZE);
         editor.apply_number_size(next);
+    } else if text_size_ctx {
+        let next = (editor.width + delta).clamp(1.6, 48.0);
+        editor.set_width(next);
     } else {
         let next = (editor.width + delta).clamp(1.0, 24.0);
         editor.set_width(next);
@@ -10110,5 +10224,323 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capture_outside_click_commits_and_closes_live_text_without_starting_drag() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut app = stub_app();
+        let b0 = Region {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let b1 = Region {
+            x: 800,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let make_overlay = |bounds: Region, name: &str| Overlay {
+            bounds,
+            texture: ctx.load_texture(
+                name,
+                egui::ColorImage::new([4, 4], vec![Color32::BLACK; 16]),
+                egui::TextureOptions::NEAREST,
+            ),
+            blurs: Default::default(),
+            shown: true,
+            fitted_cursor: None,
+            applied_theme: None,
+            hwnd_bits: None,
+        };
+        app.overlay = vec![make_overlay(b0, "ov0"), make_overlay(b1, "ov1")];
+        let sel = Region {
+            x: 150,
+            y: 120,
+            width: 300,
+            height: 220,
+        };
+        app.selection = Some(sel);
+        app.editing = true;
+        app.editor.select_tool(Tool::Text);
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        app.editor.begin_text_centered((220, 200), layout);
+        app.editor.text = "Dışarı tıkla".into();
+
+        let d0 = Display {
+            index: 0,
+            bounds: b0,
+            scale: 1.0,
+        };
+        let d1 = Display {
+            index: 1,
+            bounds: b1,
+            scale: 1.0,
+        };
+        let bars = CaptureBars {
+            monitor: None,
+            horizontal: vec![],
+            vertical: vec![],
+        };
+        let mut actions = ToolbarActions::default();
+
+        // Click outside selection on the same monitor -> commits and closes text box, no new drag.
+        let mut raw = studio_raw_input();
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(30.0, 40.0),
+            pressed: true,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(raw, |vctx| {
+            app.capture_display(
+                vctx,
+                d0,
+                &CaptureInput {
+                    cursor_phys: Some((30, 40)),
+                    changed: true,
+                    window: None,
+                    targets_x: vec![],
+                    targets_y: vec![],
+                },
+                &bars,
+                false,
+                &mut actions,
+            );
+        });
+        assert!(
+            app.editor.text_at.is_none(),
+            "outside click must close live text box"
+        );
+        assert!(
+            matches!(app.drag, DragState::Idle),
+            "dismiss click must not start selection drag"
+        );
+        assert_eq!(app.selection, Some(sel));
+        assert_eq!(app.editor.shapes.len(), 1);
+        assert!(
+            matches!(&app.editor.shapes[0], Shape::Text { text, .. } if &**text == "Dışarı tıkla")
+        );
+
+        // Open a second text box, then click on another monitor -> also commits and closes it.
+        app.editor.begin_text_centered((240, 240), layout);
+        app.editor.text = "İkinci ekran".into();
+        let ctx1 = egui::Context::default();
+        ui::install_fonts(&ctx1);
+        let mut raw1 = studio_raw_input();
+        raw1.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(100.0, 100.0),
+            pressed: true,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        });
+        let _ = ctx1.run(raw1, |vctx| {
+            app.capture_display(
+                vctx,
+                d1,
+                &CaptureInput {
+                    cursor_phys: Some((900, 100)),
+                    changed: true,
+                    window: None,
+                    targets_x: vec![],
+                    targets_y: vec![],
+                },
+                &bars,
+                false,
+                &mut actions,
+            );
+        });
+        assert!(app.editor.text_at.is_none());
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(app.editor.shapes.len(), 2);
+    }
+
+    #[test]
+    fn capture_escape_then_enter_reopens_text_and_scroll_resizes_live_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut app = stub_app();
+        let b0 = Region {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        app.overlay = vec![Overlay {
+            bounds: b0,
+            texture: ctx.load_texture(
+                "ov0",
+                egui::ColorImage::new([4, 4], vec![Color32::BLACK; 16]),
+                egui::TextureOptions::NEAREST,
+            ),
+            blurs: Default::default(),
+            shown: true,
+            fitted_cursor: None,
+            applied_theme: None,
+            hwnd_bits: None,
+        }];
+        app.selection = Some(Region {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        });
+        app.editing = true;
+        app.editor.select_tool(Tool::Text);
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        app.editor.begin_text_centered((200, 200), layout);
+        app.editor.text = "Satır 1".into();
+
+        // Scroll while live text is open must resize text even if tool was Blur or Number.
+        app.editor.tool = Tool::Blur;
+        let before_sz = app.editor.text_size();
+        assert!(adjust_capture_size_from_scroll(&mut app.editor, -120.0));
+        assert!(app.editor.text_size() > before_sz);
+
+        let d0 = Display {
+            index: 0,
+            bounds: b0,
+            scale: 1.0,
+        };
+        let bars = CaptureBars {
+            monitor: None,
+            horizontal: vec![],
+            vertical: vec![],
+        };
+        let mut actions = ToolbarActions::default();
+
+        // Press Escape -> commits text and leaves it selected.
+        let mut raw_esc = studio_raw_input();
+        raw_esc.focused = true;
+        raw_esc.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw_esc, |vctx| {
+            app.capture_display(
+                vctx,
+                d0,
+                &CaptureInput {
+                    cursor_phys: Some((200, 200)),
+                    changed: false,
+                    window: None,
+                    targets_x: vec![],
+                    targets_y: vec![],
+                },
+                &bars,
+                false,
+                &mut actions,
+            );
+        });
+        assert!(app.editor.text_at.is_none());
+        assert_eq!(app.editor.selected, Some(0));
+
+        // Even if editing was turned off, pressing Enter on selected text re-opens live editing.
+        app.editing = false;
+        let mut raw_enter = studio_raw_input();
+        raw_enter.focused = true;
+        raw_enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw_enter, |vctx| {
+            app.capture_display(
+                vctx,
+                d0,
+                &CaptureInput {
+                    cursor_phys: Some((200, 200)),
+                    changed: false,
+                    window: None,
+                    targets_x: vec![],
+                    targets_y: vec![],
+                },
+                &bars,
+                false,
+                &mut actions,
+            );
+        });
+        assert!(app.editing);
+        assert!(app.editor.text_at.is_some());
+        assert_eq!(app.editor.text, "Satır 1");
+        assert!(!actions.copy);
+    }
+
+    #[test]
+    fn capture_text_cursor_guide_is_symmetric_and_hidden_over_existing_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut ed = Editor::default();
+        ed.select_tool(Tool::Text);
+        ed.set_width(8.0); // 40px text
+        let center = egui::pos2(160.5, 140.5);
+        let out = ctx.run(studio_raw_input(), |vctx| {
+            let painter = vctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("text_cursor_guide_test"),
+            ));
+            let layout = edit::TextLayout {
+                ctx: vctx,
+                px_to_ui: 1.0,
+            };
+            paint_capture_tool_cursor(&painter, &ed, center, 1.0, layout, false);
+        });
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut seg_count = 0;
+        for s in &out.shapes {
+            if let egui::Shape::LineSegment { points, .. } = s.shape {
+                seg_count += 1;
+                for p in points {
+                    min_x = min_x.min(p.x);
+                    max_x = max_x.max(p.x);
+                    min_y = min_y.min(p.y);
+                    max_y = max_y.max(p.y);
+                }
+            }
+        }
+        assert!(seg_count >= 4, "expected I-beam line segments");
+        assert!(
+            ((min_x + max_x) * 0.5 - center.x).abs() < 1e-3,
+            "I-beam must be horizontally centered at {}",
+            center.x
+        );
+        assert!(
+            ((min_y + max_y) * 0.5 - center.y).abs() < 1e-3,
+            "I-beam must be vertically centered at {}",
+            center.y
+        );
+
+        // Hovering existing text suppresses the new-text placement guide.
+        let hidden = ctx.run(studio_raw_input(), |vctx| {
+            let painter = vctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("text_cursor_guide_hidden"),
+            ));
+            let layout = edit::TextLayout {
+                ctx: vctx,
+                px_to_ui: 1.0,
+            };
+            paint_capture_tool_cursor(&painter, &ed, center, 1.0, layout, true);
+        });
+        assert!(hidden.shapes.is_empty());
     }
 }

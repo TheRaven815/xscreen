@@ -2065,6 +2065,22 @@ pub struct LiveTextOutput {
     pub dragging: bool,
 }
 
+impl LiveTextOutput {
+    /// Keep keyboard focus on the live text box without clobbering `TextEdit`'s
+    /// `EventFilter` (calling `request_focus()` unconditionally every frame resets
+    /// `FocusWidget.filter` in egui and lets arrow keys move focus away to buttons).
+    pub fn ensure_focus(&self, ctx: &egui::Context, active: bool) {
+        if active
+            && !self.dragging
+            && !self.response.has_focus()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.dragged_id().is_none()
+        {
+            self.response.request_focus();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LiveTextDrag {
     source: egui::Id,
@@ -2170,6 +2186,31 @@ pub fn live_text_input(
         ui.fonts_mut(|f| f.layout_job(layout_job))
     };
 
+    let input_id = id.with("input");
+    let input_has_focus = ctx.memory(|m| m.has_focus(input_id));
+    if input_has_focus {
+        // Prevent Tab from jumping keyboard focus out to toolbar buttons while typing.
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+        });
+    }
+    let incoming_newline = input_has_focus
+        && ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.command && !modifiers.ctrl
+                )
+            })
+        });
+    let desired_rows = text.split('\n').count().max(1) + usize::from(incoming_newline);
+
     let drag_state_id = id.with("move_drag");
     let prev_drag = ctx.data_mut(|d| d.get_temp::<LiveTextDrag>(drag_state_id));
 
@@ -2185,7 +2226,7 @@ pub fn live_text_input(
                 ui.set_width(width);
                 ui.spacing_mut().interact_size.y = 0.0;
                 let output = egui::TextEdit::multiline(text)
-                    .id(id.with("input"))
+                    .id(input_id)
                     .hint_text(placeholder)
                     .font(font.clone())
                     .text_color(ink)
@@ -2193,11 +2234,16 @@ pub fn live_text_input(
                     .frame(false)
                     .margin(egui::Margin::ZERO)
                     .clip_text(false)
-                    .desired_rows(1)
+                    .desired_rows(desired_rows)
                     .desired_width(width)
+                    .return_key(egui::KeyboardShortcut::new(
+                        egui::Modifiers::NONE,
+                        egui::Key::Enter,
+                    ))
                     .layouter(&mut layouter)
                     .show(ui);
                 let mut response = output.response;
+                let allocated_size = response.rect.size();
                 // Text events are applied inside TextEdit::show, after the initial
                 // allocation. Include that new galley in the frame in this frame too.
                 response.rect.max.x = response
@@ -2210,6 +2256,12 @@ pub fn live_text_input(
                     .min
                     .y
                     + response.rect.height().max(output.galley.size().y);
+                if response.changed()
+                    || output.galley.size().y > allocated_size.y + 0.5
+                    || output.galley.size().x > allocated_size.x + 0.5
+                {
+                    ctx.request_repaint();
+                }
 
                 let text_rect = response.rect;
                 let frame_rect = text_rect.expand2(egui::vec2(4.0, 2.0));
@@ -2575,9 +2627,7 @@ mod tests {
                     "Text",
                 );
                 rect = out.response.rect;
-                if !out.dragging {
-                    out.response.request_focus();
-                }
+                out.ensure_focus(ctx, true);
             },
         );
         (rect, output)
@@ -2800,9 +2850,7 @@ mod tests {
                 if out.drag_delta_px != (0, 0) {
                     editor.translate_active_text(out.drag_delta_px.0, out.drag_delta_px.1);
                 }
-                if !out.dragging {
-                    out.response.request_focus();
-                }
+                out.ensure_focus(ctx, editor.text_at.is_some());
             },
         );
         (rect, hit_areas, dragging)
@@ -2998,6 +3046,180 @@ mod tests {
         };
         assert_eq!(*at, (reopened_at.0 + 14, reopened_at.1 - 9));
         assert_eq!(&**text, "Taşınabilir metin");
+    }
+
+    #[test]
+    fn live_text_enter_grows_immediately_and_arrows_or_tab_keep_focus() {
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let origin = Pos2::new(220.0, 200.0);
+        let mut text = String::new();
+        let mut button_clicked = false;
+        let run_frame = |text: &mut String,
+                         button_clicked: &mut bool,
+                         events: Vec<egui::Event>|
+         -> (Rect, bool) {
+            let mut rect = Rect::NOTHING;
+            let mut focused = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    // Place focusable toolbar buttons around the live text box to catch focus theft.
+                    egui::Area::new(egui::Id::new("test_toolbar"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::new(120.0, 200.0))
+                        .show(ctx, |ui| {
+                            if ui.button("Tool").clicked() {
+                                *button_clicked = true;
+                            }
+                        });
+                    let out = live_text_input(
+                        ctx,
+                        egui::Id::new("focus_keep_text"),
+                        origin,
+                        screen,
+                        1.0,
+                        text,
+                        24.0,
+                        Color32::WHITE,
+                        Color32::LIGHT_BLUE,
+                        "Text",
+                    );
+                    rect = out.response.rect;
+                    out.ensure_focus(ctx, true);
+                    focused = out.response.has_focus();
+                },
+            );
+            (rect, focused)
+        };
+
+        for _ in 0..2 {
+            run_frame(&mut text, &mut button_clicked, vec![]);
+        }
+        let (one_line, focused) = run_frame(
+            &mut text,
+            &mut button_clicked,
+            vec![egui::Event::Text("Hello".into())],
+        );
+        assert!(focused);
+        assert_eq!(text, "Hello");
+
+        // Navigate with arrow keys and Tab; focus must stay on TextEdit (not jump to the button).
+        for key in [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::Tab,
+        ] {
+            let (_, still_focused) = run_frame(
+                &mut text,
+                &mut button_clicked,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(still_focused, "key {key:?} must not steal focus from live text");
+        }
+
+        // Pressing Enter alone must insert '\n' and grow the box on that exact frame.
+        let (after_enter, still_focused) = run_frame(
+            &mut text,
+            &mut button_clicked,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(still_focused);
+        assert!(!button_clicked, "Enter must not trigger a nearby toolbar button");
+        assert_eq!(text, "Hello\n");
+        assert!(
+            after_enter.height() > one_line.height() * 1.5,
+            "Enter alone must expand height immediately ({} vs {})",
+            after_enter.height(),
+            one_line.height()
+        );
+
+        run_frame(
+            &mut text,
+            &mut button_clicked,
+            vec![egui::Event::Text("World".into())],
+        );
+        assert_eq!(text, "Hello\nWorld");
+    }
+
+    #[test]
+    fn live_text_sessions_do_not_leak_undo_history_across_annotations() {
+        let ctx = egui::Context::default();
+        crate::app::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut editor = Editor::default();
+        let layout = edit::TextLayout {
+            ctx: &ctx,
+            px_to_ui: 1.0,
+        };
+        let run_session_frame = |editor: &mut Editor, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let at = editor.text_at.unwrap();
+                    let out = live_text_input(
+                        ctx,
+                        egui::Id::new(("session_text", editor.text_session_id)),
+                        Pos2::new(at.0 as f32, at.1 as f32),
+                        screen,
+                        1.0,
+                        &mut editor.text,
+                        24.0,
+                        Color32::WHITE,
+                        Color32::LIGHT_BLUE,
+                        "Text",
+                    );
+                    out.ensure_focus(ctx, true);
+                },
+            );
+        };
+
+        editor.begin_text_centered((100, 100), layout);
+        run_session_frame(&mut editor, vec![]);
+        run_session_frame(&mut editor, vec![egui::Event::Text("First".into())]);
+        editor.commit_text();
+
+        editor.begin_text_centered((200, 200), layout);
+        run_session_frame(&mut editor, vec![]);
+        run_session_frame(&mut editor, vec![egui::Event::Text("Second".into())]);
+        run_session_frame(
+            &mut editor,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_ne!(
+            editor.text, "First",
+            "Ctrl+Z in a new text box must never resurrect a previous annotation"
+        );
     }
 
     fn wait_until_idle(studio: &mut ImageStudio, ctx: &egui::Context, s: &Strings) {
