@@ -1,5 +1,5 @@
 ---
-name: xscreen
+name: XScreen
 description: Compact Windows screenshot studio with top-bar navigation, ShareX-inspired object annotation editor, bilingual EN/TR support, and multi-monitor capture overlay.
 colors:
   dark-canvas: "#151619"
@@ -112,13 +112,13 @@ components:
     padding: "4px 9px"
 ---
 
-# Design System: xscreen
+# Design System: XScreen
 
 ## Overview
 
 **Creative North Star: "Graphite Precision — ShareX-grade Screenshot & Annotation Studio"**
 
-`xscreen` combines an instant Lightshot-fast multi-monitor screen capture overlay with a compact, professional desktop studio (`Album · Editor · Settings`). Rather than wide sidebars or rounded SaaS dashboard cards, the interface uses a single `38px` top command bar, `3px–4px` micro-radius technical controls, `1px` structural hairlines, and a ShareX-inspired two-tier Image Editor with non-destructive object selection, resize handles, crop, and zoom/pan.
+`XScreen` combines an instant Lightshot-fast multi-monitor screen capture overlay with a compact, professional desktop studio (`Album · Editor · Settings`). Rather than wide sidebars or rounded SaaS dashboard cards, the interface uses a single `38px` top command bar, `3px–4px` micro-radius technical controls, `1px` structural hairlines, and a ShareX-inspired two-tier Image Editor with non-destructive object selection, resize handles, crop, and zoom/pan.
 
 All surfaces—main studio window, in-app Image Editor, floating capture overlay, and native Win32 system tray menu—follow the user's selected **Dark / Light** theme and **English / Türkçe** interface language.
 

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-const NAME: &str = "xscreen";
+const NAME: &str = "XScreen";
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 fn command_line(exe: &Path) -> String {

@@ -1454,7 +1454,7 @@ impl ImageStudio {
                     .and_then(|n| n.to_str())
                     .map(|stem| format!("{stem}.{}", crate::project::PROJECT_EXT))
             })
-            .unwrap_or_else(|| format!("xscreen_project.{}", crate::project::PROJECT_EXT));
+            .unwrap_or_else(|| format!("XScreen_project.{}", crate::project::PROJECT_EXT));
         let start_dir = self
             .project_path
             .as_deref()

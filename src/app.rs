@@ -899,7 +899,7 @@ impl App {
         }
         let id = self.next_pin_id;
         self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
-        let title = format!("xscreen · Pin #{id}");
+        let title = format!("XScreen · Pin #{id}");
         let texture = ctx.load_texture(format!("pin-{id}"), image, egui::TextureOptions::LINEAR);
         self.pins.push(PinnedWindow {
             id,
@@ -3193,12 +3193,16 @@ impl App {
         let mut actions = ToolbarActions::default();
         let toolbar_monitor = self
             .selection
+            .filter(|_| matches!(self.drag, DragState::Idle))
             .filter(|s| s.width >= 8 && s.height >= 8)
             .and_then(|sel| {
                 select_toolbar_monitor(&self.overlay, sel, self.config.capture_toolbar.corner)
             });
-        let (bar_h_entries, bar_v_entries) =
-            build_capture_bar_entries(&self.config.capture_toolbar, self.editor.selected.is_some());
+        let (bar_h_entries, bar_v_entries) = toolbar_monitor
+            .map(|_| {
+                build_capture_bar_entries(&self.config.capture_toolbar, self.editor.selected.is_some())
+            })
+            .unwrap_or_default();
 
         let bars = CaptureBars {
             monitor: toolbar_monitor,
@@ -3208,9 +3212,18 @@ impl App {
         let mut all_visible = true;
         let monitor_count = self.overlay.len();
 
-        for index in 0..monitor_count {
+        // Apply the drag on its originating viewport before painting the other
+        // monitors, including when the pointer has crossed a monitor boundary.
+        let first = if monitor_count > 1 && !matches!(self.drag, DragState::Idle) {
+            (0..monitor_count)
+                .find(|&i| ctx.viewport_for(overlay_id(i), |v| v.input.pointer.primary_down()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        for (position, index) in (first..monitor_count).chain(0..first).enumerate() {
             let bounds = &self.overlay[index].bounds;
-            let title = format!("xscreen · Display {} · Capture", index + 1);
+            let title = format!("XScreen · Display {} · Capture", index + 1);
             let scale = crate::native::monitor_scale(*bounds);
             let mut want_overlay_cursor = crate::native::OverlayCursor::Default;
 
@@ -3256,7 +3269,7 @@ impl App {
                 bounds,
                 ..
             } = &mut self.overlay[index];
-            if index + 1 == monitor_count
+            if position + 1 == monitor_count
                 && let Some(timing) = &mut self.timing
             {
                 timing.uploaded.get_or_insert_with(Instant::now);
@@ -3407,6 +3420,7 @@ impl App {
         if *applied_theme != Some(self.config.light_theme) {
             viewport_ctx.set_visuals(capture_visuals(palette));
             viewport_ctx.style_mut(|style| {
+                style.visuals.panel_fill = Color32::TRANSPARENT;
                 style.spacing.button_padding = egui::vec2(6.0, 3.0);
                 style.spacing.interact_size.y = CAPTURE_ROW_H;
                 style.spacing.item_spacing = egui::vec2(4.0, 4.0);
@@ -4119,13 +4133,11 @@ impl App {
                     .and_then(clip_selection)
                     .filter(|region| region.width >= 8 && region.height >= 8);
             }
-            viewport_ctx.request_repaint();
         } else if drag_input
             && let Some((cx, cy)) = drag_pos
             && !matches!(self.drag, DragState::Idle)
             && !self.editing
         {
-            viewport_ctx.request_repaint();
             match self.drag {
                 DragState::Moving {
                     start_mouse,
@@ -4256,7 +4268,6 @@ impl App {
             ctx: viewport_ctx,
             px_to_ui: 1.0 / scale,
         };
-        viewport_ctx.style_mut(|style| style.visuals.panel_fill = Color32::TRANSPARENT);
         let screen_rect = egui::Rect::from_min_size(
             ui.max_rect().min,
             egui::vec2(bounds.width as f32 / scale, bounds.height as f32 / scale),

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>xscreen</title>
+  <title>XScreen</title>
   <rect x="4" y="4" width="56" height="56" rx="14" fill="#22242a"/>
   <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" fill="none" stroke="#383c45" stroke-width="1.5"/>
   <g fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">

@@ -1523,7 +1523,7 @@ fn render_top_bar(app: &mut App, ctx: &egui::Context, p: Palette, s: &Strings) {
                 let (mark_rect, _) =
                     ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
                 draw_ui_icon(ui.painter(), mark_rect, UiIcon::Capture, p.accent_bright);
-                ui.label(RichText::new("xscreen").size(SECTION_SIZE).strong().color(p.text));
+                ui.label(RichText::new("XScreen").size(SECTION_SIZE).strong().color(p.text));
                 bar_divider(ui, CONTROL_H, p);
 
                 // Segmented top tabs: Album · Editor · Settings
@@ -7067,7 +7067,7 @@ fn settings_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
                 ui.add_sized(
                     [field_w, CONTROL_H],
                     egui::TextEdit::singleline(&mut app.folder_draft)
-                        .hint_text(r"Pictures\xscreen")
+                        .hint_text(r"Pictures\XScreen")
                         .vertical_align(egui::Align::Center)
                         .margin(Margin::symmetric(8, 4)),
                 );

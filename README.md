@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/xscreen.png" alt="xscreen icon" width="84" height="84" />
+  <img src="assets/xscreen.png" alt="XScreen icon" width="84" height="84" />
 </p>
 
-<h1 align="center">xscreen</h1>
+<h1 align="center">XScreen</h1>
 
 <p align="center">
   <strong>Capture, annotate, and share without leaving your workflow.</strong>
@@ -34,7 +34,7 @@
 <br />
 
 <p align="center">
-  <img src="assets/screenshots/editor-dark.png" alt="xscreen Image Editor in Dark mode with annotations, mosaic blur, step numbers, arrow, and selected shape handles" width="960" />
+  <img src="assets/screenshots/editor-dark.png" alt="XScreen Image Editor in Dark mode with annotations, mosaic blur, step numbers, arrow, and selected shape handles" width="960" />
   <br />
   <sub><em>Non-destructive Image Editor — live object selection, rotation handle, mosaic redaction, step markers, highlighter, and contextual property bar.</em></sub>
 </p>
@@ -55,13 +55,13 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/album-dark.png" alt="xscreen Album view in Dark mode" />
+      <img src="assets/screenshots/album-dark.png" alt="XScreen Album view in Dark mode" />
       <br />
       <strong>Album</strong><br />
       <sub>Adaptive thumbnail grid with live search, file sizes, and hover quick actions.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/lightbox-dark.png" alt="xscreen Album Lightbox full-resolution preview" />
+      <img src="assets/screenshots/lightbox-dark.png" alt="XScreen Album Lightbox full-resolution preview" />
       <br />
       <strong>Zoomable Lightbox</strong><br />
       <sub>Click any capture for full-resolution preview, arrow navigation, copy, or one-click Edit.</sub>
@@ -69,13 +69,13 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/settings-light.png" alt="xscreen Settings in Light mode" />
+      <img src="assets/screenshots/settings-light.png" alt="XScreen Settings in Light mode" />
       <br />
       <strong>Light Mode &amp; Settings</strong><br />
       <sub>Live global shortcut recorder, pixel magnifier, cursor capture, storage, and in-app updates.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/editor-light-tr.png" alt="xscreen Editor in Light mode and Turkish language" />
+      <img src="assets/screenshots/editor-light-tr.png" alt="XScreen Editor in Light mode and Turkish language" />
       <br />
       <strong>Bilingual UI (English &amp; Türkçe)</strong><br />
       <sub>Instant language and theme sync across Studio, capture toolbar, and tray menu.</sub>
@@ -87,13 +87,13 @@
 
 Open [Releases](https://github.com/TheRaven815/xscreen/releases/latest) and choose either package under **Assets**:
 
-- **Windows Setup (recommended)** — Download **`xscreen-windows-x64-setup.exe`** and run it. Installs for the current user by default (`%LOCALAPPDATA%\Programs\xscreen`, no admin rights needed) with Start Menu, optional Desktop shortcut, optional autostart, and clean uninstallation via Windows Installed Apps. You can also choose **Install for all users** (`Program Files`) during setup.
+- **Windows Setup (recommended)** — Download **`xscreen-windows-x64-setup.exe`** and run it. Installs for the current user by default (`%LOCALAPPDATA%\Programs\XScreen`, no admin rights needed) with Start Menu, optional Desktop shortcut, optional autostart, and clean uninstallation via Windows Installed Apps. You can also choose **Install for all users** (`Program Files`) during setup.
 - **Portable EXE** — Download **`xscreen-windows-x64.exe`** and run it directly from any writable folder without installation.
 
-Once started, xscreen runs quietly in the Windows system tray:
+Once started, XScreen runs quietly in the Windows system tray:
 - **Left-click** the tray icon to start a capture immediately.
-- **Right-click** the tray icon to take a screenshot, open **xscreen**, open the capture folder, jump to **Settings**, or **Exit**.
-- Closing the Studio window keeps xscreen running in the tray with minimal memory usage.
+- **Right-click** the tray icon to take a screenshot, open **XScreen**, open the capture folder, jump to **Settings**, or **Exit**.
+- Closing the Studio window keeps XScreen running in the tray with minimal memory usage.
 
 ### Verify download integrity
 
@@ -108,7 +108,7 @@ Compare the output against `SHA256SUMS.txt` attached to the same GitHub Release.
 
 Open **Settings → Updates** and click **Check for updates**. When a newer stable release is available, you can inspect its release notes, download it with automatic SHA-256 verification, and select **Install and restart** while preserving all settings and captures:
 
-- **Installed via Setup** — Stages the verified Setup installer in `%TEMP%`, upgrades xscreen in place (without a UAC prompt for per-user installs, or with a single UAC prompt for all-users `Program Files` installs), updates Windows Installed Apps metadata, and restarts xscreen automatically.
+- **Installed via Setup** — Stages the verified Setup installer in `%TEMP%`, upgrades XScreen in place (without a UAC prompt for per-user installs, or with a single UAC prompt for all-users `Program Files` installs), updates Windows Installed Apps metadata, and restarts XScreen automatically.
 - **Portable EXE** — Atomically replaces the portable EXE in place. If you manually placed the portable EXE in a read-only folder such as `Program Files`, move it to a writable folder or switch to the Setup installer.
 
 ## Quick Start
@@ -160,8 +160,8 @@ Open **Settings → Updates** and click **Check for updates**. When a newer stab
 
 ## Privacy and Storage
 
-- **Zero telemetry & offline by default** — xscreen never uploads screenshots or collects analytics. By default, it contacts GitHub Releases only when you check for or download an update. Enable **Settings → Updates → Check for updates automatically** to check at startup and every six hours. Downloads always require your action.
-- **Screenshots** — Saved locally to `Pictures\xscreen` by default (configurable in Settings).
+- **Zero telemetry & offline by default** — XScreen never uploads screenshots or collects analytics. By default, it contacts GitHub Releases only when you check for or download an update. Enable **Settings → Updates → Check for updates automatically** to check at startup and every six hours. Downloads always require your action.
+- **Screenshots** — Saved locally to `Pictures\XScreen` by default (configurable in Settings).
 - **Configuration & logs** — Stored locally under `%APPDATA%\xscreen` (`config.json` and a size-capped `error.log`).
 - **Clipboard** — Copying places both standard bitmap (`CF_DIBV5`) and optional lossless PNG data on the Windows clipboard.
 
@@ -200,7 +200,7 @@ cargo test --locked studio_hide_pixel_probe -- --ignored --nocapture
 
 `-Performance` compares the first tray capture, returns after 5 and 95 seconds, and capture from Studio. `-DragBenchmark` prints three 30-second summaries and removes its temporary profile. The pixel probe checks 100 hide/capture cycles with black and white test windows. For a CPU-only comparison without display timing, run `cargo test --locked --release studio_drag_benchmark -- --ignored --nocapture`.
 
-For manual diagnostics, start xscreen with `XSCREEN_PERF=1`. Closing a capture or returning to the tray writes a summary to `%APPDATA%\xscreen\perf.jsonl` (size capped, no image data, coordinates or file names). Long sessions split at 32,768 input samples. Compare the same workload on each display setup.
+For manual diagnostics, start XScreen with `XSCREEN_PERF=1`. Closing a capture or returning to the tray writes a summary to `%APPDATA%\xscreen\perf.jsonl` (size capped, no image data, coordinates or file names). Long sessions split at 32,768 input samples. Compare the same workload on each display setup.
 
 - `capture_ms` starts at the shortcut notification and includes hiding Studio, capture and conversion. `first_visible_ms` includes the first buffer swap and native window visibility on every monitor. Targets are 100 and 150 ms respectively. These are application timings, not physical display scanout.
 - `upload_submit_ms` includes UI preparation and tessellation up to the first Glow callback after texture submission. `tracked_upload_bytes` counts instrumented texture updates. `input_to_swap` starts when egui processes input.
@@ -230,7 +230,7 @@ With [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`) installed:
 
 ```powershell
 ./.github/scripts/build-installer.ps1 `
-    -Version 0.3.3 `
+    -Version 0.3.4 `
     -SourceExe target/x86_64-pc-windows-msvc/release/xscreen.exe
 ```
 
@@ -243,8 +243,8 @@ Optional [Windows smoke tests](tests/) interact with the desktop and clipboard; 
 Push a stable version tag (`vMAJOR.MINOR.PATCH`) on a commit containing the [release workflow](.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.3.3 -m "xscreen v0.3.3"
-git push origin v0.3.3
+git tag -a v0.3.4 -m "XScreen v0.3.4"
+git push origin v0.3.4
 ```
 
 GitHub Actions stamps the tag version into the binary, runs tests, builds the Inno Setup installer, and publishes a GitHub Release with generated notes, `xscreen-windows-x64.exe`, `xscreen-windows-x64-setup.exe`, and `SHA256SUMS.txt`. Track runs in the [Actions tab](https://github.com/TheRaven815/xscreen/actions/workflows/release.yml).

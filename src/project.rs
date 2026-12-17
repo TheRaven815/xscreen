@@ -433,7 +433,7 @@ pub fn encode_project(doc: &ProjectDocument) -> io::Result<Vec<u8>> {
 
 pub fn decode_project(bytes: &[u8]) -> Result<ProjectDocument, String> {
     if bytes.len() < 16 || &bytes[..8] != MAGIC {
-        return Err("Not a valid xscreen project file.".into());
+        return Err("Not a valid XScreen project file.".into());
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if version != FORMAT_VERSION {

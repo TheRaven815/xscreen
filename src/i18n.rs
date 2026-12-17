@@ -304,8 +304,8 @@ impl Strings {
     }
     pub fn save_before_exit(&self) -> &'static str {
         self.pick(
-            "Save your changes before exiting xscreen?",
-            "xscreen’den çıkmadan önce değişiklikleri kaydetmek istiyor musunuz?",
+            "Save your changes before exiting XScreen?",
+            "XScreen’den çıkmadan önce değişiklikleri kaydetmek istiyor musunuz?",
         )
     }
     pub fn save_capture_before_exit(&self) -> &'static str {
@@ -582,7 +582,7 @@ impl Strings {
         self.pick("Checking GitHub…", "GitHub denetleniyor…")
     }
     pub fn update_current(&self) -> &'static str {
-        self.pick("xscreen is up to date.", "xscreen güncel.")
+        self.pick("XScreen is up to date.", "XScreen güncel.")
     }
     pub fn update_no_release(&self) -> &'static str {
         self.pick(
@@ -616,8 +616,8 @@ impl Strings {
     }
     pub fn update_ready(&self, tag: &str) -> String {
         match self.lang {
-            Lang::En => format!("{tag} verified. Install to restart xscreen."),
-            Lang::Tr => format!("{tag} doğrulandı. Kurulum xscreen’i yeniden başlatır."),
+            Lang::En => format!("{tag} verified. Install to restart XScreen."),
+            Lang::Tr => format!("{tag} doğrulandı. Kurulum XScreen’i yeniden başlatır."),
         }
     }
     pub fn update_install(&self) -> &'static str {
@@ -649,12 +649,12 @@ impl Strings {
                 "Doğrulama başarısız. Uygulama dosyası değiştirilmedi. Tekrar indirmeyi dene.",
             ),
             Failure::Storage => self.pick(
-                "Could not stage the update. Check free space and write access to the xscreen folder.",
-                "Güncelleme hazırlanamadı. Boş alanı ve xscreen klasörünün yazma iznini kontrol et.",
+                "Could not stage the update. Check free space and write access to the XScreen folder.",
+                "Güncelleme hazırlanamadı. Boş alanı ve XScreen klasörünün yazma iznini kontrol et.",
             ),
             Failure::PermissionDenied => self.pick(
-                "Cannot write to the xscreen folder (administrator permission required). Move the portable EXE to a writable folder, or install xscreen with the Setup installer.",
-                "xscreen klasörüne yazma izni yok (yönetici izni gerekiyor). Taşınabilir EXE’yi yazılabilir bir klasöre taşıyın veya Kurulum (Setup) sürümünü kullanın.",
+                "Cannot write to the XScreen folder (administrator permission required). Move the portable EXE to a writable folder, or install XScreen with the Setup installer.",
+                "XScreen klasörüne yazma izni yok (yönetici izni gerekiyor). Taşınabilir EXE’yi yazılabilir bir klasöre taşıyın veya Kurulum (Setup) sürümünü kullanın.",
             ),
             Failure::Worker => self.pick(
                 "The update task stopped. Try again.",
@@ -665,10 +665,10 @@ impl Strings {
     pub fn update_install_failed(&self, asset: &str) -> String {
         match self.lang {
             Lang::En => format!(
-                "Could not finish the update. You can download {asset} from GitHub Releases and replace the old file after closing xscreen."
+                "Could not finish the update. You can download {asset} from GitHub Releases and replace the old file after closing XScreen."
             ),
             Lang::Tr => format!(
-                "Güncelleme tamamlanamadı. GitHub sürümlerinden {asset} dosyasını indirip xscreen kapalıyken eski dosyanın yerine koyabilirsin."
+                "Güncelleme tamamlanamadı. GitHub sürümlerinden {asset} dosyasını indirip XScreen kapalıyken eski dosyanın yerine koyabilirsin."
             ),
         }
     }
@@ -779,8 +779,8 @@ impl Strings {
     }
     pub fn desc_save_folder(&self) -> &'static str {
         self.pick(
-            "Leave empty to use default Pictures\\xscreen directory",
-            "Boş bırakıldığında varsayılan Pictures\\xscreen klasörü kullanılır",
+            "Leave empty to use default Pictures\\XScreen directory",
+            "Boş bırakıldığında varsayılan Pictures\\XScreen klasörü kullanılır",
         )
     }
     pub fn lbl_copy_png(&self) -> &'static str {
@@ -947,7 +947,7 @@ impl Strings {
         self.pick("Take screenshot", "Ekran görüntüsü al")
     }
     pub fn tray_studio(&self) -> &'static str {
-        self.pick("Open xscreen", "xscreen'i aç")
+        self.pick("Open XScreen", "XScreen’i aç")
     }
     pub fn tray_folder(&self) -> &'static str {
         self.pick("Open capture folder", "Kayıt klasörünü aç")
@@ -963,17 +963,17 @@ impl Strings {
     pub fn notify_started(&self, hotkey: &str) -> String {
         match self.lang {
             Lang::En => format!(
-                "xscreen is ready. Press {hotkey} or click the tray icon to take a screenshot."
+                "XScreen is ready. Press {hotkey} or click the tray icon to take a screenshot."
             ),
             Lang::Tr => format!(
-                "xscreen hazır. Ekran görüntüsü almak için {hotkey} tuşuna basabilir veya tepsi simgesine tıklayabilirsin."
+                "XScreen hazır. Ekran görüntüsü almak için {hotkey} tuşuna basabilir veya tepsi simgesine tıklayabilirsin."
             ),
         }
     }
     pub fn notify_updated(&self, version: &str) -> String {
         match self.lang {
-            Lang::En => format!("Updated to v{version}. xscreen is ready in the system tray."),
-            Lang::Tr => format!("v{version} sürümüne güncellendi. xscreen sistem tepsisinde hazır."),
+            Lang::En => format!("Updated to v{version}. XScreen is ready in the system tray."),
+            Lang::Tr => format!("v{version} sürümüne güncellendi. XScreen sistem tepsisinde hazır."),
         }
     }
     pub fn notify_hotkey_fallback(&self, fallback: &str) -> String {
@@ -1096,7 +1096,7 @@ impl Strings {
         self.pick("Save project as…", "Projeyi farklı kaydet…")
     }
     pub fn project_file_filter(&self) -> &'static str {
-        self.pick("xscreen Project (*.xscreen)", "xscreen Projesi (*.xscreen)")
+        self.pick("XScreen Project (*.xscreen)", "XScreen Projesi (*.xscreen)")
     }
     pub fn project_raw_hint(&self) -> &'static str {
         self.pick(

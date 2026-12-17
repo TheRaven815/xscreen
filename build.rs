@@ -7,4 +7,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=assets/xscreen.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 }

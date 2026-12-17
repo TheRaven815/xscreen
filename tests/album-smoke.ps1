@@ -137,7 +137,7 @@ try {
     # 1. Open Album (empty state)
     [void][AlbumSmoke]::PostMessage($tray.Handle,0x111,[UIntPtr]::new(15),[IntPtr]::Zero)
     Start-Sleep -Seconds 2
-    $window = Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -like 'xscreen —*' } | Select-Object -First 1
+    $window = Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -clike 'XScreen —*' } | Select-Object -First 1
     if (!$window) { throw 'Studio window did not open.' }
     [void][AlbumSmoke]::SetWindowPos($window.Handle,[IntPtr]::Zero,140,80,1036,699,0x4)
     Start-Sleep -Milliseconds 400
@@ -239,13 +239,13 @@ try {
     if (!@(Get-Windows $app.Id | Where-Object { $_.Title -like '*Capture' -and $_.Visible }).Count) { throw 'Capture button failed.' }
     Press-Key 27 # Escape
     Start-Sleep -Seconds 1
-    $window = Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -like 'xscreen —*' } | Select-Object -First 1
+    $window = Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -clike 'XScreen —*' } | Select-Object -First 1
     if (!$window) { throw 'Studio failed to return after Escape.' }
 
     # Close window -> stays in tray
     [void][AlbumSmoke]::PostMessage($window.Handle,0x10,[UIntPtr]::Zero,[IntPtr]::Zero)
     Start-Sleep -Seconds 1
-    if (@(Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -like 'xscreen —*' }).Count) { throw 'Close did not hide window.' }
+    if (@(Get-Windows $app.Id | Where-Object { $_.Visible -and $_.Title -like 'XScreen —*' }).Count) { throw 'Close did not hide window.' }
     if ($app.HasExited) { throw 'Closing window quit application.' }
 
     # Clean exit

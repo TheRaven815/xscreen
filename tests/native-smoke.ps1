@@ -74,7 +74,7 @@ $priorAppData = $env:APPDATA
 $priorPerf = $env:XSCREEN_PERF
 $scratch = $null
 $app = $null
-if ([System.Threading.Mutex]::TryOpenExisting('Local\xscreen.single_instance',[ref]$null)) { throw 'Close xscreen before the native test.' }
+if ([System.Threading.Mutex]::TryOpenExisting('Local\xscreen.single_instance',[ref]$null)) { throw 'Close XScreen before the native test.' }
 try {
     if ($DragBenchmark -or $Performance) {
         $scratch = Join-Path ([IO.Path]::GetTempPath()) "xscreen-drag-$([guid]::NewGuid())"
@@ -114,7 +114,7 @@ try {
     }
     if ($app.HasExited) { throw "App exited during startup ($($app.ExitCode))." }
     $windows = Get-AppWindows $app.Id
-    foreach ($window in @($windows | Where-Object { $_.Visible -and $_.Title -like 'xscreen*' })) {
+    foreach ($window in @($windows | Where-Object { $_.Visible -and $_.Title -like 'XScreen*' })) {
         $bounds = [XscreenSmoke+Rect]::new()
         [void][XscreenSmoke]::GetWindowRect($window.Handle, [ref]$bounds)
         if ($bounds.Left -gt -10000) { throw 'Visible application window at startup.' }
@@ -171,11 +171,11 @@ try {
             if ($mode -eq 'studio') {
                 [void][XscreenSmoke]::PostMessage($tray.Handle, 0x111, [UIntPtr]::new(16), [IntPtr]::Zero)
                 Start-Sleep -Seconds 1
-                if (!(Get-AppWindows $app.Id | Where-Object { $_.Visible -and $_.Title -like 'xscreen*' -and $_.Title -ne 'xscreen' })) { throw 'Studio did not open.' }
+                if (!(Get-AppWindows $app.Id | Where-Object { $_.Visible -and $_.Title -clike 'XScreen*' -and $_.Title -ne 'XScreen' })) { throw 'Studio did not open.' }
             }
             [void][XscreenSmoke]::PostMessage($tray.Handle, 0x312, [UIntPtr]::new(1), [IntPtr]::Zero)
             Start-Sleep -Milliseconds 1200
-            $overlays = @(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'xscreen*Capture' -and $_.Visible })
+            $overlays = @(Get-AppWindows $app.Id | Where-Object { $_.Title -clike 'XScreen*Capture' -and $_.Visible })
             if ($overlays.Count -ne [XscreenSmoke]::Monitors().Count) { throw "Missing overlay: $mode" }
             if ($mode -eq 'studio') {
                 $point = [XscreenSmoke+Point]::new()
@@ -213,7 +213,7 @@ try {
     # WM_HOTKEY: post the OS notification to the app's hidden window.
     [void][XscreenSmoke]::PostMessage($tray.Handle, 0x312, [UIntPtr]::new(1), [IntPtr]::Zero)
     Start-Sleep -Seconds 3
-    $overlay = Get-AppWindows $app.Id | Where-Object { $_.Title -like 'xscreen*Capture' -and $_.Visible }
+    $overlay = Get-AppWindows $app.Id | Where-Object { $_.Title -clike 'XScreen*Capture' -and $_.Visible }
     if (!$overlay) { throw 'Capture window did not open.' }
     $monitors = [XscreenSmoke]::Monitors()
     if (@($overlay).Count -ne $monitors.Count) { throw 'Overlay count differs from monitor count.' }
@@ -239,18 +239,18 @@ try {
     }
     [void][XscreenSmoke]::PostMessage($tray.Handle, 0x312, [UIntPtr]::new(1), [IntPtr]::Zero)
     Start-Sleep -Seconds 1
-    if (@(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'xscreen*Capture' -and $_.Visible }).Count) {
+    if (@(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'XScreen*Capture' -and $_.Visible }).Count) {
         throw 'Second shortcut did not close the overlay.'
     }
     # Tray double-click event.
     [void][XscreenSmoke]::PostMessage($tray.Handle, 0x8001, [UIntPtr]::Zero, [IntPtr]::new(0x203))
     Start-Sleep -Seconds 2
-    if (!@(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'xscreen*Capture' -and $_.Visible }).Count) {
+    if (!@(Get-AppWindows $app.Id | Where-Object { $_.Title -clike 'XScreen*Capture' -and $_.Visible }).Count) {
         throw 'Tray double-click did not open the capture view.'
     }
     [void][XscreenSmoke]::PostMessage($tray.Handle, 0x7e, [UIntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Seconds 1
-    if (@(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'xscreen*Capture' -and $_.Visible }).Count) {
+    if (@(Get-AppWindows $app.Id | Where-Object { $_.Title -like 'XScreen*Capture' -and $_.Visible }).Count) {
         throw 'Display change did not cancel capture.'
     }
     [void][XscreenSmoke]::PostMessage($tray.Handle, 0x111, [UIntPtr]::new(11), [IntPtr]::Zero)

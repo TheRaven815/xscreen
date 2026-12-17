@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(not(target_os = "windows"))]
-compile_error!("xscreen currently supports Windows 10/11 only.");
+compile_error!("XScreen currently supports Windows 10/11 only.");
 
 mod album;
 mod app;
@@ -68,8 +68,11 @@ fn main() {
     }
     let (updates, pending_install) = std::sync::mpsc::channel();
     let options = eframe::NativeOptions {
+        // Glow swaps each monitor and the hidden root serially. Let Windows
+        // present them independently instead of blocking input on each vblank.
+        vsync: false,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("xscreen")
+            .with_title("XScreen")
             .with_position([-32000.0, -32000.0])
             .with_inner_size([1.0, 1.0])
             .with_decorations(false)
@@ -78,12 +81,12 @@ fn main() {
             .with_taskbar(false)
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/xscreen.png"))
-                    .expect("embedded xscreen icon must be a valid PNG"),
+                    .expect("embedded XScreen icon must be a valid PNG"),
             ),
         ..Default::default()
     };
     if let Err(error) = eframe::run_native(
-        "xscreen",
+        "XScreen",
         options,
         Box::new(move |cc| {
             let app = app::App::new(cc, updates, launch_mode)?;
@@ -92,7 +95,7 @@ fn main() {
         }),
     ) {
         tracing::error!(%error, "app failed to start");
-        eprintln!("xscreen: {error}");
+        eprintln!("XScreen: {error}");
     }
     drop(single_instance);
     if let Ok((staged, lang)) = pending_install.try_recv() {

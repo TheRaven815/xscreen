@@ -549,7 +549,7 @@ fn regular_file(path: &Path) -> io::Result<bool> {
 fn invalid_stage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "invalid xscreen update staging data",
+        "invalid XScreen update staging data",
     )
 }
 
@@ -566,7 +566,7 @@ fn show_failure(lang: Lang, error: Option<&io::Error>, backup: Option<&Path>) {
         MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("xscreen"),
+            w!("XScreen"),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -582,7 +582,7 @@ fn show_setup_failure(lang: Lang, error: Option<&io::Error>) {
         MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("xscreen"),
+            w!("XScreen"),
             MB_OK | MB_ICONERROR,
         );
     }

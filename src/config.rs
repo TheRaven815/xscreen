@@ -362,7 +362,7 @@ pub struct Config {
     pub repeat_hotkey: Option<Hotkey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_capture: Option<LastCaptureRegion>,
-    /// Empty: `Pictures/xscreen`.
+    /// Empty: `Pictures/XScreen`.
     pub save_dir: String,
     pub copy_png: bool,
     pub include_cursor: bool,

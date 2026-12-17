@@ -1,13 +1,13 @@
 [package]
 name = "xscreen"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "Native screen capture for Windows"
 
 [package.metadata.winresource]
 ProductName = "XScreen"
 FileDescription = "XScreen"
-LegalCopyright = "xscreen"
+LegalCopyright = "XScreen"
 
 [build-dependencies]
 winresource = "0.1.34"

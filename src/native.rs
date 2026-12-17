@@ -812,7 +812,7 @@ fn encode_png_with_compression(
 pub fn pictures_dir() -> Option<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
-        let folder = PathBuf::from(path.to_string().unwrap_or_default()).join("xscreen");
+        let folder = PathBuf::from(path.to_string().unwrap_or_default()).join("XScreen");
         CoTaskMemFree(Some(path.0.cast()));
         Some(folder)
     }
@@ -823,7 +823,7 @@ pub fn save_png_at(bytes: &[u8], path: &std::path::Path) -> std::io::Result<()> 
     crate::storage::replace(path, bytes)
 }
 
-/// `YYYY-MM-DD_HH-mm-ss.png`, çakışırsa `_2`. Üzerine yazmaz. `folder` boşsa Resimler/xscreen.
+/// `YYYY-MM-DD_HH-mm-ss.png`, çakışırsa `_2`. Üzerine yazmaz. `folder` boşsa Resimler/XScreen.
 pub fn save_png(bytes: &[u8], folder: Option<&std::path::Path>) -> std::io::Result<PathBuf> {
     let owned;
     let folder = if let Some(folder) = folder {
@@ -1025,8 +1025,8 @@ pub fn snap_edge(start: i32, length: u32, targets: &[i32]) -> i32 {
     start + if cost(start, a) <= cost(end, b) { a } else { b }
 }
 
-pub const COUNTDOWN_TITLE: &str = "xscreen · Countdown";
-pub const SCROLL_HUD_TITLE: &str = "xscreen · Scroll Capture";
+pub const COUNTDOWN_TITLE: &str = "XScreen · Countdown";
+pub const SCROLL_HUD_TITLE: &str = "XScreen · Scroll Capture";
 
 /// Position the floating scrolling-capture HUD outside `capture_region` (preferably above or below)
 /// without stealing focus from the scrolling target window.
@@ -1344,7 +1344,7 @@ pub fn retry_export(message: &str) -> bool {
         MessageBoxW(
             None,
             windows::core::PCWSTR(text.as_ptr()),
-            w!("xscreen"),
+            w!("XScreen"),
             MB_RETRYCANCEL | MB_ICONWARNING,
         ) == IDRETRY
     }
@@ -1470,7 +1470,7 @@ pub fn pick_folder_path(
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\xscreen.single_instance";
 const TRAY_CLASS: &str = "xscreen.tray";
 const TRAY_DISPLAY_NAME: &str = "XScreen";
-pub const MAIN_WINDOW_PREFIX: &str = "xscreen — ";
+pub const MAIN_WINDOW_PREFIX: &str = "XScreen — ";
 const HOTKEY_CAPTURE_SUBCLASS_ID: usize = 2;
 #[cfg(not(test))]
 const PASTE_SHORTCUT_SUBCLASS_ID: usize = 3;
@@ -2568,7 +2568,7 @@ impl Native {
                 let hwnd = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("xscreen.tray"),
-                    w!("xscreen"),
+                    w!("XScreen"),
                     WINDOW_STYLE::default(),
                     0,
                     0,
@@ -3130,7 +3130,7 @@ mod tests {
                     )
                 };
                 let background = create(w!("Probe backdrop"), SS_BLACKRECT, 24);
-                let studio = create(w!("xscreen — Probe"), SS_WHITERECT, 8);
+                let studio = create(w!("XScreen — Probe"), SS_WHITERECT, 8);
                 let _ = ShowWindow(background.0, SW_SHOWNOACTIVATE);
                 let _ = UpdateWindow(background.0);
                 DwmFlush().unwrap();
