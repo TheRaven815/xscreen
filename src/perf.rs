@@ -240,8 +240,8 @@ impl Session {
             "working_set_peak_bytes": peak.memory.max(end), "working_set_end_bytes": end});
         drop(peak);
         drop(sampler);
-        if let Some(dir) = std::env::var_os("APPDATA") {
-            let path = std::path::PathBuf::from(dir).join("xscreen/perf.jsonl");
+        if let Some(dir) = crate::storage::profile_dir() {
+            let path = dir.join("perf.jsonl");
             crate::cap_log_file(&path, 1024 * 1024, 512 * 1024);
             if let Ok(mut out) = std::fs::OpenOptions::new()
                 .create(true)

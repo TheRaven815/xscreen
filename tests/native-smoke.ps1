@@ -76,12 +76,11 @@ $scratch = $null
 $app = $null
 if ([System.Threading.Mutex]::TryOpenExisting('Local\xscreen.single_instance',[ref]$null)) { throw 'Close XScreen before the native test.' }
 try {
-    if ($DragBenchmark -or $Performance) {
-        $scratch = Join-Path ([IO.Path]::GetTempPath()) "xscreen-drag-$([guid]::NewGuid())"
-        New-Item -ItemType Directory -Path "$scratch\xscreen", "$scratch\captures" | Out-Null
-        $env:APPDATA = $scratch
-        @{ hotkey_key=123; hotkey_modifiers=6; save_dir="$scratch\captures"; greeted=$true; lang='en' } | ConvertTo-Json | Set-Content "$scratch\xscreen\config.json"
-    }
+    # Even a plain smoke run can persist settings or clear a recovery file on exit.
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "xscreen-smoke-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path "$scratch\xscreen", "$scratch\captures" | Out-Null
+    $env:APPDATA = $scratch
+    @{ hotkey_key=123; hotkey_modifiers=6; save_dir="$scratch\captures"; greeted=$true; lang='en' } | ConvertTo-Json | Set-Content "$scratch\xscreen\config.json"
     if ($DragBenchmark) {
         Add-Type -AssemblyName System.Drawing
         $image = [System.Drawing.Bitmap]::new(3840,2160)

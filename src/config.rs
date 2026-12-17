@@ -470,7 +470,7 @@ impl Config {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("xscreen").join("config.json"))
+    crate::storage::profile_dir().map(|dir| dir.join("config.json"))
 }
 
 fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
@@ -572,6 +572,34 @@ fn parse(text: &str) -> Option<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_profiles_isolate_settings_captures_and_recovery() {
+        let profile = crate::storage::profile_dir().unwrap();
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            assert_ne!(profile, PathBuf::from(roaming).join("xscreen"));
+        }
+        assert!(config_path().unwrap().starts_with(&profile));
+        assert!(Config::default().save_folder().unwrap().starts_with(&profile));
+        let recovery = crate::project::recovery_path().unwrap();
+        assert!(recovery.starts_with(&profile));
+        let config = Config {
+            save_dir: profile.join("custom").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        config.save().unwrap();
+        std::fs::write(&recovery, b"unsaved project").unwrap();
+
+        std::thread::spawn(|| {
+            assert_eq!(Config::load(), Config::default());
+            Config::default().save().unwrap();
+            crate::project::clear_recovery();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(Config::load(), config);
+        assert_eq!(std::fs::read(recovery).unwrap(), b"unsaved project");
+    }
 
     #[test]
     fn migrated_settings_keep_unicode_language_and_toolbar_across_saves() {

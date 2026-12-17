@@ -7336,13 +7336,7 @@ mod tests {
             recording_target: HotkeyTarget::Capture,
             recording_modifiers: 0,
             recording_started_frame: 0,
-            config: Config {
-                save_dir: std::env::temp_dir()
-                    .join("xscreen-ui-smoke-absent")
-                    .to_string_lossy()
-                    .into_owned(),
-                ..Config::default()
-            },
+            config: Config::default(),
             folder_draft: String::new(),
             error: None,
             applying: false,

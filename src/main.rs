@@ -48,8 +48,7 @@ fn main() {
     }
     install_panic_hook();
     // Hata günlüğü dışında ekran görüntüsü veya kullanıcı verisi yazılmaz.
-    let log = std::env::var_os("APPDATA").and_then(|dir| {
-        let dir = std::path::PathBuf::from(dir).join("xscreen");
+    let log = storage::profile_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join("error.log");
         cap_log_file(&path, 128 * 1024, 64 * 1024);
@@ -147,10 +146,8 @@ fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "?".into());
-        if let Some(dir) = std::env::var_os("APPDATA") {
-            let path = std::path::PathBuf::from(dir)
-                .join("xscreen")
-                .join("crash.log");
+        if let Some(dir) = storage::profile_dir() {
+            let path = dir.join("crash.log");
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }

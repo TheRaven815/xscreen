@@ -809,6 +809,12 @@ fn encode_png_with_compression(
     Ok(out)
 }
 
+#[cfg(test)]
+pub fn pictures_dir() -> Option<PathBuf> {
+    crate::storage::profile_dir().map(|dir| dir.join("Pictures").join("XScreen"))
+}
+
+#[cfg(not(test))]
 pub fn pictures_dir() -> Option<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;

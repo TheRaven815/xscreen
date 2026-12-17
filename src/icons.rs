@@ -32,10 +32,11 @@ pub enum Glyph {
     Check,
     Sun,
     Moon,
+    Refresh,
 }
 
 impl Glyph {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Select,
         Self::Arrow,
         Self::Line,
@@ -61,6 +62,7 @@ impl Glyph {
         Self::Check,
         Self::Sun,
         Self::Moon,
+        Self::Refresh,
     ];
 }
 
@@ -696,6 +698,28 @@ fn glyph_ops(glyph: Glyph) -> Vec<Op> {
 
         // Sleek Lucide redo-2
         Glyph::Redo => undo_redo_ops(false, W),
+
+        Glyph::Refresh => {
+            // Continue the clockwise arc along its tangent into the arrowhead.
+            let mut curve = arc(12.0, 12.0, 8.5, PI * 0.08, PI * 1.75, 32);
+            let tip = Pt(21.0, 9.0);
+            curve.push(tip);
+            vec![
+                Op::Stroke {
+                    shape: Shape::Polyline { pts: curve, closed: false },
+                    width: W,
+                    alpha: 1.0,
+                },
+                Op::Stroke {
+                    shape: Shape::Polyline {
+                        pts: vec![Pt(15.3, 9.0), tip, Pt(21.0, 3.3)],
+                        closed: false,
+                    },
+                    width: W,
+                    alpha: 1.0,
+                },
+            ]
+        }
 
         // Crisp Lucide trash-2
         Glyph::Delete => vec![

@@ -4,6 +4,21 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(not(test))]
+pub fn profile_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("xscreen"))
+}
+
+// UI tests exercise real persistence (including quit-time recovery cleanup).
+// Never change process-wide APPDATA or fall back to the signed-in user's files.
+#[cfg(test)]
+pub fn profile_dir() -> Option<PathBuf> {
+    thread_local! {
+        static PROFILE: tempfile::TempDir = tempfile::tempdir().expect("create test profile");
+    }
+    Some(PROFILE.with(|dir| dir.path().to_owned()))
+}
+
 // Stage in the destination directory so publication never crosses volumes.
 fn stage(dir: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     std::fs::create_dir_all(dir)?;

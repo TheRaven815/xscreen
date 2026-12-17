@@ -320,17 +320,13 @@ pub(super) fn draw_ui_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, co
             painter.line_segment([pt(1.8, 1.8), pt(5.4, 5.4)], stroke);
         }
         UiIcon::Refresh => {
-            let r = 4.7 * s;
-            let pts: Vec<_> = (0..=12)
-                .map(|i| {
-                    let a = -0.35 + (i as f32 / 12.0) * std::f32::consts::PI * 1.58;
-                    c + egui::vec2(a.cos() * r, a.sin() * r)
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, stroke));
-            let tip = pt(4.8, -1.8);
-            painter.line_segment([tip, pt(2.1, -2.8)], stroke);
-            painter.line_segment([tip, pt(5.3, -4.5)], stroke);
+            crate::icons::paint_glyph(
+                painter,
+                rect,
+                rect.width().min(rect.height()).max(13.5),
+                crate::icons::Glyph::Refresh,
+                color,
+            );
         }
         UiIcon::Update => {
             painter.line_segment([pt(0.0, -5.0), pt(0.0, 2.0)], stroke);

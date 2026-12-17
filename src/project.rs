@@ -519,8 +519,7 @@ pub fn load_project_file(path: &Path) -> Result<ProjectDocument, String> {
 }
 
 pub fn recovery_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(|dir| PathBuf::from(dir).join("xscreen").join("recovery.xscreen"))
+    crate::storage::profile_dir().map(|dir| dir.join("recovery.xscreen"))
 }
 
 pub fn has_recovery_at(path: &Path) -> bool {

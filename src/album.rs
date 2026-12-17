@@ -49,8 +49,7 @@ impl AlbumMetaStore {
         }
         #[cfg(not(test))]
         {
-            std::env::var_os("APPDATA")
-                .map(|dir| PathBuf::from(dir).join("xscreen").join("album-meta.json"))
+            crate::storage::profile_dir().map(|dir| dir.join("album-meta.json"))
         }
     }
 
