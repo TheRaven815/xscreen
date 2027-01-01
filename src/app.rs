@@ -3251,6 +3251,11 @@ impl App {
                     .with_window_level(egui::WindowLevel::AlwaysOnTop)
                     .with_visible(false),
                 |viewport_ctx, _| {
+                    if !self.overlay[index].shown
+                        && let Err(error) = crate::native::remove_overlay_frame(&title)
+                    {
+                        tracing::error!(%error, "overlay frame removal failed");
+                    }
                     want_overlay_cursor = self.capture_display(
                         viewport_ctx,
                         display,

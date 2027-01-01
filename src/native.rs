@@ -61,6 +61,36 @@ pub enum OverlayCursor {
     TextPinpoint,
 }
 
+/// winit only hides the caption of an undecorated window: `WS_CAPTION` stays set and
+/// `WM_NCCALCSIZE` reclaims its space. Some OpenGL presentation paths still leave room
+/// for that frame, drawing the overlay (8, 31) px away from where it receives clicks.
+/// Drop the frame styles for real, before the first buffer swap.
+pub fn remove_overlay_frame(title: &str) -> Result<()> {
+    unsafe { remove_frame(find_own_window(title)?) }
+}
+
+fn frameless_style(style: u32) -> u32 {
+    (style & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU).0) | WS_POPUP.0
+}
+
+unsafe fn remove_frame(hwnd: HWND) -> Result<()> {
+    unsafe {
+        // The subclass keeps winit from restoring the styles when it shows the window.
+        SetWindowSubclass(hwnd, Some(overlay_subclass_proc), 1, 0).ok()?;
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        SetWindowLongW(hwnd, GWL_STYLE, frameless_style(style) as i32);
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    }
+}
+
 pub fn fit_overlay(
     title: &str,
     bounds: Region,
@@ -184,6 +214,17 @@ unsafe extern "system" fn overlay_subclass_proc(
             let _ = SetCursor(Some(HCURSOR(dw_ref_data as *mut _)));
             return LRESULT(1);
         }
+        if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 {
+            let styles = &mut *(lparam.0 as *mut STYLESTRUCT);
+            styles.styleNew = frameless_style(styles.styleNew);
+        }
+        // Without DWM's frame, DefWindowProc answers activation by painting a classic
+        // caption over the overlay. An lParam of -1 tells it to leave the frame alone.
+        let lparam = if msg == WM_NCACTIVATE {
+            LPARAM(-1)
+        } else {
+            lparam
+        };
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, Some(overlay_subclass_proc), uid);
         }
@@ -3095,6 +3136,42 @@ unsafe fn open_file(hwnd: HWND, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_frame_stays_removed_when_styles_are_restored() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("XScreen frame test"),
+                WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let client_size = || {
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect).unwrap();
+                (rect.right, rect.bottom)
+            };
+            assert_ne!(client_size(), (300, 200));
+            remove_frame(hwnd).unwrap();
+            assert_eq!(client_size(), (300, 200));
+
+            // winit rewrites the whole style whenever a window flag changes.
+            SetWindowLongW(hwnd, GWL_STYLE, (WS_CAPTION | WS_SYSMENU).0 as i32);
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let _ = DestroyWindow(hwnd);
+            assert_eq!(style & WS_CAPTION.0, 0);
+            assert_ne!(style & WS_POPUP.0, 0);
+        }
+    }
 
     #[test]
     #[ignore = "shows small black/white test windows on a live Windows desktop"]
