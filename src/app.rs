@@ -8532,6 +8532,110 @@ mod tests {
     }
 
     #[test]
+    fn album_preview_tag_row_is_usable_and_the_grid_stays_in_place() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut app = stub_app();
+        let s = crate::i18n::Strings::new(app.config.lang);
+        for name in ["first.png", "second.png"] {
+            app.album.entries.push(crate::album::Entry {
+                path: name.into(),
+                name: name.into(),
+                name_lower: name.into(),
+                bytes: 64,
+                modified: std::time::SystemTime::now(),
+            });
+        }
+        let render = |app: &mut App, events| {
+            let mut input = studio_raw_input();
+            input.events = events;
+            ctx.run(input, |ctx| ui::show(app, ctx))
+        };
+        // The grid is painted before the preview, so the first match is the one behind it.
+        let text_at = |out: &egui::FullOutput, text: &str| {
+            out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut App, pos| {
+            render(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+
+        render(&mut app, vec![]);
+        let grid = render(&mut app, vec![]);
+        let behind = ["second.png", s.favorites_only(), s.date_all(), s.select_all_label()];
+        let before = behind.map(|text| text_at(&grid, text).expect(text));
+
+        let preview = |path: &str| crate::album::AlbumPreview {
+            transparent: false,
+            path: path.into(),
+            texture: Some(ctx.load_texture(
+                "test-album-tags",
+                egui::ColorImage::filled([64, 64], Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            )),
+            size: Some([64, 64]),
+            loading: false,
+            error: None,
+            zoom: 1.0,
+            fit_mode: true,
+            pan: egui::Vec2::ZERO,
+        };
+        app.album.preview = Some(preview("first.png"));
+        render(&mut app, vec![]);
+        let open = render(&mut app, vec![]);
+        assert_eq!(behind.map(|text| text_at(&open, text).expect(text)), before);
+
+        let input = text_at(&open, s.tag_add_hint()).expect("tag input");
+        click(&mut app, input);
+        assert!(app.album.preview.is_some(), "clicking the tag input closed the preview");
+        render(&mut app, vec![egui::Event::Text("iş".into())]);
+        assert_eq!(app.album.preview_tag_draft, "iş");
+
+        // Arrow keys move the text cursor instead of switching images while typing.
+        studio_key_frame(&mut app, &ctx, egui::Key::ArrowRight, true);
+        let current = |app: &App| app.album.preview.as_ref().unwrap().path.clone();
+        assert_eq!(current(&app), std::path::Path::new("first.png"));
+
+        let out = render(&mut app, vec![]);
+        click(&mut app, text_at(&out, s.tag_add_btn()).expect("tag button"));
+        assert!(app.album.preview.is_some(), "clicking the tag button closed the preview");
+        assert_eq!(app.album.tags_for(std::path::Path::new("first.png")), ["iş"]);
+        assert!(app.album.preview_tag_draft.is_empty());
+
+        // The tag can be removed from its chip, and the space beside the image still closes.
+        render(&mut app, vec![]);
+        let out = render(&mut app, vec![]);
+        click(&mut app, text_at(&out, "#iş ×").expect("tag chip"));
+        assert!(app.album.tags_for(std::path::Path::new("first.png")).is_empty());
+        assert!(app.album.preview.is_some());
+        click(&mut app, egui::pos2(200.0, 400.0));
+        assert!(app.album.preview.is_none());
+
+        // Date dropdown.
+        render(&mut app, vec![]);
+        click(&mut app, before[2]);
+        render(&mut app, vec![]);
+        let out = render(&mut app, vec![]);
+        click(&mut app, text_at(&out, s.date_last_7()).expect("date option"));
+        assert!(app.album.date_range == crate::album::DateRangeFilter::Last7Days);
+    }
+
+    #[test]
     fn degenerate_and_flat_shapes_keep_bounded_tessellation_geometry() {
         let ctx = egui::Context::default();
         let bounds = Region {

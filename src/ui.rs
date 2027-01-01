@@ -2161,15 +2161,14 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
         app.album.select_all_filtered();
     }
 
-    // Compact filter bar: Favorites toggle, Date range, Tag filter, Select all
-    if !preview_open {
-        render_album_filter_bar(app, ui, p, s);
-        if app.album.selected_count() > 0 {
-            ui.add_space(6.0);
-            render_album_batch_bar(app, ui, p, s);
-        }
+    // Compact filter bar: Favorites toggle, Date range, Tag filter, Select all.
+    // It stays behind the preview so the grid does not move; the modal blocks its input.
+    render_album_filter_bar(app, ui, p, s);
+    if app.album.selected_count() > 0 {
         ui.add_space(6.0);
+        render_album_batch_bar(app, ui, p, s);
     }
+    ui.add_space(6.0);
 
     let total = app.album.update_filter();
     if !preview_open && total == 0 {
@@ -2670,6 +2669,74 @@ fn gallery_view(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     }
 }
 
+/// A dropdown that matches the `compact_btn` controls beside it.
+fn filter_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    p: Palette,
+    options: impl FnOnce(&mut egui::Ui),
+) {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(LABEL_SIZE),
+        p.text,
+    );
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 32.0, CONTROL_H),
+        egui::Sense::click(),
+    );
+    let id = egui::Id::new(id);
+    let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let lit = open || resp.hovered();
+    ui.painter()
+        .rect_filled(rect, RADIUS_SM, if lit { p.hover } else { p.panel });
+    ui.painter().rect_stroke(
+        rect,
+        RADIUS_SM,
+        Stroke::new(1.0_f32, if lit { p.muted } else { p.line }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        p.text,
+    );
+    draw_ui_icon(
+        ui.painter(),
+        Rect::from_center_size(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            Vec2::splat(13.5),
+        ),
+        UiIcon::ChevronDown,
+        if lit { p.text } else { p.muted },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, label));
+    focus_ring(ui, &resp, p);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    egui::Popup::menu(&resp)
+        .id(id)
+        .frame(
+            egui::Frame::new()
+                .inner_margin(4)
+                .corner_radius(RADIUS_MD_U8)
+                .fill(p.bar)
+                .stroke(Stroke::new(1.0_f32, p.line)),
+        )
+        .show(|ui| {
+            ui.set_min_width(rect.width().max(132.0));
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, options);
+        });
+}
+
+fn filter_option(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
+    let clicked = ui.add(egui::Button::selectable(selected, text)).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
 fn render_album_filter_bar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Strings) {
     use crate::album::DateRangeFilter;
     let starred_count = app.album.starred_count();
@@ -2712,20 +2779,19 @@ fn render_album_filter_bar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Str
             DateRangeFilter::Last30Days => s.date_last_30(),
             DateRangeFilter::Custom => s.date_custom(),
         };
-        egui::ComboBox::from_id_salt("album_date_filter")
-            .selected_text(RichText::new(date_label).size(LABEL_SIZE))
-            .width(120.0)
-            .show_ui(ui, |ui| {
-                for (val, text) in [
-                    (DateRangeFilter::All, s.date_all()),
-                    (DateRangeFilter::Today, s.date_today()),
-                    (DateRangeFilter::Last7Days, s.date_last_7()),
-                    (DateRangeFilter::Last30Days, s.date_last_30()),
-                    (DateRangeFilter::Custom, s.date_custom()),
-                ] {
-                    ui.selectable_value(&mut app.album.date_range, val, text);
+        filter_dropdown(ui, "album_date_filter", date_label, p, |ui| {
+            for (val, text) in [
+                (DateRangeFilter::All, s.date_all()),
+                (DateRangeFilter::Today, s.date_today()),
+                (DateRangeFilter::Last7Days, s.date_last_7()),
+                (DateRangeFilter::Last30Days, s.date_last_30()),
+                (DateRangeFilter::Custom, s.date_custom()),
+            ] {
+                if filter_option(ui, app.album.date_range == val, text) {
+                    app.album.date_range = val;
                 }
-            });
+            }
+        });
 
         if app.album.date_range == DateRangeFilter::Custom {
             ui.add_sized(
@@ -2754,30 +2820,21 @@ fn render_album_filter_bar(app: &mut App, ui: &mut egui::Ui, p: Palette, s: &Str
                 .as_ref()
                 .map(|t| format!("#{t}"))
                 .unwrap_or_else(|| s.all_tags_label().to_owned());
-            egui::ComboBox::from_id_salt("album_tag_filter")
-                .selected_text(RichText::new(tag_selected_text).size(LABEL_SIZE))
-                .width(126.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(app.album.active_tag.is_none(), s.all_tags_label())
-                        .clicked()
-                    {
-                        app.album.active_tag = None;
+            filter_dropdown(ui, "album_tag_filter", &tag_selected_text, p, |ui| {
+                if filter_option(ui, app.album.active_tag.is_none(), s.all_tags_label()) {
+                    app.album.active_tag = None;
+                }
+                for (tag, count) in &all_tags {
+                    let active = app
+                        .album
+                        .active_tag
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(tag));
+                    if filter_option(ui, active, &format!("#{tag} ({count})")) {
+                        app.album.active_tag = Some(tag.clone());
                     }
-                    for (tag, count) in &all_tags {
-                        let active = app
-                            .album
-                            .active_tag
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(tag));
-                        if ui
-                            .selectable_label(active, format!("#{tag} ({count})"))
-                            .clicked()
-                        {
-                            app.album.active_tag = Some(tag.clone());
-                        }
-                    }
-                });
+                }
+            });
         }
 
         if app.album.has_active_filters()
@@ -4146,7 +4203,9 @@ fn render_album_preview(
 
     // Keep drawing the preview while a keyboard navigation request is handled.
     let mut nav_to = None;
-    if app.album.deletion.is_none() {
+    let tag_input = egui::Id::new("xscreen_album_lightbox_tag");
+    let typing_tag = ctx.memory(|m| m.has_focus(tag_input));
+    if app.album.deletion.is_none() && !typing_tag {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
             nav_to = prev_target.clone();
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
@@ -4321,56 +4380,81 @@ fn render_album_preview(
                 },
             );
 
-            // Compact inline tag editor row inside preview
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                let existing_tags: Vec<String> = app.album.tags_for(&cur_path).to_vec();
-                let mut remove_tag_name: Option<String> = None;
-                for tag in &existing_tags {
-                    let chip = egui::Button::new(
-                        RichText::new(format!("#{tag} ×"))
-                            .size(CAPTION_SIZE)
-                            .color(p.text),
-                    )
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.line))
-                    .corner_radius(CornerRadius::same(4));
-                    if ui.add(chip).clicked() {
-                        remove_tag_name = Some(tag.clone());
-                    }
-                }
-                if let Some(t) = remove_tag_name {
-                    app.album.remove_tag(std::slice::from_ref(&cur_path), &t);
-                }
-                let te = ui.add_sized(
-                    egui::vec2(170.0, 22.0),
-                    egui::TextEdit::singleline(&mut app.album.preview_tag_draft)
-                        .hint_text(s.tag_add_hint())
-                        .font(egui::FontId::proportional(CAPTION_SIZE)),
-                );
-                let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || compact_btn(
-                        ui,
-                        Some(UiIcon::Tag),
-                        Some(s.tag_add_btn()),
-                        s.tag_add_btn(),
-                        !app.album.preview_tag_draft.trim().is_empty(),
-                        BtnKind::Subtle,
-                        p,
-                    )
-                    .clicked();
-                if submit && !app.album.preview_tag_draft.trim().is_empty() {
-                    let raw = std::mem::take(&mut app.album.preview_tag_draft);
-                    app.album.add_tags(std::slice::from_ref(&cur_path), &raw);
-                }
-            });
-
-            // Center image stage
-            let stage_rect = Rect::from_min_max(
-                egui::pos2(screen.min.x, header_rect.max.y),
-                screen.max,
+            // Tag row: its own strip under the header, above the image stage.
+            let tags_bg = ui.painter().add(egui::Shape::Noop);
+            let tags_area = Rect::from_min_max(
+                header_rect.left_bottom() + egui::vec2(12.0, 6.0),
+                egui::pos2(screen.right() - 12.0, screen.bottom()),
             );
+            let tags_layout =
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+            let tags_bottom = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(
+                            tags_area.min,
+                            egui::vec2(tags_area.width(), CONTROL_H),
+                        ))
+                        .layout(tags_layout),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        let existing_tags: Vec<String> = app.album.tags_for(&cur_path).to_vec();
+                        let mut remove_tag_name: Option<String> = None;
+                        for tag in &existing_tags {
+                            let label = format!("#{tag} ×");
+                            if compact_btn(ui, None, Some(&label), &label, true, BtnKind::Subtle, p)
+                                .clicked()
+                            {
+                                remove_tag_name = Some(tag.clone());
+                            }
+                        }
+                        if let Some(t) = remove_tag_name {
+                            app.album.remove_tag(std::slice::from_ref(&cur_path), &t);
+                        }
+                        let te = ui.add_sized(
+                            egui::vec2(200.0, CONTROL_H),
+                            egui::TextEdit::singleline(&mut app.album.preview_tag_draft)
+                                .id(tag_input)
+                                .hint_text(RichText::new(s.tag_add_hint()).color(p.muted))
+                                .margin(Margin::symmetric(8, 2))
+                                .vertical_align(egui::Align::Center)
+                                .font(egui::FontId::proportional(CAPTION_SIZE)),
+                        );
+                        let submit = compact_btn(
+                            ui,
+                            Some(UiIcon::Tag),
+                            Some(s.tag_add_btn()),
+                            s.tag_add_btn(),
+                            !app.album.preview_tag_draft.trim().is_empty(),
+                            BtnKind::Subtle,
+                            p,
+                        )
+                        .clicked()
+                            || (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if submit && !app.album.preview_tag_draft.trim().is_empty() {
+                            let raw = std::mem::take(&mut app.album.preview_tag_draft);
+                            app.album.add_tags(std::slice::from_ref(&cur_path), &raw);
+                        }
+                    },
+                )
+                .response
+                .rect
+                .bottom()
+                + 6.0;
+            let tags_rect = Rect::from_min_max(
+                header_rect.left_bottom(),
+                egui::pos2(screen.right(), tags_bottom),
+            );
+            ui.painter()
+                .set(tags_bg, egui::Shape::rect_filled(tags_rect, 0.0, p.bar));
+            ui.painter().line_segment(
+                [tags_rect.left_bottom(), tags_rect.right_bottom()],
+                Stroke::new(1.0_f32, p.line),
+            );
+
+            // Center image stage. It starts below the tag row so it cannot take its clicks.
+            let stage_rect =
+                Rect::from_min_max(egui::pos2(screen.min.x, tags_rect.max.y), screen.max);
             let stage_resp = ui.interact(
                 stage_rect,
                 egui::Id::new("xscreen_album_lightbox_stage"),
